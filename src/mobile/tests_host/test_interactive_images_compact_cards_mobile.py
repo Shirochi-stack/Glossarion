@@ -229,7 +229,12 @@ def test_the_open_part_shows_every_picture_and_starts_disabled_during_a_job(tmp_
             drawn = core.character_images(screen.refs, "Mira")[1]
             assert [t.key for t in tiles] == [f"ix-ref-thumb-Mira-{Path(r).name}" for r in [*own, *drawn]]
             # every picture, no "+N" (a tile: the thumbnail over its ⋯ menu)
-            assert len(tiles) == 5 and all(t.content.controls[0].src for t in tiles)
+            assert len(tiles) == 5 and all(t.content.controls[0].content.src for t in tiles)
+            # a right-click on the picture has the ⋯ menu's entries
+            for tile in tiles:
+                right, dots = tile.content.controls[0].secondary_items, tile.content.controls[1].content.items
+                assert [getattr(i.content, "value", None) for i in right] == [
+                    getattr(i.content, "value", None) for i in dots]
             # a job runs: a card opened now starts with its buttons off
             job_id = await screen.card_generate("Tomas", "art")
             screen.set_card_open("Tomas", True)

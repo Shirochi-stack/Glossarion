@@ -1089,6 +1089,9 @@ class ImageViewer:
         self.regenerate_from_button = ft.TextButton(content=core.REGENERATE_SHEET_FROM_LABEL,
                                                     style=style, key=f"{key}-viewer-regenerate-from",
                                                     on_click=lambda e: ctx.spawn(self.sheet_action("regenerate_from")))
+        self.create_sheet_button = ft.TextButton(content=core.PICTURE_SHEET_LABEL, style=style,
+                                                 key=f"{key}-viewer-create-sheet",
+                                                 on_click=lambda e: ctx.spawn(self.sheet_action("create_sheet")))
         self.rename_button = ft.TextButton(content=f"✏ {core.RENAME_SHEET_LABEL}", style=style, key=f"{key}-viewer-rename",
                                            tooltip=core.RENAME_PICTURE_TIP,
                                            on_click=lambda e: ctx.spawn(self.sheet_action("rename")))
@@ -1120,7 +1123,7 @@ class ImageViewer:
         self.chapter_buttons = (self.chapter_button, self.fix_button, self.regenerate_image_button,
                                 self.export_video_button,
                                 self.export_gif_button, self.delete_button)
-        self.sheet_buttons = (self.regenerate_button, self.regenerate_from_button, self.rename_button,
+        self.sheet_buttons = (self.regenerate_button, self.regenerate_from_button, self.create_sheet_button, self.rename_button,
                               self.move_left_button, self.move_right_button, self.delete_sheet_button)
         # a picture of one of a character's art versions (View versions): it becomes the character's art
         self.version_button = ft.FilledTonalButton(content=core.USE_VERSION_LABEL, style=style, key=f"{key}-viewer-use-version",
@@ -1515,13 +1518,17 @@ class ImageViewer:
         state = self.pictures.state(self.image.character, self.image.file)
         busy = state["busy"]
         noun = core.picture_noun(state)
-        can_regenerate = state["drawn"] and getattr(self.pictures, "can_regenerate", True)
+        can_draw = getattr(self.pictures, "can_regenerate", True)
+        can_regenerate = state["drawn"] and can_draw
         self.regenerate_button.visible = self.regenerate_from_button.visible = can_regenerate
         self.regenerate_button.disabled = bool(busy)
         self.regenerate_button.tooltip = busy or (core.REGENERATE_FIRST_SHEET_TIP if state["first"]
                                                   else core.REGENERATE_SHEET_TIP)
         self.regenerate_from_button.disabled = not state["choices"] or bool(busy)
         self.regenerate_from_button.tooltip = core.regenerate_from_tooltip(state)
+        self.create_sheet_button.visible = can_draw and not state["drawn"]
+        self.create_sheet_button.disabled = bool(busy)
+        self.create_sheet_button.tooltip = core.picture_sheet_tooltip(state)
         self.rename_button.content = f"✏ Rename {noun}…"
         self.rename_button.disabled = bool(busy)
         self.move_left_button.disabled = not state["can_left"] or bool(busy)

@@ -510,7 +510,8 @@ class ImagesTab:
         """⋯ › 🖼 Gallery: the book's images as cards (``images_gallery.ImagesGallery``); deleting reloads the rows."""
         from glossarion_mobile.ui.library.book_pictures import BookPictures
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
-        from glossarion_mobile.ui.tools.interactive_images import (fix_image_submitter, redraw_images_submitter,
+        from glossarion_mobile.ui.tools.interactive_images import (fix_image_submitter, picture_sheets_submitter,
+                                                                    redraw_images_submitter,
                                                                     regenerate_image_submitter,
                                                                     regenerate_sheet_submitter)
 
@@ -523,7 +524,9 @@ class ImagesTab:
         title, bid = str(getattr(self.page, "title", "") or "Book"), getattr(self.page, "bid", "")
         # the Reference sheets' Regenerate sheet starts the Characters job on this book (its own references.json)
         pictures = BookPictures(self.ctx, folder, regenerate=regenerate_sheet_submitter(
-            self.ctx, folder, title, bid, submit=submit) if callable(submit) else None)
+            self.ctx, folder, title, bid, submit=submit) if callable(submit) else None,
+            create_sheets=picture_sheets_submitter(self.ctx, folder, title, bid, submit=submit)
+            if callable(submit) else None)
         gallery = ImagesGallery(
             self.ctx, folder,
             open_chapter=lambda image: self.page.open_reader(chapter_filename=image.key, mode="translated"),

@@ -29,7 +29,8 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   Priority slider (0-5), the editable profile (saved as yours a moment after
   the typing stops) and Generate / Regenerate profile, Generate / Regenerate art, Add additional art (the planned sheets
   not drawn yet, shown once there is drawn art), ◀ Previous / Next ▶ (every art change one step), Replace art
-  (your image instead of the drawn one, then "Rewrite the profile?"), Add own image, 🗑 Delete; below,
+  (your image instead of the drawn one, then "Create reference sheet?"), Add own image, 🗑 Delete; above the cards the
+  🔍 character search (Ctrl+F, Esc) and + Add character…; below,
   the Art style reference with 📋 Create Reference sheet, ✨ Expand Art style reference and 🖼 Expanded references…
   (``ui.library.expanded_references``), and the book's art-style images.
   Picked images are copied into
@@ -58,8 +59,11 @@ from glossarion_mobile.ui.components import content_width, surface
 from glossarion_mobile.ui.components.content_width import FluidCap
 from glossarion_mobile.ui.components.isolated import IsolatedContainer
 from glossarion_mobile.ui.components.loader import HalgakosLoader
+from glossarion_mobile.ui.components.scroll_anchor import anchored_column
 from glossarion_mobile.ui.components.switch_row import switch_row
+from glossarion_mobile.ui.glossary.common import quiet
 from glossarion_mobile.ui.library import thumbs
+from glossarion_mobile.ui.library.book_pictures import menu_label
 from glossarion_mobile.ui.library.images_gallery import small_style
 from glossarion_mobile.ui.responsive import SizeClass, is_wide
 from glossarion_mobile.ui.router import RouteMatch
@@ -72,7 +76,7 @@ from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
            "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE", "StylePreview", "TABS", "TAB_ALIASES", "generated_style_name",
-           "interactive_styles_controls", "redraw_images_submitter", "regenerate_sheet_submitter",
+           "interactive_styles_controls", "picture_sheets_submitter", "redraw_images_submitter", "regenerate_sheet_submitter",
            "request_css_job", "save_css_preset", "submit_references_job", "confirm_existing_images"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
@@ -134,7 +138,13 @@ STRIP_HEIGHT = THUMB_PX + 34
 #: the character cards made or sent per step of the UI loop (seconds of work), and the first ones made at once
 CARD_STEP_S, FIRST_CARDS = 0.012, 6
 CARD_THUMB_BATCH = 24
+#: a new search puts this many cards in the list at once; the rest follow, a few per step
+SEARCH_CARDS, SEARCH_STEP = 12, 6
 LOADING_CHARACTERS = "Loading characters…"
+#: the character search filters the cards this long after the typing stops
+SEARCH_DEBOUNCE = 0.2
+ADD_CHARACTER_LABEL = "+ Add character…"
+ADD_CHARACTER_TIP = "Add a character that is not in the glossary"
 DELETE_CHARACTER_TIP = "Remove this character's reference images and profile"
 #: a folded character card's picture box (width, height): a 16:9 reference sheet fills it
 FOLDED_PICTURE = (114, 64)
@@ -534,10 +544,11 @@ async def submit_references_job(ctx: Any, folder: str, title: str, bid: Any, nam
                                 steps: Sequence[str], regenerate: bool = False,
                                 sheets: Optional[dict] = None,
                                 submit: Optional[Callable[[Any], Any]] = None,
-                                versions: int = 1) -> Optional[str]:
+                                versions: int = 1, pictures: Optional[Sequence[Any]] = None) -> Optional[str]:
     """Submit the Characters job (``job_kinds.interactive_images`` with ``params["references"]`` = ``{"names",
     "steps", "regenerate"}``, for **Regenerate sheet** ``"sheets"``: ``{character: {picture: parent picture or
-    None}}``, and for Regenerate art ▾ ``"versions"``: how many new versions to draw); the Characters screen and the
+    None}}``, for Regenerate art ▾ ``"versions"``: how many new versions to draw, and for **Create reference sheet**
+    ``"pictures"``: ``[[picture, crop box or None]]`` of the one name); the Characters screen and the
     Book page's gallery (its viewer's Regenerate sheet; ``submit``: the Library's job service) use it."""
     from glossarion_mobile.services.jobs import JobSpec
 
@@ -545,6 +556,8 @@ async def submit_references_job(ctx: Any, folder: str, title: str, bid: Any, nam
                         "regenerate": bool(regenerate)}
     if int(versions or 1) > 1:
         references["versions"] = int(versions)
+    if pictures:
+        references["pictures"] = [list(picture) for picture in pictures]
     if sheets:
         references["sheets"] = {str(name): {str(rel): (str(parent) if parent else None)
                                             for rel, parent in dict(pictures).items()}
@@ -635,6 +648,39 @@ def regenerate_sheet_submitter(ctx: Any, folder: str, title: str, bid: Any,
             ctx.say(f"Could not start: {exc}")
             return None
     return regenerate
+
+
+def picture_sheets_submitter(ctx: Any, folder: str, title: str, bid: Any,
+                             submit: Optional[Callable[[Any], Any]] = None) -> Callable:
+    """``create(name, pictures)`` (Create reference sheet) for a ``BookPictures`` outside the Characters screen, like
+    :func:`regenerate_sheet_submitter`."""
+    async def create(name: str, pictures: Sequence[Any]) -> Optional[str]:
+        try:
+            return await submit_references_job(ctx, folder, title, bid, [name], (), submit=submit, pictures=pictures)
+        except Exception as exc:
+            ctx.say(f"Could not start: {exc}")
+            return None
+    return create
+
+
+def raw_names(entries: Sequence[dict]) -> dict:
+    """``{shown name, folded: its entries' original names}`` of the glossary: what the search finds besides the name."""
+    names: dict = {}
+    for entry in entries or ():
+        raw = str(entry.get("raw_name") or "")
+        names.setdefault(" ".join(str(entry.get("translated_name") or raw).split()).casefold(), []).append(raw)
+    return names
+
+
+def search_characters(names: Sequence[str], raws: dict, text: str) -> list:
+    """The ``names`` with every word of ``text`` (any order, any case) in the name or its original name."""
+    words = text.casefold().split()
+    found = []
+    for name in names:
+        both = "\n".join([name, *raws.get(name.casefold(), ())]).casefold()
+        if all(word in both for word in words):
+            found.append(name)
+    return found
 
 
 class _CharacterCard:
@@ -750,8 +796,9 @@ class _CharacterCard:
             on_click=lambda e: self.set_open(not self.open), key=f"ix-ref-row-{n}")
         self.column = ft.Column([self.row, self.choices_row, self.actions], spacing=tokens.SPACING["xs"], tight=True)
         self.control = IsolatedContainer(
-            content=self.column, padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            content=anchored_column(f"ix-ref-{n}", [self.column]), padding=ft.Padding.symmetric(horizontal=10, vertical=6),
             bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{n}")
+        screen.measure(self.control)
         self.arrange(surface.size_class(getattr(ctx, "page", None)) is SizeClass.PHONE)
 
     def arrange(self, phone: bool) -> None:
@@ -935,7 +982,7 @@ class _CharacterCard:
             return self.details
         screen, ctx, n = self.screen, self.screen.ctx, self.name
         # the pictures in card order (the order Sheets sent per character uses): drag one to reorder (a long press on
-        # a phone, the handle on a desktop), tap to open the viewer, ⋯ for the picture menu
+        # a phone, the handle on a desktop), tap to open the viewer, ⋯ or a right-click for the picture menu
         self.pictures = ft.ReorderableListView(controls=[], horizontal=True, height=STRIP_HEIGHT, spacing=6,
                                                on_reorder=self._on_reorder, key=f"ix-ref-pictures-{n}")
         self.no_pictures = ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
@@ -950,7 +997,7 @@ class _CharacterCard:
         # 🖼 Replace art ▾: your own image / the book's images / generated images (a choice with nothing to pick is off)
         core = _core()
         self.replace_items = {
-            choice: ft.PopupMenuItem(content=label, key=f"ix-ref-replace-{choice}-{n}",
+            choice: ft.PopupMenuItem(content=menu_label(label), key=f"ix-ref-replace-{choice}-{n}",
                                      on_click=lambda e, c=choice: ctx.spawn(screen.replace_art(n, c)))
             for choice, label, _tip in core.REPLACE_ART_CHOICES}
         self.replace_button = ft.PopupMenuButton(
@@ -992,14 +1039,14 @@ class _CharacterCard:
                                        + (f"\n{note}" if note else ""))
         for choice, item in self.replace_items.items():
             item.disabled = choice in empty
-            item.content = next(label for c, label, _t in core.REPLACE_ART_CHOICES if c == choice) + (
-                f" ({core.REPLACE_ART_EMPTY[choice]})" if choice in empty else "")
+            item.content = menu_label(next(label for c, label, _t in core.REPLACE_ART_CHOICES if c == choice) + (
+                f" ({core.REPLACE_ART_EMPTY[choice]})" if choice in empty else ""), choice not in empty)
         self._fill_pictures()
 
     def _fill_pictures(self) -> None:
-        """The open card's pictures in card order: tap opens the viewer, ⋯ the picture menu (🔍 Open, Regenerate sheet,
-        Regenerate sheet from…, Rename, Move left / right, Delete sheet…), drag reorders. A picture's tooltip names
-        it (your name for it, else its sheet's label)."""
+        """The open card's pictures in card order: tap opens the viewer, ⋯ or a right-click the picture menu (🔍 Open,
+        Regenerate sheet, Regenerate sheet from…, Create reference sheet…, Rename, Move left / right, Delete sheet…),
+        drag reorders. A picture's tooltip names it (your name for it, else its sheet's label)."""
         from glossarion_mobile.ui.library.book_pictures import picture_menu_items
 
         core = _core()
@@ -1024,18 +1071,22 @@ class _CharacterCard:
                      else ft.Container(content=ft.Text("…") if kind == "loading" else ft.Icon(ft.Icons.BROKEN_IMAGE),
                                        width=THUMB_PX, height=THUMB_PX, alignment=ft.Alignment.CENTER,
                                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
+            def act(what: str, r: str = rel) -> Any:
+                return screen.ctx.spawn(screen.picture_action(n, r, what))
+
             menu = ft.PopupMenuButton(
                 content=ft.Text("⋯", size=16), tooltip="Picture actions", key=f"ix-ref-thumb-menu-{n}-{base}",
-                items=picture_menu_items(state, lambda what, r=rel: screen.ctx.spawn(screen.picture_action(n, r, what)),
-                                         key=f"ix-ref-thumb-{n}-{base}"))
+                items=picture_menu_items(state, act, key=f"ix-ref-thumb-{n}-{base}"))
             # the name line: your name for it, else (with more than one drawn sheet) the sheet's label
             name_line = (f"Reference sheet: {state['label']}\n" if state["drawn"] and (multiple or state["name"])
                          else f"{state['name']}\n" if state["name"] else "")
             tiles.append(ft.Container(
                 content=ft.Column([
-                    image,
+                    ft.ContextMenu(content=image, key=f"ix-ref-thumb-right-{n}-{base}",
+                                   secondary_items=picture_menu_items(state, act, key=f"ix-ref-right-{n}-{base}")),
+                    # beside the drag handle a desktop draws in the middle of this line
                     ft.Container(content=menu, width=THUMB_PX, height=STRIP_HEIGHT - THUMB_PX - 4,
-                                 alignment=ft.Alignment.CENTER),
+                                 alignment=ft.Alignment.CENTER_RIGHT),
                 ], spacing=2, tight=True),
                 tooltip=name_line + ("drawn by Glossarion" if state["drawn"] else "your image")
                 + " · tap: open · ⋯: actions · drag: reorder",
@@ -1086,6 +1137,7 @@ class InteractiveImagesScreen(Screen):
         #: ``_save_refs`` so the cards show it
         self.pictures = BookPictures(ctx, lambda: self.folder, refs=lambda: self.refs, save=self._save_pictures,
                                      busy=self.picture_busy, regenerate=self.regenerate_sheet,
+                                     create_sheets=self.create_picture_sheets,
                                      begin=self._begin_refs_edit)
         self.viewer: Any = None
 
@@ -1462,6 +1514,8 @@ class InteractiveImagesScreen(Screen):
         self.refs_saves += 1   # (a load of the book before is dropped by its folder)
         self.cards, self.cards_open, self.entries_open, self.selected = {}, set(), set(), set()
         self.thumb_keys = {}
+        self._empty_search_field()
+        self.search = ""
         if self._book_style():
             self.style_ref_read = {}   # the other book's picture: not to be shown or cropped here
             self._render_style_reference()
@@ -2084,7 +2138,7 @@ class InteractiveImagesScreen(Screen):
         The page is one lazy ListView: the cards are its direct children."""
         self.refs_list = _Rows()
         self.style_list = ft.Column(spacing=4, tight=True, key="ix-style-refs")
-        self.name_field = ft.TextField(label="Character name", dense=True, expand=True, key="ix-ref-name")
+        self._build_search()
         self.refs_note = hint_text("", key="ix-refs-note")
         self.glossary_note = hint_text("", key="ix-refs-glossary")
         self.refs_status = hint_text("", key="ix-refs-status")
@@ -2116,6 +2170,11 @@ class InteractiveImagesScreen(Screen):
         self.selected: set = set()
         self.selected_count = 0   # how many of them are listed
         self.card_order: list = []
+        self.shown_order: list = []   # the cards the search shows, in card order
+        self.placing: Optional[int] = None   # how many of them are in the list so far (None: all)
+        #: the heights of the cards' list's controls the client laid out, by key, and the keys since the last jump
+        self.heights: dict = {}
+        self.laid_out: list = []
         self.refs_job: Optional[str] = None
         self.refs_progress: Any = None   # (job, characters finished) as last shown
         self.refs_behind = self.refs_following = False
@@ -2155,10 +2214,10 @@ class InteractiveImagesScreen(Screen):
                                       (("art",), "Regenerate art", "art"),
                                       (("profile", "art"), "Regenerate both", "both"))}
         self.batch_labels = {steps: button.content for steps, button in self.batch_buttons.items()}
-        self.selection_bar = ft.Container(content=ft.Row(
+        self.selection_bar = ft.Container(content=anchored_column("ix-selection-bar", [ft.Row(
             [ft.Row([self.selection_text, self.select_all_button, self.clear_selection_button], tight=True, spacing=4),
              ft.Row(list(self.batch_buttons.values()), wrap=True, spacing=6, run_spacing=4)],
-            wrap=True, spacing=12, run_spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            wrap=True, spacing=12, run_spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)]),
             padding=ft.Padding.symmetric(horizontal=10, vertical=6), border_radius=tokens.RADII["card"],
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, key="ix-selection-bar")
         self.characters_top = [
@@ -2180,13 +2239,10 @@ class InteractiveImagesScreen(Screen):
                 self.refs_note,
                 ft.Row([self.generate_button, self.redraw_button, self.stop_button], wrap=True, spacing=8),
                 self.refs_status,
-                ft.Row([self.name_field,
-                        ft.IconButton(icon=ft.Icons.ADD, tooltip="+ Character", size_constraints=HIT_TARGET,
-                                      on_click=lambda e: self.ctx.spawn(self.add_character()), key="ix-ref-add")],
-                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                self.selection_bar,
             ], icon="FACE", key="ix-refs-card"),
         ]
+        for control in (*self.characters_top, self.selection_bar):
+            self.measure(control)
         # the Art style reference (every book; the desktop Characters page's Art style box): the picture attached as
         # the art style to the reference-sheet requests, with its thumbnail; below it the book's own art-style images
         core = _core()
@@ -2245,8 +2301,9 @@ class InteractiveImagesScreen(Screen):
                                              key="ix-style-add")], wrap=True),
             ], icon="PALETTE", key="ix-style-card"),
         ]
-        # phones: one list (the settings, the toolbar, the cards, Art style); wide windows (desktop
-        # ``ReferencesEditor``): the settings and Art style in a left column, the toolbar over the cards on the right
+        # phones: the search over one list (the settings, the toolbar, the cards, Art style); wide windows (desktop
+        # ``ReferencesEditor``): the settings and Art style in a left column, the toolbar and the search over the cards
+        # on the right
         self.characters_layout = ft.Container(expand=True, key="ix-characters-layout")
         self.characters_page: Any = None
         self.characters_settings: Any = None
@@ -2270,13 +2327,16 @@ class InteractiveImagesScreen(Screen):
                                                   f"ix-characters-settings{suffix}")
             self.characters_left = ft.Container(content=self.characters_settings, width=self._settings_width(),
                                                 key=f"ix-characters-left{suffix}")
-            right = ft.Column([ft.Container(content=toolbar, padding=ft.Padding.only(left=12, right=12, top=8)),
+            above = ft.Column([toolbar, self.search_bar, self.selection_bar], spacing=tokens.SPACING["sm"], tight=True)
+            right = ft.Column([ft.Container(content=above, padding=ft.Padding.only(left=12, right=12, top=8)),
                                self.characters_page], spacing=0, expand=True, key=f"ix-characters-right{suffix}")
             self.characters_layout.content = ft.Row([self.characters_left, right], spacing=0, expand=True,
                                                     vertical_alignment=ft.CrossAxisAlignment.STRETCH)
         else:
             self.characters_settings = self.characters_left = None
-            self.characters_layout.content = self.characters_page
+            self.characters_layout.content = ft.Column([
+                ft.Container(content=self.search_bar, padding=ft.Padding.only(left=12, right=12, top=8)),
+                self.characters_page], spacing=0, expand=True, key=f"ix-characters-one{suffix}")
         # in the one list the toolbar sits above the cards: its status keeps one line there, so a status that
         # changes during a job does not move the cards (the whole text is the tooltip)
         self.refs_status.max_lines = None if self.characters_wide else 1
@@ -2301,6 +2361,8 @@ class InteractiveImagesScreen(Screen):
 
     def apply_size_class(self, size_class: Any) -> None:
         """Two columns on wide windows, one list below (the cards and what is typed in them are kept)."""
+        self._arrange_search(size_class is SizeClass.PHONE)
+        self.ctx.push(self.search_bar)
         for card in self.cards.values():
             card.arrange(size_class is SizeClass.PHONE)
             self.ctx.push(card.control)
@@ -2313,7 +2375,165 @@ class InteractiveImagesScreen(Screen):
     def _show_refs_status(self, text: str) -> None:
         self.refs_status.value = text
         self.refs_status.tooltip = text or None
-        self.ctx.push(self.refs_status)
+        self.search_status.value = self.search_status.tooltip = text
+        self.ctx.push(self.refs_status, self.search_status)
+
+    # ---- the character search ---------------------------------------------------------------------------
+
+    def _build_search(self) -> None:
+        """The search field over the cards and + Add character… (an icon on phones). While it filters, a line says how
+        many cards are shown; in the one-list layout, where the toolbar gives way to the cards found, that line has the
+        job's status and Stop too."""
+        self.search = ""          # what the cards are filtered by (spaces tidied)
+        self.search_wait = 0      # the pause that may filter (a newer edit ends the older)
+        self.search_focused = False
+        self.search_clear = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Clear search", size_constraints=HIT_TARGET,
+                                          visible=False, on_click=quiet(self.clear_search), key="ix-search-clear")
+        self.search_field = ft.TextField(
+            hint_text="Search characters…", prefix_icon=ft.Icons.SEARCH, dense=True, expand=True, key="ix-search",
+            suffix_icon=self.search_clear, size_constraints=ft.BoxConstraints(min_height=tokens.SIZES["hit_target"]),
+            on_change=quiet(self.search_changed), on_focus=quiet(lambda: setattr(self, "search_focused", True)),
+            on_blur=quiet(lambda: setattr(self, "search_focused", False)))
+
+        def add(_e: Any = None) -> None:
+            self.ctx.spawn(self.add_character())
+
+        self.add_button = ft.FilledTonalButton(content=ADD_CHARACTER_LABEL, tooltip=ADD_CHARACTER_TIP, on_click=add,
+                                               key="ix-ref-add")
+        self.add_icon = ft.IconButton(icon=ft.Icons.ADD, tooltip=ADD_CHARACTER_TIP, size_constraints=HIT_TARGET,
+                                      on_click=add, key="ix-ref-add-icon")
+        small = ft.TextThemeStyle.LABEL_MEDIUM
+        self.search_count = ft.Text("", theme_style=small, key="ix-search-count")
+        self.search_status = ft.Text("", theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2, expand=True,
+                                     overflow=ft.TextOverflow.ELLIPSIS, key="ix-search-status")
+        self.search_stop = ft.TextButton(content="⏹ Stop", style=small_style(), key="ix-search-stop",
+                                         on_click=lambda e: self.stop_references())
+        self.search_info = ft.Row([self.search_count, self.search_status, self.search_stop], spacing=12, visible=False,
+                                  vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.search_bar = ft.Column([ft.Row([self.search_field, self.add_button, self.add_icon], spacing=8,
+                                            vertical_alignment=ft.CrossAxisAlignment.CENTER), self.search_info],
+                                    spacing=2, tight=True, key="ix-search-bar")
+        self._arrange_search(surface.size_class(getattr(self.ctx, "page", None)) is SizeClass.PHONE)
+
+    def _arrange_search(self, phone: bool) -> None:
+        self.add_button.visible, self.add_icon.visible = not phone, phone
+
+    def search_changed(self) -> None:
+        """Typing in the search field: the cards follow once it pauses."""
+        self.search_wait += 1
+        if self.search_clear.visible != bool(self.search_field.value):
+            self.search_clear.visible = bool(self.search_field.value)
+            self.ctx.push(self.search_clear)
+        self.ctx.spawn(self._search_after_pause(self.search_wait))
+
+    async def _search_after_pause(self, wait: int) -> None:
+        await asyncio.sleep(SEARCH_DEBOUNCE)
+        if wait == self.search_wait:
+            self.set_search(self.search_field.value or "")
+
+    def clear_search(self) -> None:
+        """✕, Esc and Clear search: every card again."""
+        self._empty_search_field()
+        self.set_search("")
+
+    def _empty_search_field(self) -> None:
+        self.search_wait += 1
+        self.search_field.value, self.search_clear.visible = "", False
+        self.ctx.push(self.search_field)
+
+    def set_search(self, text: str, *, scroll: bool = True) -> None:
+        """Show only the characters that match ``text`` ('' = all). The cards themselves are kept as they are, and the
+        list starts at the top of what it now shows."""
+        text = " ".join(text.split())
+        if text == self.search:
+            return
+        self.search = text
+        self._filter_cards()
+        self._show_selection_bar()
+        self._show_search_info()
+        self.placing = SEARCH_CARDS
+        self._place_cards()
+        self._settle()
+        if scroll:
+            self.ctx.spawn(self._scroll_to(None if text or self.characters_wide else self.selection_bar))
+
+    def _filter_cards(self) -> None:
+        """``shown_order`` for the current search; of the cards not made yet, the shown ones come first."""
+        self.shown_order = search_characters(self.card_order, raw_names(self.glossary_entries), self.search) \
+            if self.search else list(self.card_order)
+        if self.search:
+            shown = set(self.shown_order)
+            self.cards_waiting.sort(key=lambda row: row[0] not in shown)
+
+    def _show_search_info(self) -> None:
+        self.search_info.visible = bool(self.search and self.folder)
+        self.search_count.value = f"{len(self.shown_order)} of {len(self.card_order)}"
+        self.search_status.visible = not self.characters_wide
+        self.search_stop.visible = not self.characters_wide and self.watch.active() is not None
+        self.ctx.push(self.search_info)
+
+    def keyboard_search(self) -> Any:
+        """Ctrl+F (``ui.keyboard``): the character search."""
+        return self.search_field.focus() if self.current_tab == "characters" else False
+
+    def keyboard_escape(self) -> bool:
+        """Esc in the character search clears it."""
+        if not (self.search_focused and self.search_field.value):
+            return False
+        self.clear_search()
+        return True
+
+    # ---- scrolling the cards ------------------------------------------------------------------------------
+
+    def measure(self, control: ft.Control) -> None:
+        """Note when the client lays ``control`` out, and its height (:meth:`_scroll_to`)."""
+        def sized(height: float) -> None:
+            self.heights[control.key] = height
+            self.laid_out.append(control.key)
+
+        control.on_size_change = lambda e: quiet(lambda: sized(float(e.height)))()
+
+    async def _scroll_to(self, control: Optional[ft.Control]) -> None:
+        """Put ``control`` (it holds an anchor of its key) at the top of the cards' list; None: the list's own top. The
+        list is lazy and only what it laid out can be scrolled to, so jumps by the usual height come first: what each one
+        laid out says where it landed."""
+        page = self.characters_page
+        try:
+            if control is None:
+                await page.scroll_to(offset=0, duration=0)
+                return
+            keys = [c.key for c in page.controls]
+            if control.key not in keys:
+                return
+            wanted = keys.index(control.key)
+            known = [self.heights[key] for key in keys if key in self.heights]
+            usual = sum(known) / len(known) if known else 120.0
+            offset = sum(self.heights.get(key, usual) + page.spacing for key in keys[:wanted])
+            for _try in range(8):
+                self.laid_out = []
+                await page.scroll_to(offset=max(0.0, offset), duration=0)
+                for _wait in range(20):   # a long jump takes the client a moment
+                    if self.laid_out:
+                        break
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.1)
+                landed = [keys.index(key) for key in self.laid_out if key in keys]
+                if not landed or min(landed) <= wanted <= max(landed):
+                    break
+                offset += (wanted - (min(landed) + max(landed)) / 2) * (usual + page.spacing)
+            await page.scroll_to(scroll_key=ft.ScrollKey(control.key), duration=0)
+        except Exception:
+            log.debug("the cards could not be scrolled", exc_info=True)   # not shown (another tab, closed)
+
+    async def show_character(self, name: str) -> None:
+        """Scroll to ``name``'s card; a search that hides it is cleared."""
+        if name not in self.shown_order:
+            self._empty_search_field()
+            self.set_search("", scroll=False)
+        if self.cards_task is not None and not self.cards_task.done():
+            await asyncio.shield(self.cards_task)   # a long list: its remaining cards
+        if name in self.cards:
+            await self._scroll_to(self.cards[name].control)
 
     def _follow_tile(self, tile: Any) -> None:
         """A filter tile that stored a value redraws the cards (the filter changed)."""
@@ -2613,7 +2833,9 @@ class InteractiveImagesScreen(Screen):
             self._refresh_cards(busy, reason)
         else:
             self.cards_waiting, self.cards_dirty, self.card_order = [], {}, []
+        self._filter_cards()
         self._show_selection_bar()
+        self._show_search_info()
         styles = [ft.Row([ft.Text(os.path.basename(p), expand=True),
                           ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Remove", size_constraints=HIT_TARGET,
                                         on_click=lambda e, r=p: self.ctx.spawn(self.remove_style(r)),
@@ -2626,32 +2848,46 @@ class InteractiveImagesScreen(Screen):
         self._settle()
 
     def _place_cards(self) -> None:
-        """The cards made so far in the page's list, in card order; the turning Halgakos while more are to come."""
-        cards = [self.cards[name].control for name in self.card_order if name in self.cards]
+        """The cards made so far that the search shows in the page's list, in card order; the turning Halgakos while more
+        are to come."""
+        cards = [self.cards[name].control for name in self.shown_order[:self.placing] if name in self.cards]
         if self.refs_error and self.book_loading:
             cards = [hint_text(self.refs_error, key="ix-refs-error")]
-        elif self.book_loading or self.cards_waiting:
+        elif self.book_loading or len(cards) < len(self.shown_order):
             cards.append(self.cards_loader)
+        elif self.search and self.card_order and not cards:
+            cards = [ft.Row([hint_text(f'No character matches "{self.search}"', key="ix-search-none"),
+                             ft.TextButton(content="Clear search", on_click=quiet(self.clear_search),
+                                           key="ix-search-none-clear")], wrap=True, spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER)]
         self.refs_list.controls = cards or [hint_text(
             "No characters to show: with a glossary in use, widen the entry types or lower the minimum letters."
             if self.folder else "No characters yet.", key="ix-refs-empty")]
         page = getattr(self, "characters_page", None)
         if page is not None:
+            # in the one list a search leaves only the ticks' bar and the cards found
             page.controls = (list(self.refs_list.controls) if self.characters_wide
-                             else [*self.characters_top, *self.refs_list.controls, *self.characters_bottom])
+                             else [self.selection_bar, *self.refs_list.controls] if self.search
+                             else [*self.characters_top, self.selection_bar, *self.refs_list.controls,
+                                   *self.characters_bottom])
             self.ctx.push(page)
 
     def _settle(self) -> None:
-        if (self.cards_waiting or self.cards_dirty) and (self.cards_task is None or self.cards_task.done()):
+        if (self.cards_waiting or self.cards_dirty or self.placing) and (self.cards_task is None or self.cards_task.done()):
             self.cards_task = self.ctx.spawn(self._settle_cards())
 
     async def _settle_cards(self) -> None:
         """The rest of a long list in short steps, so the app keeps answering: the cards not made yet, then the
-        changes of the cards already shown."""
-        while self.cards_waiting or self.cards_dirty:
+        changes of the cards already shown. After a search, first the cards it shows that are made already."""
+        while self.cards_waiting or self.cards_dirty or self.placing:
             await asyncio.sleep(0.005)
             until = time.perf_counter() + CARD_STEP_S
-            if self.cards_waiting:
+            if self.placing:
+                self.placing += SEARCH_STEP
+                if self.placing >= len(self.shown_order):
+                    self.placing = None
+                self._place_cards()
+            elif self.cards_waiting:
                 shown = self._card_facts()
                 while self.cards_waiting and time.perf_counter() < until:
                     self._show_card(*self.cards_waiting.pop(0), *shown)
@@ -2765,9 +3001,11 @@ class InteractiveImagesScreen(Screen):
 
     def _show_selection_bar(self) -> None:
         count = self.selected_count = len(self.selected_in_order())
-        self.selection_text.value = f"{count} selected"
+        ticked = {name.casefold() for name in self.selected}
+        hidden = count - sum(1 for name in self.shown_order if name.casefold() in ticked)
+        self.selection_text.value = f"{count} selected" + (f" ({hidden} hidden)" if hidden else "")
         self.clear_selection_button.disabled = count == 0
-        self.select_all_button.disabled = count == len(self.card_order)
+        self.select_all_button.disabled = count - hidden == len(self.shown_order)
         reason = self.build_reason() or (None if count else "Tick characters first")
         for steps, button in self.batch_buttons.items():
             label = self.batch_labels[steps]
@@ -2797,7 +3035,8 @@ class InteractiveImagesScreen(Screen):
         self._selection_changed()
 
     def select_all(self) -> None:
-        self.selected = set(self.card_order)
+        """Tick the cards the search shows; what is ticked already stays."""
+        self.selected |= set(self.shown_order)
         self._selection_changed()
 
     def clear_selection(self) -> None:
@@ -2891,7 +3130,7 @@ class InteractiveImagesScreen(Screen):
     def viewer_characters(self) -> list:
         """↑ / ↓ in the viewer: the cards' characters that have pictures, in card order."""
         core = _core()
-        return [name for name in self.cards if core.character_pictures(self.refs, name)]
+        return [name for name in self.card_order if core.character_pictures(self.refs, name)]
 
     # ---- one picture: the menu and the viewer's sheet actions (BookPictures; each one art undo step) ----------
 
@@ -2931,6 +3170,13 @@ class InteractiveImagesScreen(Screen):
             return None
         return await self.generate_references([name], (_core().REGENERATE_SHEET_STEP,), False,
                                               {name: {rel: parent_rel}})
+
+    async def create_picture_sheets(self, name: str, pictures: Sequence[Any]) -> Optional[str]:
+        """**Create reference sheet** of ``pictures`` (``[[picture, crop box or None]]``, asked and cropped by
+        ``BookPictures.create_sheets``) as the card's job."""
+        if not self._need_book():
+            return None
+        return await self.generate_references([name], (), pictures=pictures)
 
     async def undo_art(self, name: str) -> Optional[str]:
         """**◀ Previous**: the character's last art change undone (its step label, or None)."""
@@ -3155,9 +3401,9 @@ class InteractiveImagesScreen(Screen):
 
     async def generate_references(self, names: Optional[Sequence[str]], steps: Sequence[str],
                                   regenerate: bool = False, sheets: Optional[dict] = None,
-                                  versions: int = 1) -> Optional[str]:
+                                  versions: int = 1, pictures: Optional[Sequence[Any]] = None) -> Optional[str]:
         """Submit the job that writes the profiles / draws the reference art without a translation
-        (``params["references"]`` = ``{"names", "steps", "regenerate", "sheets"}``, ``job_kinds.interactive_images``;
+        (``params["references"]`` = ``{"names", "steps", "regenerate", "sheets", "pictures"}``, ``job_kinds.interactive_images``;
         :func:`submit_references_job`)."""
         reason = self.build_reason()
         if reason is not None:
@@ -3165,7 +3411,7 @@ class InteractiveImagesScreen(Screen):
             return None
         await self.save_drafts()   # the job reads the profiles as you typed them
         job_id = await submit_references_job(self.ctx, self.folder, self.target.title, self.target.bid, names, steps,
-                                             regenerate, sheets, versions=versions)
+                                             regenerate, sheets, versions=versions, pictures=pictures)
         self.refs_job = job_id
         self.working = set(names or ())
         self.watch.watch(job_id)
@@ -3232,7 +3478,11 @@ class InteractiveImagesScreen(Screen):
     def _references_done(self, snap: Any) -> None:
         result = dict((getattr(snap, "result", None) or {}).get("references") or {})
         error = getattr(snap, "error", None)
-        if result:
+        if result.get("note"):   # Create reference sheet
+            status = result["note"]
+            if result.get("failed"):
+                self.ctx.say(status)
+        elif result:
             status = (
                 f"Done: {result.get('profiles', 0)} profile(s), {result.get('images', 0)} picture(s)"
                 + (f", {result['failed']} failed (see the log)" if result.get("failed") else "")
@@ -3251,6 +3501,8 @@ class InteractiveImagesScreen(Screen):
     async def _load_after_job(self) -> None:
         """What the job wrote, then (after the usual pause) the profiles typed while it ran."""
         await self.load_references()
+        if self.viewer is not None and self.viewer.sheet.open:
+            self.viewer.refresh_items()
         for name in self.drafts:
             self.ctx.spawn(self._autosave_after_pause(name, self._next_autosave(name)))
 
@@ -3279,13 +3531,27 @@ class InteractiveImagesScreen(Screen):
         self._render_refs()
 
     async def add_character(self) -> int:
-        name = " ".join(str(self.name_field.value or "").split())
-        if not name or not self._need_idle_book():
+        """**+ Add character…**: asks for the name; a character that has a card is scrolled to instead."""
+        from glossarion_mobile.ui.glossary.common import prompt_text
+
+        core = _core()
+        if not self._need_idle_book():
             return 0
-        added = _core().add_reference_names(self.refs, [name])
-        self.name_field.value = ""
-        self.ctx.push(self.name_field)
+        folder = self.folder
+        name = await prompt_text(self.ctx, title="Add character", label="Character name", ok="Add")
+        name = " ".join(str(name or "").split())
+        if not name or folder != self.folder or not self._need_idle_book():
+            return 0
+        there = core.lookup_name(dict.fromkeys(self.card_order), name)
+        if there is not None:
+            await self.show_character(there)
+            return 0
+        added = core.add_reference_names(self.refs, [name])
+        if self.search_field.value:   # the new card is shown whatever was searched
+            self._empty_search_field()
+            self.set_search("", scroll=False)
         await self._save_refs()
+        await self.show_character(name)
         return added
 
     def glossary_in_use(self) -> Optional[str]:
@@ -3338,7 +3604,7 @@ class InteractiveImagesScreen(Screen):
         """🖼 Replace art ▾: pick images of your own (``choice`` 'own'), pictures of the book's own file ('book') or
         pictures Interactive Images already made ('generated': the Gallery's chapter pictures and drawn sheets); the
         pictures Glossarion drew for this character are removed and those added (they are never redrawn
-        automatically). Then: rewrite the profile from them?"""
+        automatically). Then the question whether a reference sheet of each takes its place."""
         import interactive_images_progress_core as ipc
 
         if not self._need_book() or self.watch.active() is not None:
@@ -3362,12 +3628,7 @@ class InteractiveImagesScreen(Screen):
             return []
         added = await self.add_image_paths(name, paths, replace_drawn=True)
         if added:
-            answer = await ask(self.ctx, "Rewrite profile", "Rewrite the profile from this image?",
-                               [("rewrite", "Rewrite", "filled"), ("keep", "Keep profile", "text")],
-                               key="ix-ref-rewrite")
-            if answer == "rewrite":
-                self.drafts.pop(name, None)
-                await self.generate_references([name], ("profile",), True)
+            await self.pictures.create_sheets(name, added)
         return added
 
     async def add_image_paths(self, name: Optional[str], paths: Sequence[str], replace_drawn: bool = False) -> list:

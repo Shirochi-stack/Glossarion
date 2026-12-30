@@ -18,7 +18,8 @@ Desktop windows (Flet Mini) and hardware keyboards also get the common shortcuts
 * Ctrl+F → search what is on screen: the top screen's ``keyboard_search()`` (Settings focuses its search
   field, the Library opens its search field, the Reader its search sheet), else the chat's Jump to;
 * Ctrl+, → Settings;
-* Esc → closes the shell's SidePanel (a dialog or a sheet closes itself on Esc: Flutter dismisses a
+* Esc → the top screen's ``keyboard_escape()`` (Interactive Images clears its character search while it has the
+  focus), else closes the shell's SidePanel (a dialog or a sheet closes itself on Esc: Flutter dismisses a
   dismissible route on Escape, so the shortcut leaves those alone).
 """
 
@@ -147,6 +148,9 @@ class KeyboardShortcuts:
 
     def _escape(self) -> bool:
         shell = getattr(self.app, "shell", None)
+        handler = getattr(getattr(shell, "top_screen", None), "keyboard_escape", None)
+        if callable(handler) and handler():
+            return True
         panel = getattr(shell, "side_panel", None) if shell is not None else None
         if panel is not None and getattr(panel, "is_open", False) and not getattr(panel, "pinned", False):
             panel.close()

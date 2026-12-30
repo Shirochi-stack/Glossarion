@@ -13,7 +13,8 @@ a build). With ``css_request`` instead (Styles › New from prompt): the profile
 text model (``interactive_images_runner.generate_stylesheet``) and the scoped stylesheet is the job's result
 (``interactive_css``); no book is needed. With ``references`` (Tools › Interactive Images › Characters:
 ``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"] | ["sheet"], "regenerate": bool}``, with
-``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet) the book's character profiles and
+``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet and ``"pictures": [[picture, crop box
+or None]]`` of the one name for Create reference sheet: ``create_picture_sheets``) the book's character profiles and
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
 counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
 Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
@@ -273,6 +274,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
         versions = max(1, int(references.get("versions") or 1))
     except (TypeError, ValueError):
         versions = 1
+    pictures = references.get("pictures")   # Create reference sheet: [[picture of names[0], crop box or None]]
     rules = ipc.glossary_skip_rules(config, owner)
     glossary = core.find_book_glossary(folder, owner) or ""
     if names is not None:
@@ -293,6 +295,20 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
             ctx.set_result(references_finished=list(finished))   # these cards stop saying "working…"
             ctx.host.emit("progress", label="Character references", completed=min(len(set(finished)), max(total, 1)),
                           total=total)
+
+    if pictures:
+        result = runner.create_picture_sheets(config, folder, names[0], pictures, stop_event=_CtxStop(ctx), log=ctx.log,
+                                              on_progress=on_progress, batch=runner.batch_settings_from_owner(owner))
+        note = core.picture_sheet_note(result.images, result.failed, result.stopped,
+                                       result.no_image_model or (result.errors or [""])[0], result.as_version)
+        ctx.set_result(references={"images": result.images, "failed": result.failed, "stopped": result.stopped,
+                                   "note": note})
+        if result.stopped or ctx.stop_requested():
+            return {"ok": None, "outputs": []}
+        if not result.images:
+            return {"ok": False, "outputs": [], "error": note}
+        ctx.phase(note)
+        return {"ok": True, "outputs": []}
 
     result = runner.build_character_references(
         config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,
