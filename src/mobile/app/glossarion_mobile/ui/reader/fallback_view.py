@@ -286,6 +286,7 @@ class FallbackPage:
                 controls.append(ft.GestureDetector(
                     content=box,
                     on_long_press=lambda e, t=block.text, i=index: self._on_long_press(i, t),
+                    on_secondary_tap_up=lambda e, t=block.text, i=index: self._on_long_press(i, t),
                     key=f"reader-fallback-b{index}" if ranges else None,
                 ))
         if not controls:

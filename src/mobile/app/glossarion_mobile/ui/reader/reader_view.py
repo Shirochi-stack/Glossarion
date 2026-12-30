@@ -144,6 +144,7 @@ DETAILS_TOOLTIP = "Book Details"  # the title of the explanation shown when the 
 DETAILS_LABEL = "Open Book Details"
 NOT_A_LIBRARY_BOOK = "Not a Library book"
 IMAGE_UNAVAILABLE = "This image cannot be shown full screen"
+RAW_VIEW_ONLY = "Only the raw text can be added: switch to Original first"
 HIGHLIGHT_MISSING = "This highlight's text was not found on this page"
 PAGE_VIEW_REASON = "The page view needs Android, iOS, macOS or the Windows app"
 SHARE_REASON = "No translated file for this chapter"
@@ -415,6 +416,7 @@ class ReaderScreen(Screen):
         self._brightness_set = False  # this Reader changed the app's brightness: give it back when it closes
         self._web_error_check: Any = None
         self._selection_rect: Optional[tuple] = None
+        self._selection_lines: list = []  # the whole lines the selection touches
         self._pending_highlights: dict = {}  # id -> {"note": bool}: hlSelect sent, the page's ``hl`` not back yet
         self._pinch_steps = 0
         self.events: list = []  # handled events (diagnostics / tests)
@@ -598,6 +600,7 @@ class ReaderScreen(Screen):
             on_glossary=self._add_to_glossary, on_chat=self._ask_in_chat,
             on_highlight=lambda text, colour: self.highlight_selection(colour),
             on_note=lambda text, colour: self.highlight_selection(colour, note=True),
+            on_redact=self._add_to_redaction,
         )
         self.toc = ChaptersDrawer(on_open=self._on_toc_row, on_native_toc=self._on_native_toc,
                                   on_special_files=self._on_special_files, dark=bool(self._app_dark()),
@@ -1887,6 +1890,8 @@ class ReaderScreen(Screen):
             self._on_selection(event)
         elif kind == "selrect":
             self._selection_rect = event.rect
+            lines = event.raw.get("lines")
+            self._selection_lines = [str(line) for line in lines] if isinstance(lines, list) else []
             if self.selection.visible and event.rect is not None:
                 self.selection.min_top = self._page_insets()[1]
                 self.selection.place(self._stack_rect(event.rect), self._size()[1])
@@ -1924,12 +1929,19 @@ class ReaderScreen(Screen):
         text = event.text.strip()
         if not text:
             self.selection.hide()
+            self._selection_lines = []
             return
         session = self.session
         original = session is not None and session.flavor == rm.ORIGINAL
         self.selection.min_top = self._page_insets()[1]
         self.selection.show(text, original_mode=original, target_language=self._target_language(),
-                            rect=self._stack_rect(self._selection_rect), height=self._size()[1])
+                            rect=self._stack_rect(self._selection_rect), height=self._size()[1],
+                            can_redact=self._can_redact())
+
+    def _can_redact(self) -> bool:
+        """The AI is sent the raw text: a translated page is not what to list when the book has its raw text too."""
+        session = self.session
+        return session is None or session.flavor != rm.TRANSLATED or not session.has_alternate
 
     def _target_language(self) -> str:
         return str(self._config_get("output_language", "English") or "English").strip() or "English"
@@ -2068,6 +2080,8 @@ class ReaderScreen(Screen):
                        (lambda: self._google_translate(text)) if original else (lambda: self._define(text)),
                        icon="TRANSLATE" if original else "MENU_BOOK"),
             ActionItem("Add to glossary", lambda: self._add_to_glossary(text), icon="PLAYLIST_ADD"),
+            ActionItem("Add to auto redaction", lambda: self._add_to_redaction(text, lines=text.splitlines()), icon="BORDER_COLOR",
+                       disabled_reason=None if self._can_redact() else RAW_VIEW_ONLY),
             ActionItem("Ask in chat", lambda: self._ask_in_chat(text), icon="CHAT_BUBBLE_OUTLINE"),
             ActionItem("Highlight", lambda: self.highlight_selection(self.selection.colour), icon="BORDER_COLOR"),
             ActionItem("Highlight with note", lambda: self.highlight_selection(self.selection.colour, note=True),
@@ -3382,6 +3396,24 @@ class ReaderScreen(Screen):
             return
         session = self.session
         GlossaryEntryStub(text, on_copy=self._copy, book_title=session.plan.title if session else "").show(self.page)
+
+    def _add_to_redaction(self, text: str, lines: Optional[list] = None) -> None:
+        """The whole lines of the selection go to the Auto Redaction list (Settings › Response handling)."""
+        import auto_redaction
+
+        lines = list(lines or self._selection_lines or text.splitlines())
+        self.selection.hide()
+        config = self.deps.config
+        words = {key: self._config_get(key) for key in (auto_redaction.WORDS_KEY, auto_redaction.ENABLED_KEY)}
+        added, _skipped = auto_redaction.add_lines(words, lines)
+        if added:
+            try:
+                config.set(auto_redaction.WORDS_KEY, words[auto_redaction.WORDS_KEY])
+            except Exception:
+                log.exception("saving the redaction list failed")
+                self.notify("The redaction list could not be saved")
+                return
+        self.notify(auto_redaction.added_message(lines, added, auto_redaction.load_enabled(words)))
 
     def _ask_in_chat(self, text: str) -> None:
         ask = self.deps.ask_in_chat

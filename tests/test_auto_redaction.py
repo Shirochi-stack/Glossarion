@@ -158,6 +158,83 @@ def test_the_glossary_of_a_translation_prompt_is_registered(config):
         assert "register_glossary_text(" in (src / name).read_text(encoding="utf-8"), name
 
 
+@pytest.mark.parametrize("word, text, sent", [
+    ("나는 문을 열었다.", "<p>나는 <b>문을</b> 열었다.</p>", "<p>#</p>"),
+    ("漢字を読む", "<p><ruby>漢字<rt>かんじ</rt></ruby>を読む</p>", "<p>#</p>"),
+    ("を読む漢字", "<p>を読む<ruby>漢字<rt>かんじ</rt></ruby></p>", "<p>#</p>"),
+    ("A & B 회사", "<p>A &amp; B 회사</p>", "<p>#</p>"),
+    ("하나 둘", "<p>하나&nbsp;<b>둘</b></p>", "<p>#</p>"),
+    # not across paragraphs, and never half of a tag pair
+    ("김철수", "<p>김</p><p>철수</p>", "<p>김</p><p>철수</p>"),
+    ("나다", "<i>가나</i>다", "<i>가나</i>다"),
+])
+def test_a_whole_line_is_found_with_markup_in_it(word, text, sent):
+    redaction = ar.Redaction(ar.compile_words([word]))
+    out = redaction.redact(text)
+    number = next(iter(redaction.mapping), 0)
+    assert out == sent.replace("#", f"<Context_{number:04d}>")
+    assert redaction.restore(out) == text
+
+
+def test_lines_added_in_a_reader():
+    config = {ar.WORDS_KEY: ["Seoul"]}
+    lines = ["  김철수가  말했다. ", "seoul", ""]
+    assert ar.add_lines(config, lines) == (1, 1)
+    assert config == {ar.WORDS_KEY: ["김철수가 말했다.", "Seoul"]}          # the switch is not touched
+    assert ar.add_lines(config, lines) == (0, 2)
+    assert ar.added_message(["가 나"], 1, True) == "Added to auto redaction: 가 나"
+    assert ar.added_message(["가 나"], 1, False).endswith("(Auto Redaction is off in Settings)")
+    assert ar.added_message(["가 나"], 0, True) == "Already in the redaction list: 가 나"
+    assert ar.added_message(["a", "b"], 2, True) == "Added 2 lines to auto redaction"
+    assert ar.added_message([" "], 0, True) == "There is no text here to add"
+
+
+def test_the_pyside6_reader_saves_the_line():
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
+    from PySide6.QtWidgets import QApplication, QTextBrowser, QWidget
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+
+    class Gui(QWidget):
+        config = {}
+        saves = []
+
+        def save_config(self, show_message=True):
+            self.saves.append(dict(self.config))
+
+    class Reader(QWidget):
+        _config = {}
+        _redact_line_at = epub_library.EpubReaderDialog._redact_line_at
+        _add_redaction_lines = epub_library.EpubReaderDialog._add_redaction_lines
+
+    gui = Gui()
+    reader = Reader(gui)
+    browser = QTextBrowser(reader)
+    try:
+        browser.resize(600, 300)
+        gui.setAttribute(Qt.WA_DontShowOnScreen, True)
+        gui.show()                        # a hidden page has no layout
+        browser.setHtml("<p>첫 <b>줄</b>입니다.</p><p>둘째 줄<br>셋째 줄</p>")
+        app.processEvents()
+        cursor = browser.document().find("셋째")
+        cursor.clearSelection()
+        reader._redact_line_at(browser, browser.cursorRect(cursor).center())
+        assert gui.saves[-1] == {ar.WORDS_KEY: ["셋째 줄"]}
+        reader._redact_line_at(browser, QPoint(30, browser.cursorRect(browser.document().find("첫")).center().y()))
+        assert gui.config[ar.WORDS_KEY] == ["첫 줄입니다.", "셋째 줄"] == reader._config[ar.WORDS_KEY]
+        browser.selectAll()
+        reader._redact_line_at(browser, QPoint(5, 5))
+        assert gui.config[ar.WORDS_KEY] == ["둘째 줄", "첫 줄입니다.", "셋째 줄"]
+    finally:
+        gui.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
+
+
 def test_the_desktop_window(monkeypatch, tmp_path):
     pytest.importorskip("PySide6")
     monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))

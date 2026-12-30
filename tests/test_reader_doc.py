@@ -176,14 +176,18 @@ READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google
                          # the font dropdown's "Default Font" entry (stored as "Embedded CSS")
                          "_on_font_family_changed",
                          # an interactive style colours the reader's chrome (TOC, bars, Aa panel)
-                         "_apply_reader_style"}
+                         "_apply_reader_style",
+                         # "Add to auto redaction"
+                         "_show_reader_context_menu"}
 #: Members the Qt reader added after the move: the Qt file URL, the Aa settings panel and the Interactive style choice.
 READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
                        "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
                        "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style",
                        "_rebuild_theme_buttons", "_toggle_theme_editor", "_show_theme_editor",
                        "_store_custom_theme", "_place_settings_panel", "_recolour_tts_status", "_refresh_chrome",
-                       "_colour_check_ticks"}
+                       "_colour_check_ticks",
+                       # "Add to auto redaction" in the page's right-click menu
+                       "_redact_line_at", "_add_redaction_lines"}
 
 
 # =============================================================================================

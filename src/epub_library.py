@@ -15583,7 +15583,70 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             def_action.triggered.connect(
                 lambda: self._open_web_define(selected))
 
+        import auto_redaction
+        raw_btn = getattr(self, "_raw_btn", None)
+        translated_view = (raw_btn is not None and not raw_btn.isHidden()
+                           and not getattr(self, "_show_raw", False))
+        redact_action = menu.addAction("\U0001f58d\ufe0f  " + (
+            auto_redaction.MENU_TEXT_RAW_ONLY if translated_view else auto_redaction.MENU_TEXT))
+        redact_action.setEnabled(not translated_view)
+        redact_action.triggered.connect(
+            lambda: self._redact_line_at(browser, pos))
+
         menu.exec(browser.mapToGlobal(pos))
+
+    def _redact_line_at(self, browser, pos) -> None:
+        """Put the whole line under *pos* (or every selected line) in the Auto Redaction list."""
+        import json
+        import auto_redaction
+        if _HAS_WEBENGINE and hasattr(browser, "page"):
+            zoom = browser.zoomFactor() or 1.0
+            browser.page().runJavaScript(
+                f"(function(){{{auto_redaction.LINES_JS}\n"
+                f"return JSON.stringify(glLinesAt({pos.x() / zoom}, {pos.y() / zoom}));}})()",
+                lambda found: self._add_redaction_lines(json.loads(found or "[]")))
+            return
+        cursor = browser.textCursor()
+        if not cursor.hasSelection():
+            cursor = browser.cursorForPosition(pos)
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        block = browser.document().findBlock(start)
+        lines = []
+        while block.isValid() and block.position() <= end:
+            at = block.position()
+            for part in block.text().split("\u2028"):
+                if at <= end and at + len(part) >= start:
+                    lines.append(part)
+                at += len(part) + 1
+            block = block.next()
+        self._add_redaction_lines(lines)
+
+    def _add_redaction_lines(self, lines) -> None:
+        """Save *lines* in the Auto Redaction list and say so next to the mouse."""
+        import auto_redaction
+        from PySide6.QtWidgets import QToolTip
+        owner = self.parent()
+        while owner is not None and not callable(getattr(owner, "save_config", None)):
+            owner = owner.parent()
+        config = getattr(owner, "config", None)
+        if not isinstance(config, dict):
+            config = self._config
+        added, _skipped = auto_redaction.add_lines(config, lines)
+        message = auto_redaction.added_message(lines, added, auto_redaction.load_enabled(config))
+        if added:
+            words = config[auto_redaction.WORDS_KEY]
+            self._config[auto_redaction.WORDS_KEY] = list(words)
+            dialog = getattr(owner, "_auto_redaction_dialog", None)
+            try:
+                if dialog is not None and dialog.isVisible():
+                    # the open management window saves its own list: it gets the new lines too
+                    dialog.patterns[:0] = [w for w in words[:added] if not dialog._is_listed(w)]
+                    dialog._refresh_tree()
+            except RuntimeError:
+                pass  # its window was deleted
+            if not _persist_config_via_parent(self):
+                message = "The redaction list could not be saved"
+        QToolTip.showText(QCursor.pos(), message, self, QRect(), 4000)
 
     def _open_google_translate(self, text: str, target_code: str) -> None:
         """Hand off *text* to translate.google.com via the default browser."""

@@ -647,6 +647,71 @@ def test_the_page_script_highlights_in_a_real_browser(tmp_path):
     assert out["late"]["ok"] is False
 
 
+def test_the_whole_lines_of_a_selection_in_a_real_browser(tmp_path):
+    """``auto_redaction.LINES_JS`` (the desktop and Flet readers): the line at a point, and the lines of a selection."""
+    import html as html_lib
+
+    from auto_redaction import LINES_JS
+
+    chrome = _browser()
+    if chrome is None or os.environ.get("GLOSSARION_TEST_NO_BROWSER") == "1":
+        pytest.skip("no Chrome / Chromium / Edge for the page script")
+    body = ("<div id='columns'><h2 id='h'>제1장</h2><p id='a'>나는 <b>문을</b> 열었다.</p>\n"
+            "<p id='r'><ruby id='k'>漢字<rt id='rt'>かんじ</rt></ruby>を読む</p>"
+            "<p>첫째<br><span id='s'>둘째 줄</span><br>셋째</p><div>바깥 <p id='in'>안쪽</p> 뒤</div></div>")
+    script = """
+      var out = {}, $ = function (id) { return document.getElementById(id); };
+      function at(el) { var b = el.getBoundingClientRect(); return glLinesAt(b.left + 4, b.top + b.height / 2); }
+      ['h', 'a', 'r', 'rt', 's', 'in'].forEach(function (id) { out[id] = at($(id)); });
+      out.empty = glLinesAt(5, 590);
+      var r = document.createRange(); r.setStart($('a').firstChild, 1); r.setEnd($('s').firstChild, 1);
+      out.range = glLines(r);
+      var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      out.selected = at($('r')); out.outside = at($('in'));
+      $('out').textContent = JSON.stringify(out);"""
+    page = tmp_path / "page.html"
+    page.write_text("<!doctype html><html><head><meta charset='utf-8'></head><body>" + body + "<pre id='out'></pre><script>"
+                    + LINES_JS + "</script><script>" + script + "</script></body></html>", encoding="utf-8")
+    result = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox",
+                             f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=5000",
+                             "--window-size=800,600", "--dump-dom", page.as_uri()],
+                            capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    if '<pre id="out">' not in result.stdout:
+        pytest.skip(f"the browser did not run the page: {result.stderr[-300:]}")
+    out = json.loads(html_lib.unescape(result.stdout.split('<pre id="out">', 1)[1].split("</pre>", 1)[0]))
+    assert out["h"] == ["제1장"] and out["a"] == ["나는 문을 열었다."] and out["s"] == ["둘째 줄"] and out["in"] == ["안쪽"]
+    assert out["r"] == out["rt"] == ["漢字を読む"] and out["empty"] == []
+    assert out["range"] == out["selected"] == ["나는 문을 열었다.", "漢字を読む", "첫째", "둘째 줄"]
+    assert out["outside"] == ["안쪽"]
+
+
+def test_add_to_auto_redaction_takes_the_whole_line():
+    from glossarion_mobile.ui.reader import model as rm
+    from glossarion_mobile.ui.reader.chrome import SelectionChipRow
+    from glossarion_mobile.ui.reader.reader_view import ReaderScreen
+
+    stored, notes = {}, []
+    reader = types.SimpleNamespace(
+        deps=types.SimpleNamespace(config=types.SimpleNamespace(set=stored.__setitem__)), _config_get=stored.get,
+        selection=types.SimpleNamespace(hide=lambda: None), notify=notes.append, _selection_lines=["나는 문을 열었다."])
+    ReaderScreen._add_to_redaction(reader, "문을")
+    assert stored == {"auto_redaction_words": ["나는 문을 열었다."]} and notes[-1].startswith("Added to auto redaction")
+    ReaderScreen._add_to_redaction(reader, "문을")
+    assert notes[-1].startswith("Already in the redaction list")
+
+    def can(flavor, alternate):
+        return ReaderScreen._can_redact(types.SimpleNamespace(
+            session=types.SimpleNamespace(flavor=flavor, has_alternate=alternate)))
+
+    assert can(rm.ORIGINAL, True) and can(rm.TRANSLATED, False) and not can(rm.TRANSLATED, True)
+    chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print,
+                             on_redact=notes.append)
+    chips.show("x", original_mode=False, target_language="English", rect=None, height=800, can_redact=False)
+    assert chips.redact_chip.disabled and "raw view only" in chips.redact_chip.label.value
+    chips.show("x", original_mode=True, target_language="English", rect=None, height=800)
+    assert not chips.redact_chip.disabled and chips.redact_chip.label.value == "Add to auto redaction"
+
+
 class _ListRecorder:
     """``ListView.scroll_to`` of a lazy list: it records the calls; a scroll reports the list's extent."""
 

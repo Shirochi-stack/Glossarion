@@ -6,6 +6,8 @@ import {
 import { Segmented, SelectDropdown, Toggle } from "../../components/controls";
 import type { EpubPreviewData } from "../../lib/api";
 import { useSettings } from "../../state/settings";
+import { ContextMenu } from "../glossary/RelationsDialogs";
+import { AUTO_REDACTION_ENABLED_KEY, AUTO_REDACTION_WORDS_KEY, addLines, addedMessage, blockLines } from "../settings/AutoRedaction";
 import { ReadAloudBar } from "./ReadAloudBar";
 import { useWorkspace } from "../../state/workspace";
 import { READER_LAYOUTS, READER_THEMES, ptToPx, readerPrefs, type ReaderLayout } from "./readerPrefs";
@@ -208,7 +210,7 @@ export function EpubStudioWorkspace() {
   const cleanBlocks = useMemo(() => {
     if (!data?.html) return [];
     const doc = new DOMParser().parseFromString(data.html, "text/html");
-    const blocks: Array<{ kind: "heading" | "para" | "img"; text?: string; src?: string }> = [];
+    const blocks: Array<{ kind: "heading" | "para" | "img"; text?: string; src?: string; lines?: { text: string; end: number }[] }> = [];
     for (const el of Array.from(doc.querySelectorAll("p, h1, h2, h3, img, image"))) {
       const tag = el.tagName.toLowerCase();
       if (tag === "img" || tag === "image") {
@@ -220,14 +222,52 @@ export function EpubStudioWorkspace() {
         const base = rawSrc.split("/").pop() || "";
         if (base) blocks.push({ kind: "img", src: base });
       } else {
-        const text = el.textContent?.trim() ?? "";
-        if (text) blocks.push({ kind: tag.startsWith("h") ? "heading" : "para", text });
+        const whole = el.textContent ?? "";
+        const text = whole.trim();
+        const skipped = whole.length - whole.trimStart().length;
+        const lines = blockLines(el).map((line) => ({ ...line, end: line.end - skipped }));
+        if (text) blocks.push({ kind: tag.startsWith("h") ? "heading" : "para", text, lines });
       }
     }
     return blocks;
   }, [data?.html]);
 
   const currentChapter = data?.chapters[safeChapterIdx];
+
+  // Right click on a line: "Add to auto redaction" (PySide6's reader). The AI is sent the raw text, so the
+  // translated view of a book only names where to do it.
+  const [lineMenu, setLineMenu] = useState<{ at: { x: number; y: number }; lines: string[] } | null>(null);
+  const [redactNote, setRedactNote] = useState("");
+  const rawView = !data?.has_translation || data.source_mode === "original";
+  const onLineMenu = (e: React.MouseEvent) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[id^='read-block-']");
+    if (!el) return;
+    e.preventDefault();
+    const linesOf = (block: Element) => cleanBlocks[Number(block.id.slice("read-block-".length))]?.lines ?? [];
+    const selection = window.getSelection();
+    const selected = selection && !selection.isCollapsed
+      ? Array.from(columnsRef.current?.querySelectorAll("[id^='read-block-']") ?? []).filter((b) => selection.containsNode(b, true))
+      : [];
+    let lines = linesOf(el).map((line) => line.text);
+    if (selected.length > 1 && selected.includes(el)) {
+      lines = selected.flatMap(linesOf).map((line) => line.text);
+    } else if (lines.length > 1) {
+      const offset = document.caretRangeFromPoint?.(e.clientX, e.clientY)?.startOffset ?? 0;
+      const hit = linesOf(el).find((line) => offset <= line.end) ?? linesOf(el)[0];
+      lines = [hit.text];
+    }
+    if (lines.length) setLineMenu({ at: { x: e.clientX, y: e.clientY }, lines });
+  };
+  const redactLines = (lines: string[]) => {
+    const { words, added } = addLines(config[AUTO_REDACTION_WORDS_KEY], lines);
+    if (added) setValue(AUTO_REDACTION_WORDS_KEY, words);
+    setRedactNote(addedMessage(lines, added, Boolean(config[AUTO_REDACTION_ENABLED_KEY])));
+  };
+  useEffect(() => {
+    if (!redactNote) return;
+    const timer = setTimeout(() => setRedactNote(""), 4000);
+    return () => clearTimeout(timer);
+  }, [redactNote]);
 
   // Read-aloud: the block being spoken is highlighted and kept in view.
   const [readingBlock, setReadingBlock] = useState<number | null>(null);
@@ -463,6 +503,7 @@ export function EpubStudioWorkspace() {
                   >
                   <article
                     ref={columnsRef}
+                    onContextMenu={onLineMenu}
                     data-layout={prefs.layout}
                     data-page={paginated ? page : undefined}
                     style={{
@@ -750,6 +791,23 @@ export function EpubStudioWorkspace() {
       <footer className="border-t border-hairline px-6 py-2 text-[12px] text-muted tabular-nums">
         {data?.folder || "Select a book in Library to preview compiled chapters"} · {totalChapters} chapters
       </footer>
+
+      {lineMenu && (
+        <ContextMenu
+          at={lineMenu.at}
+          onClose={() => setLineMenu(null)}
+          items={[
+            rawView
+              ? { text: "🖍️ Add to auto redaction", run: () => redactLines(lineMenu.lines) }
+              : { text: "🖍️ Add to auto redaction (switch to Original)", run: () => setSourceMode("original") },
+          ]}
+        />
+      )}
+      {redactNote && (
+        <div role="status" className="fixed bottom-12 left-1/2 z-[90] max-w-[80vw] -translate-x-1/2 truncate rounded-[9px] border border-hairline-strong bg-popover px-3.5 py-2 text-[12.5px] text-fg shadow-[var(--shadow)]">
+          {redactNote}
+        </div>
+      )}
 
       {/* Lightbox Modal for Illustrations */}
       {lightboxImg && (

@@ -104,6 +104,119 @@ impl Words {
     }
 }
 
+// A listed line of a book can have markup in it ("...<b>...</b>...", furigana, "&amp;"). It is looked for a second
+// time in the text without that markup, and what it covers is replaced as a whole when the tags in it are complete.
+static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+    let inline = "a|abbr|acronym|b|bdi|bdo|big|cite|code|del|dfn|em|font|i|ins|kbd|label|mark|q|rb|ruby|s|samp|small|span|\
+strike|strong|sub|sup|time|tt|u|var|wbr";
+    Regex::new(&format!(
+        r"(?i)(<r[tp]\b[^<>]*>[^<]*</r[tp]\s*>)|(</?(?:{inline})\b[^<>]*>)|(</?[A-Za-z!][^<>]*>)|(&(?:amp|lt|gt|quot|apos|nbsp|\#39|\#160);)"
+    ))
+    .expect("markup pattern")
+});
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(/?)([A-Za-z][\w:-]*)[^<>]*?(/?)>").expect("tag pattern"));
+static TAG_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[A-Za-z][^<>]*>\z").expect("tag pattern"));
+static TAG_AFTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\A(?:<r[tp]\b[^<>]*>[^<]*</r[tp]\s*>)*</[^<>]*>").expect("tag pattern"));
+
+/// `text` without its inline markup, and its parts: (start in the result, start in `text`, end in `text`, copied as
+/// it is). Other tags stay a break no word reaches over.
+fn unmarked(text: &str) -> (String, Vec<(usize, usize, usize, bool)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for c in MARKUP.captures_iter(text) {
+        let whole = c.get(0).expect("a match");
+        if whole.start() > last {
+            parts.push((out.len(), last, whole.start(), true));
+            out.push_str(&text[last..whole.start()]);
+        }
+        last = whole.end();
+        let put = if c.get(3).is_some() {
+            '\0'
+        } else if let Some(entity) = c.get(4) {
+            match entity.as_str().to_ascii_lowercase().as_str() {
+                "&amp;" => '&',
+                "&lt;" => '<',
+                "&gt;" => '>',
+                "&quot;" => '"',
+                "&apos;" | "&#39;" => '\'',
+                _ => ' ',
+            }
+        } else {
+            continue;
+        };
+        parts.push((out.len(), whole.start(), whole.end(), false));
+        out.push(put);
+    }
+    if last < text.len() {
+        parts.push((out.len(), last, text.len(), true));
+        out.push_str(&text[last..]);
+    }
+    (out, parts)
+}
+
+/// (closing tags without their start, opening tags without their end) in `piece`; None when they cross.
+fn open_tags(piece: &str) -> Option<(usize, usize)> {
+    let mut closing = 0;
+    let mut opened: Vec<String> = Vec::new();
+    for c in TAG.captures_iter(piece) {
+        let name = c[2].to_lowercase();
+        if !c[3].is_empty() || name == "wbr" {
+            continue;
+        }
+        if c[1].is_empty() {
+            opened.push(name);
+        } else if opened.last() == Some(&name) {
+            opened.pop();
+        } else if opened.is_empty() {
+            closing += 1;
+        } else {
+            return None;
+        }
+    }
+    Some((closing, opened.len()))
+}
+
+/// The matches that have markup in them, as spans of `text`.
+fn marked_spans(words: &Words, text: &str) -> Vec<(usize, usize)> {
+    if !text.contains(['<', '&']) {
+        return Vec::new();
+    }
+    let (plain, parts) = unmarked(text);
+    if plain == text {
+        return Vec::new();
+    }
+    let part = |at: usize| parts[parts.partition_point(|p| p.0 <= at) - 1];
+    let mut spans = Vec::new();
+    for (from, to) in words.matches(&plain) {
+        let (start_out, start_in, _, copied) = part(from);
+        let mut start = if copied { start_in + from - start_out } else { start_in };
+        let (end_out, end_in, part_end, copied) = part(to - 1);
+        let mut end = if copied { end_in + to - end_out } else { part_end };
+        if text[start..end] == plain[from..to] {
+            continue; // no markup in it: found in the text itself
+        }
+        let mut tags = open_tags(&text[start..end]);
+        while tags.is_some_and(|t| t.0 > 0) {
+            // "<b>Ann</b> Lee": the <b> belongs to it
+            let from = text[..start].rfind('<').unwrap_or(start);
+            let Some(before) = TAG_BEFORE.find(&text[from..start]) else { break };
+            start = from + before.start();
+            tags = open_tags(&text[start..end]);
+        }
+        while tags.is_some_and(|t| t.1 > 0) {
+            let Some(after) = TAG_AFTER.find(&text[end..]) else { break };
+            end += after.end();
+            tags = open_tags(&text[start..end]);
+        }
+        if tags == Some((0, 0)) {
+            spans.push((start, end));
+        }
+    }
+    spans
+}
+
 /// The words a request uses: None while the setting is off or the list is empty.
 pub fn active_words(cfg: &ConfigStore) -> Option<Arc<Words>> {
     if !cfg.get_bool_any(&[ENABLED_KEY], false) {
@@ -206,16 +319,31 @@ impl Redaction {
     }
 
     pub fn redact(&mut self, words: &Words, text: &str) -> String {
-        let spans = glossary_spans(text);
+        let glossary = glossary_spans(text);
+        let free = |start: usize, end: usize, taken: &[(usize, usize)]| !taken.iter().any(|&(a, b)| start < b && end > a);
+        let mut marked: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in marked_spans(words, text) {
+            if free(start, end, &glossary) && free(start, end, &marked) {
+                marked.push((start, end));
+            }
+        }
+        let mut found: Vec<(usize, usize, bool)> = words
+            .matches(text)
+            .into_iter()
+            .filter(|&(start, end)| free(start, end, &glossary) && free(start, end, &marked))
+            .map(|(start, end)| (start, end, false))
+            .collect();
+        found.extend(marked.iter().map(|&(start, end)| (start, end, true)));
+        found.sort_unstable();
         let mut out = String::with_capacity(text.len());
         let mut done = 0;
-        for (start, end) in words.matches(text) {
+        for (start, end, has_markup) in found {
             let word = &text[start..end];
             let before = &text[..start];
             let tag = (before.ends_with('<') || before.ends_with("</"))
                 && !word.contains(' ')
                 && HTML_TAGS.contains(&format!(" {} ", word.to_lowercase()));
-            if tag || spans.iter().any(|&(a, b)| start < b && end > a) {
+            if tag && !has_markup {
                 continue;
             }
             let number = number_of(word, &self.literal);
@@ -318,6 +446,28 @@ mod tests {
         assert!(out.ends_with("\n\n* 글로서리이름 = Name"), "{out}");
         assert_eq!(r.count, 2);
         assert_eq!(r.restore(&out), text);
+    }
+
+    #[test]
+    fn a_whole_line_is_found_with_markup_in_it() {
+        for (word, text, sent) in [
+            ("나는 문을 열었다.", "<p>나는 <b>문을</b> 열었다.</p>", "<p>#</p>"),
+            ("漢字を読む", "<p><ruby>漢字<rt>かんじ</rt></ruby>を読む</p>", "<p>#</p>"),
+            ("を読む漢字", "<p>を読む<ruby>漢字<rt>かんじ</rt></ruby></p>", "<p>#</p>"),
+            ("A & B 회사", "<p>A &amp; B 회사</p>", "<p>#</p>"),
+            ("하나 둘", "<p>하나&nbsp;<b>둘</b></p>", "<p>#</p>"),
+            // not across paragraphs, and never half of a tag pair
+            ("김철수", "<p>김</p><p>철수</p>", "<p>김</p><p>철수</p>"),
+            ("나다", "<i>가나</i>다", "<i>가나</i>다"),
+        ] {
+            let (out, r) = run(&[word], text);
+            let expected = match r.words.keys().next() {
+                Some(n) => sent.replace('#', &format!("<Context_{n:04}>")),
+                None => sent.to_string(),
+            };
+            assert_eq!(out, expected, "{text}");
+            assert_eq!(r.restore(&out), text);
+        }
     }
 
     #[test]

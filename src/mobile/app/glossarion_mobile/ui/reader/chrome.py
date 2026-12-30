@@ -20,7 +20,7 @@ A small bookmark icon leads the bottom strip while the page on screen has a book
 
 ``SelectionChipRow`` floats above (or below) the page selection: the highlight colour dots (one tap marks the
 selection in that colour) · Note (marks it and opens the note) · Copy · Google Translate → {language} (Original
-mode) or Define on web · Add to glossary · Ask in chat. The row swipes sideways with no scrollbar drawn.
+mode) or Define on web · Add to glossary · Add to auto redaction · Ask in chat. The row swipes sideways with no scrollbar drawn.
 """
 
 from __future__ import annotations
@@ -468,13 +468,14 @@ class SelectionChipRow:
         on_chat: Callable[[str], Any],
         on_highlight: Optional[Callable[[str, str], Any]] = None,  # (text, colour)
         on_note: Optional[Callable[[str, str], Any]] = None,  # (text, colour): highlight and open the note
+        on_redact: Optional[Callable[[str], Any]] = None,  # the selected lines go to the Auto Redaction list
     ) -> None:
         self.text = ""
         self.original_mode = False
         self.colour = DEFAULT_COLOUR  # the colour Note uses (the last dot tapped)
         self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the row never covers the top bar
         self.handlers = {"copy": on_copy, "translate": on_translate, "define": on_define, "glossary": on_glossary,
-                         "chat": on_chat}
+                         "chat": on_chat, "redact": on_redact}
         self.on_highlight = on_highlight
         self.on_note = on_note
         self.dots = [colour_dot(name, on_click=lambda e, n=name: self._highlight(n), key=f"sel-hl-{name}")
@@ -492,7 +493,11 @@ class SelectionChipRow:
                                      on_click=lambda e: self._fire("glossary"), key="sel-glossary")
         self.chat_chip = ft.Chip(label=ft.Text("Ask in chat"), leading=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=16),
                                  on_click=lambda e: self._fire("chat"), key="sel-chat")
-        self.row = ft.Row([*highlight, self.copy_chip, self.web_chip, self.glossary_chip, self.chat_chip], spacing=6,
+        self.redact_chip = ft.Chip(label=ft.Text("Add to auto redaction"), leading=ft.Icon(ft.Icons.BORDER_COLOR, size=16),
+                                   on_click=lambda e: self._fire("redact"), visible=on_redact is not None,
+                                   key="sel-redact")
+        self.row = ft.Row([*highlight, self.copy_chip, self.web_chip, self.glossary_chip, self.redact_chip,
+                           self.chat_chip], spacing=6,
                           scroll=ft.ScrollMode.HIDDEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sel-chips")
         self.container = ft.Container(
             content=self.row,
@@ -507,8 +512,11 @@ class SelectionChipRow:
         )
 
     def show(self, text: str, *, original_mode: bool, target_language: str, rect: Optional[tuple],
-             height: float) -> None:
+             height: float, can_redact: bool = True) -> None:
         self.text = text
+        self.redact_chip.disabled = not can_redact
+        if isinstance(self.redact_chip.label, ft.Text):
+            self.redact_chip.label.value = "Add to auto redaction" + ("" if can_redact else " (raw view only)")
         self.original_mode = bool(original_mode)
         label = self.web_chip.label
         if isinstance(label, ft.Text):

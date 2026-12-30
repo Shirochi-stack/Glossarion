@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api } from "../../lib/api";
 import { useSettings } from "../../state/settings";
-import { AutoRedactionButton, mergeWordLines, storedWords, wordFileLines } from "./AutoRedaction";
+import { AutoRedactionButton, addLines, addedMessage, blockLines, mergeWordLines, storedWords, wordFileLines } from "./AutoRedaction";
 
 function mount(config: Record<string, unknown>) {
   const api = { patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })) };
@@ -52,6 +52,17 @@ describe("Auto Redaction management", () => {
     expect(await screen.findByText("two words")).toBeTruthy();
     expect(screen.getByText("#tag")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("Loaded 2 new, 1 skipped");
+  });
+
+  it("adds whole lines of a book from the reader", () => {
+    expect(addLines(["Seoul"], ["  김철수가  말했다. ", "seoul", ""])).toEqual({ words: ["김철수가 말했다.", "Seoul"], added: 1 });
+    expect(addedMessage(["가 나"], 1, true)).toBe("Added to auto redaction: 가 나");
+    expect(addedMessage(["가 나"], 1, false)).toContain("(Auto Redaction is off in Settings)");
+    expect(addedMessage(["가 나"], 0, true)).toBe("Already in the redaction list: 가 나");
+    expect(addedMessage(["a", "b"], 2, true)).toBe("Added 2 lines to auto redaction");
+    const p = document.createElement("p");
+    p.innerHTML = "<ruby>漢字<rt>かんじ</rt></ruby>を<b>読む</b><br/>둘째 줄";
+    expect(blockLines(p)).toEqual([{ text: "漢字を読む", end: 8 }, { text: "둘째 줄", end: 12 }]);
   });
 
   it("reads lists the way the engine does", () => {
