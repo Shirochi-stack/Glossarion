@@ -545,10 +545,11 @@ def character_names(entries, refs=None):
 def hand_added_names(refs, entries):
     """The characters of ``refs['characters']`` (typed with "+ Character", or given images) that the glossary does
     not have under any spelling (translated name, raw name, alias), in the order ``refs`` lists them."""
-    out = []
+    out, seen = [], set()
     for name in (refs or {}).get('characters') or ():
         name = _norm_space(name)
-        if name and not character_entries(entries, name) and all(name.casefold() != o.casefold() for o in out):
+        if name and name.casefold() not in seen and not character_entries(entries, name):
+            seen.add(name.casefold())
             out.append(name)
     return out
 

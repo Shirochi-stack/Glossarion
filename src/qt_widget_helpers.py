@@ -23,13 +23,14 @@
   also the Glossary Editor's Restore Backup.
 * ``FlowLayout`` / ``FlowRow`` - a wrapping row (the EPUB Library's tag chips and Book Details rows, the
   Interactive Images character cards' controls).
+* ``paint_check_box`` - Other Settings' checkbox for item delegates (picture grids, long checklists).
 """
 
 import html
 import os
 import time
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QInputMethodEvent, QPainter, QPen, QPixmap,
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTransform)
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QLabel,
@@ -259,6 +260,26 @@ class NavComboRow(QWidget):
         self.next_button.setVisible(show)
 
 
+def paint_check_box(painter, box, checked, hovered=False, enabled=True):
+    """Other Settings' checkbox in ``box`` (a QRect), for item delegates: a rounded square with a #5a9fd4 border,
+    filled with a white tick when ``checked``."""
+    painter.save()
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if not enabled:
+            painter.setOpacity(0.5)
+        painter.setPen(QPen(QColor('#7bb3e0' if hovered else '#5a9fd4'), box.width() / 12))
+        painter.setBrush(QColor('#5a9fd4') if checked else QColor(45, 45, 45, 220))
+        painter.drawRoundedRect(box, 3, 3)
+        if checked:
+            painter.setPen(QPen(QColor('white'), box.width() / 9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            x, y, s = box.left(), box.top(), box.width()
+            painter.drawLine(QPointF(x + s * 0.24, y + s * 0.52), QPointF(x + s * 0.43, y + s * 0.72))
+            painter.drawLine(QPointF(x + s * 0.43, y + s * 0.72), QPointF(x + s * 0.77, y + s * 0.30))
+    finally:
+        painter.restore()
+
+
 class CheckmarkDelegate(QStyledItemDelegate):
     """Paint an Other-Settings-styled checkbox on column 0.
 
@@ -468,6 +489,7 @@ class HalgakosLoadingWidget(QWidget):
     ICON_SIZE = 64
     PERIOD_S = 1.2
     STEP_DEGREES = 6
+    _FRAMES = {}   # {icon path: the turned icons}, shared by every loading display
 
     def __init__(self, text="Loading…", parent=None, icon_path=None):
         super().__init__(parent)
@@ -481,13 +503,16 @@ class HalgakosLoadingWidget(QWidget):
         self.icon_label.setFixedSize(96, 96)
         if icon_path is None:
             icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
-        self._frames = []
-        pixmap = QPixmap(icon_path) if icon_path and os.path.exists(icon_path) else QPixmap()
-        if not pixmap.isNull():
-            base = pixmap.scaled(self.ICON_SIZE, self.ICON_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.icon_label.setPixmap(base)
-            self._frames = [base.transformed(QTransform().rotate(angle), Qt.SmoothTransformation)
-                            for angle in range(0, 360, self.STEP_DEGREES)]
+        self._frames = self._FRAMES.get(icon_path, [])
+        if not self._frames:
+            pixmap = QPixmap(icon_path) if icon_path and os.path.exists(icon_path) else QPixmap()
+            if not pixmap.isNull():
+                base = pixmap.scaled(self.ICON_SIZE, self.ICON_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                self._frames = self._FRAMES[icon_path] = [
+                    base.transformed(QTransform().rotate(angle), Qt.SmoothTransformation)
+                    for angle in range(0, 360, self.STEP_DEGREES)]
+        if self._frames:
+            self.icon_label.setPixmap(self._frames[0])
         layout.addWidget(self.icon_label, 0, Qt.AlignCenter)
         self.text_label = QLabel(text)
         self.text_label.setAlignment(Qt.AlignCenter)
@@ -1431,10 +1456,18 @@ class FlowLayout(QLayout):
         self._items = []
         self._horizontal_spacing = int(horizontal_spacing)
         self._vertical_spacing = int(vertical_spacing)
+        self._heights = {}      # {width: height} and the smallest size, until something in the row changes: a
+        self._minimum = None    # list of rows asks for them again and again while it lays itself out
         self.setContentsMargins(0, 0, 0, 0)
+
+    def invalidate(self):
+        self._heights = {}
+        self._minimum = None
+        super().invalidate()
 
     def addItem(self, item):
         self._items.append(item)
+        self.invalidate()
 
     def count(self):
         return len(self._items)
@@ -1446,14 +1479,19 @@ class FlowLayout(QLayout):
 
     def takeAt(self, index):
         if 0 <= index < len(self._items):
-            return self._items.pop(index)
+            item = self._items.pop(index)
+            self.invalidate()
+            return item
         return None
 
     def hasHeightForWidth(self):
         return True
 
     def heightForWidth(self, width):
-        return self._do_layout(QRect(0, 0, max(0, int(width)), 0), True)
+        width = max(0, int(width))
+        if width not in self._heights:
+            self._heights[width] = self._do_layout(QRect(0, 0, width, 0), True)
+        return self._heights[width]
 
     def setGeometry(self, rect):
         super().setGeometry(rect)
@@ -1463,12 +1501,15 @@ class FlowLayout(QLayout):
         return self.minimumSize()
 
     def minimumSize(self):
+        if self._minimum is not None:
+            return QSize(self._minimum)
         size = QSize()
         for item in self._items:
             if not item.isEmpty():
                 size = size.expandedTo(item.minimumSize())
         left, top, right, bottom = self.getContentsMargins()
-        return size + QSize(left + right, top + bottom)
+        self._minimum = size + QSize(left + right, top + bottom)
+        return QSize(self._minimum)
 
     def _do_layout(self, rect, test_only):
         left, top, right, bottom = self.getContentsMargins()

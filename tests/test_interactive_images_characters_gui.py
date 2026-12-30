@@ -106,10 +106,10 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
     assert mira.entry.text() == 'Mira: a young mage' and not mira.entry.isHidden()
     assert editor._cards['Tomas'].entry.text() == 'Tomas'
     assert mira.profile_btn.text() == 'Generate profile' and mira.art_btn.text() == 'Generate art'
-    # no Save button (the profile saves itself); Remove is in the ⋯ menu
-    assert not hasattr(mira, 'save_btn') and not hasattr(mira, 'remove_btn')
-    assert mira.more_btn.text() == '⋯' and mira.more_btn.menu().actions() == [mira.remove_action]
-    assert mira.remove_action.text() == 'Remove character…'
+    # no Save button (the profile saves itself); one direct Delete button, no menu
+    assert not hasattr(mira, 'save_btn') and not hasattr(mira, 'more_btn')
+    assert mira.delete_btn.text() == '🗑 Delete' and mira.delete_btn.menu() is None
+    assert mira.delete_btn.toolTip() == "Remove this character's reference images and profile"
     # the entry types row is the Emergency Glossary Compliance one, the dropdown in the house style
     combo = editor.types_row.findChild(QComboBox)
     assert [combo.itemText(i) for i in range(combo.count())] == ['Characters', 'All', 'Custom']
@@ -124,7 +124,8 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
         'interactive_images_reference_sheets': 4, 'interactive_images_reference_sheets_sent': 2,
         'interactive_images_skip_unspecified_art': True, 'interactive_images_auto_expand': True,
         'interactive_images_auto_expand_mode': 'characters', 'interactive_images_auto_expand_custom_types': [],
-        'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': ''}
+        'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': '',
+        'interactive_images_style_reference_crops': {}}
     # minimum letters (the compliance slider): Tomas has 5 letters, Mira and Hana 4
     assert editor.min_slider.maximum() == 10 and editor.min_slider.objectName() == 'interactive_images_reference_min_chars'
     editor.min_slider.setValue(5)
@@ -323,10 +324,10 @@ def test_add_own_image_and_remove(book, monkeypatch):
     core.set_profile(editor.refs, 'Mira', 'Tall.', 'auto')
     editor.save()
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
-    editor._cards['Mira'].remove_action.trigger()                       # declined: everything stays
+    editor._cards['Mira'].delete_btn.click()                            # declined: everything stays
     assert core.load_references(str(book))['characters']['Mira']
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
-    editor._cards['Mira'].remove_action.trigger()
+    editor._cards['Mira'].delete_btn.click()
     refs = core.load_references(str(book))
     assert 'Mira' not in refs['characters'] and 'Mira' not in refs['profiles']
     assert not list((book / core.INTERACTIVE_FOLDER / 'references').glob('mira_*'))     # the file is deleted too

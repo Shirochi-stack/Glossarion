@@ -312,6 +312,24 @@ def _files_signature(files):
     return tuple(out)
 
 
+def _json_list_items(text):
+    """The elements of a JSON list, one at a time: ``json.load`` of a whole book holds the interpreter (and so the
+    window) until its last chapter is read. Any other JSON gives nothing; a broken list raises ``ValueError``."""
+    decoder, space = json.JSONDecoder(), json.decoder.WHITESPACE
+    at = space.match(text, 0).end()
+    if text[at:at + 1] != '[':
+        return
+    at = space.match(text, at + 1).end()
+    while text[at:at + 1] != ']':
+        item, at = decoder.raw_decode(text, at)
+        yield item
+        at = space.match(text, at).end()
+        if text[at:at + 1] == ',':
+            at = space.match(text, at + 1).end()
+        elif text[at:at + 1] != ']':
+            raise ValueError("not a JSON list")
+
+
 def _source_texts(files, stop=None):
     """The HTML / text of ``files`` (:func:`frequency_sources`): each chapter body of a ``chapters_full.json``, each
     HTML document of an EPUB, else the file itself."""
@@ -324,8 +342,10 @@ def _source_texts(files, stop=None):
         try:
             if lower.endswith('.json'):
                 with open(path, 'r', encoding='utf-8') as handle:
-                    chapters = json.load(handle)
-                for chapter in chapters if isinstance(chapters, list) else ():
+                    text = handle.read()
+                for chapter in _json_list_items(text):
+                    if stop is not None and stop.is_set():
+                        return
                     if isinstance(chapter, dict) and chapter.get('body'):
                         yield str(chapter['body'])
             elif lower.endswith('.epub'):

@@ -205,11 +205,9 @@ def _wait_for(condition, seconds=10):
 
 
 def _shown(dlg):
-    """The visible boxes' values in the list's order."""
-    layout = dlg.checkboxes['Mira'].parentWidget().layout()
-    by_box = {id(cb): value for value, cb in dlg.checkboxes.items()}
-    order = [by_box.get(id(layout.itemAt(i).widget())) for i in range(layout.count())]
-    return [v for v in order if v is not None and not dlg.checkboxes[v].isHidden()]
+    """The visible rows' values in the list's order."""
+    assert dlg.shown_values() == [v for v in dlg.shown_values() if not dlg.checkboxes[v].isHidden()]
+    return dlg.shown_values()
 
 
 def test_pick_characters_counts_off_the_gui_thread_then_sorts_by_frequency(book, qt, monkeypatch):
@@ -309,8 +307,7 @@ def test_the_checklist_sort_dropdown_is_generic(qt):
     items = [('A', 'Ann'), ('B', 'Bo'), ('C', 'Cy')]
     dlg = build_checklist_dialog(host, None, "Pick", "Tick:", items, ['B'], sorts=("By size", "Given order"))
     try:
-        layout = dlg.checkboxes['A'].parentWidget().layout()
-        order = lambda: [layout.itemAt(i).widget().text() for i in range(len(items))]  # noqa: E731
+        order = lambda: [dlg.checkboxes[value].text() for value in dlg.shown_values()]  # noqa: E731
         assert dlg.sort_note.isHidden() and order() == ['Ann', 'Bo', 'Cy']
         dlg.set_badges({'A': '1', 'C': '9'})
         dlg.set_order(0, ['C', 'A'])                     # a value the order leaves out keeps its place after them

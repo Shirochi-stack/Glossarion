@@ -575,7 +575,7 @@ def test_the_profile_box_saves_itself_after_a_pause_and_keeps_its_undo(book, qt_
     assert box.toPlainText() == 'Short.'
 
 
-def test_remove_is_in_the_more_menu_and_the_priority_slider_saves(book, qt_cleanup, monkeypatch):
+def test_delete_is_one_button_and_the_priority_slider_saves(book, qt_cleanup, monkeypatch):
     import interactive_images_gui as ixg
 
     editor = _editor(book)
@@ -588,13 +588,13 @@ def test_remove_is_in_the_more_menu_and_the_priority_slider_saves(book, qt_clean
     editor._render()
     assert editor._cards['Mira'].priority_slider.value() == 4
     mira.set_expanded(True)
-    assert mira.more_btn.text() == '⋯' and [a.text() for a in mira.more_btn.menu().actions()] == ['Remove character…']
+    assert mira.delete_btn.text() == '🗑 Delete' and mira.delete_btn.menu() is None
     core.set_profile(editor.refs, 'Mira', 'Tall.', 'auto')
     editor.save()
     _type(mira.profile, ' typing')                                    # pending: removed with the rest
     asked = []
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: asked.append(text) or True)
-    mira.remove_action.trigger()
+    mira.delete_btn.click()
     refs = core.load_references(str(book))
     assert asked and 'Mira' not in refs['profiles'] and core.character_priority(refs, 'Mira') == 0
     assert not mira.autosave_timer.isActive()
