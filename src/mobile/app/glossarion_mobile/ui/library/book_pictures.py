@@ -8,8 +8,8 @@ hands over its own ``refs`` and save (its cards then show the change); the Book 
 
 * the menu: 🔍 Open · 🔄 Regenerate sheet · Regenerate sheet from… (a choice of the character's other drawn sheets,
   never one that would make a loop, never for the first sheet) · ✏ Rename sheet… / Rename image… · ◀ Move left ·
-  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous version brings it back);
-* the art versions per character: ◀ Previous version / Next version ▶ (``core.undo_art`` / ``core.redo_art``) and
+  Move right ▶ · 🗑 Delete sheet… (one question; ◀ Previous brings it back);
+* the art versions per character: ◀ Previous / Next ▶ (``core.undo_art`` / ``core.redo_art``) and
   ✔ Use this version (``core.switch_art_version``).
 """
 
@@ -21,6 +21,8 @@ import os
 from typing import Any, Awaitable, Callable, Optional, Sequence, Union
 
 import flet as ft
+
+from glossarion_mobile.ui.library import thumbs
 
 __all__ = ["BookPictures", "PICTURE_ACTIONS", "interactive_job_running", "picture_menu_items"]
 
@@ -56,13 +58,20 @@ def interactive_job_running(ctx: Any, folder: str) -> bool:
         log.debug("reading the job queue failed", exc_info=True)
         return False
     wanted = os.path.normcase(os.path.abspath(folder))
-    for snap in (getattr(view, "active", None), *tuple(getattr(view, "queue", ()) or ())):
-        if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") != KIND:
-            continue
-        inputs = getattr(getattr(snap, "spec", None), "inputs", None) or ()
-        if any(os.path.normcase(os.path.abspath(str(path))) == wanted for path in inputs if path):
+    for snap in (getattr(view, "active", None), *tuple(getattr(view, "running", ()) or ()),
+                 *tuple(getattr(view, "queue", ()) or ())):
+        if snap is not None and not getattr(snap, "is_terminal", True) and is_book_job(snap, wanted):
             return True
     return False
+
+
+def is_book_job(snap: Any, folder: str) -> bool:
+    """Whether ``snap`` is an Interactive Images job on ``folder`` (relative, absolute or another spelling of it)."""
+    if getattr(snap, "kind", "") != KIND:
+        return False
+    wanted = os.path.normcase(os.path.abspath(folder))
+    inputs = getattr(getattr(snap, "spec", None), "inputs", None) or ()
+    return any(os.path.normcase(os.path.abspath(str(path))) == wanted for path in inputs if path)
 
 
 class BookPictures:
@@ -159,7 +168,7 @@ class BookPictures:
         if self._begin is not None:
             self._begin()
         refs = self.refs()
-        result = await self.ctx.io(_core().art_change, self.folder, refs, name, label, lambda: change(refs))
+        result = await self.ctx.io(thumbs.moving_files, _core().art_change, self.folder, refs, name, label, lambda: change(refs))
         await self._write(refs)
         return result
 
@@ -219,11 +228,11 @@ class BookPictures:
         return deleted
 
     async def undo(self, name: str) -> Optional[str]:
-        """**◀ Previous version**: the label of the change it steps over, or None."""
+        """**◀ Previous**: the label of the change it steps over, or None."""
         return await self._step(name, _core().undo_art)
 
     async def redo(self, name: str) -> Optional[str]:
-        """**Next version ▶**."""
+        """**Next ▶**."""
         return await self._step(name, _core().redo_art)
 
     async def use_version(self, name: str, index: int) -> Optional[bool]:
@@ -238,7 +247,7 @@ class BookPictures:
         if self._begin is not None:
             self._begin()
         refs = self.refs()
-        label = await self.ctx.io(step, self.folder, refs, name)
+        label = await self.ctx.io(thumbs.moving_files, step, self.folder, refs, name)
         if label is None:
             return None
         await self._write(refs)

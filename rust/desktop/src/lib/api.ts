@@ -705,6 +705,8 @@ export interface InteractiveCharacter {
 /** One picture of a card (PySide6 core character_pictures and the picture menu). */
 export interface InteractivePicture {
   rel: string;
+  /** This state of the file (its size and change time), for its URL. */
+  stamp?: string;
   /** Glossarion drew it (a reference sheet); false = your own image. */
   drawn: boolean;
   /** The name you gave it, else its sheet's label; "reference sheet" / "your image" without one. */
@@ -747,6 +749,11 @@ export interface InteractiveGalleryItem {
   picture_versions?: number;
   /** A chapter picture's chapter file (📄 Go to chapter opens it). */
   chapter_path?: string;
+  /** This state of the file (its size and change time): a picture drawn again has another one. */
+  stamp?: string;
+  /** The picture's size (0 = unknown): the tile takes its shape before it loads. */
+  width?: number;
+  height?: number;
 }
 
 /** One preset of the Fix this image window: the built-ins first (read-only), then your own. */
@@ -810,7 +817,7 @@ export interface InteractiveReplaceArt {
   has_generated: boolean;
   note: string;
   /** From generated images…'s picker: each picture (inside Interactive_Images/) and its caption. */
-  generated?: Array<{ rel: string; caption: string }>;
+  generated?: Array<{ rel: string; caption: string; stamp?: string }>;
   /** The picker's titles (`{name}`: the character). */
   picker_titles?: { book: string; generated: string };
 }
@@ -825,6 +832,9 @@ export interface InteractivePick {
   state: string;
 }
 
+const pictureUrlTail = (version: string, thumb: number) =>
+  `${version ? `&v=${encodeURIComponent(version)}` : ""}${thumb ? `&thumb=${thumb}` : ""}`;
+
 /** Pick characters' mention counts (PySide6 `pick_frequencies`). */
 export interface InteractivePickFrequency {
   /** `{name: mentions}` of every entry of the list. */
@@ -835,7 +845,24 @@ export interface InteractivePickFrequency {
   kind: string;
 }
 
+/** A crop: left, top, right, bottom as fractions (0..1) of the upright picture. */
+export type CropBox = [number, number, number, number];
+
+/** The Art style reference picture of one choice, and its crop (null = the whole picture). */
+export interface InteractiveStylePicture {
+  /** False: there is no picture (None, or a missing file). */
+  available: boolean;
+  name?: string;
+  key?: string;
+  box?: CropBox | null;
+  stamp?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface InteractiveReferences {
+  /** The glossary the characters come from (also when Glossary Mode keeps it out of translation). */
+  glossary_note?: string;
   pick: InteractivePick;
   characters: InteractiveCharacter[];
   /** The book's narrator ("I"), or null. */
@@ -1869,12 +1896,24 @@ export class Api {
    * Generate profile / Generate art / Add additional art of one card or all the selected cards at once (one job, one
    * request per entry, in parallel with batch mode, each result saved as it arrives).
    */
-  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "additional", versions = 1) =>
+  interactiveGenerate = (folder: string, names: string[], step: "profile" | "art" | "both" | "additional", versions = 1) =>
     this.request<JobInfo>("/api/interactive-images/generate", {
       method: "POST",
       // Regenerate art ▾: `versions` above 1 draws that many new versions, each kept as its own version
       body: JSON.stringify(versions > 1 ? { folder, names, step, versions } : { folder, names, step }),
     });
+  /** Generate references: what the characters the settings select still lack, as one job. */
+  interactiveGenerateMissing = (folder: string, step: "profile" | "art" | "both") =>
+    this.request<JobInfo>("/api/interactive-images/generate", {
+      method: "POST",
+      body: JSON.stringify({ folder, step, missing: true }),
+    });
+  /** ✨ Expand Art style reference: starts the job; its output is the new picture, already stored as the art style. */
+  interactiveExpandStyle = (folder: string) =>
+    this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder }) });
+  /** How many chapters an Interactive Images run of the book would make pictures for, and how many characters it makes first. */
+  interactivePending = (folder: string) =>
+    this.request<{ chapters: number; characters: number }>("/api/interactive-images/pending", { method: "POST", body: JSON.stringify({ folder }) });
   /** A card picture's Regenerate sheet (from… `parent`, stored as its parent): starts the card's job. */
   interactiveRegenerateSheet = (folder: string, name: string, rel: string, parent?: string) =>
     this.request<JobInfo>("/api/interactive-images/regenerate-sheet", {
@@ -1894,6 +1933,29 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, file, prompt, preset }),
     });
+  /** 🛠 Fix selected (with `prompt`) / 🔄 Regenerate selected of several chapter pictures: one job, in parallel. */
+  interactiveRedrawImages = (folder: string, files: string[], fix?: { prompt: string; preset: string }) =>
+    this.request<JobInfo>("/api/interactive-images/redraw-images", {
+      method: "POST",
+      body: JSON.stringify({ folder, files, ...fix }),
+    });
+  /** The Art style reference picture of `choice` and its crop. */
+  interactiveStylePicture = (folder: string, choice: string) =>
+    this.request<InteractiveStylePicture>("/api/interactive-images/style-picture", {
+      method: "POST",
+      body: JSON.stringify({ folder, choice }),
+    });
+  /** ✂ Crop… saved: `box` null = the whole picture. The picture file is not changed. */
+  interactiveStyleCrop = (folder: string, choice: string, box: CropBox | null) =>
+    this.request<InteractiveStylePicture>("/api/interactive-images/style-crop", {
+      method: "POST",
+      body: JSON.stringify({ folder, choice, box }),
+    });
+  /** The Art style reference picture's URL (`crop`: its cropped part); `version` changes with the file and the crop. */
+  interactiveStylePictureUrl = (folder: string, choice: string, crop: boolean, version = "", thumb = 0): string =>
+    this.assetUrl(
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&style=${encodeURIComponent(choice)}${crop ? "&crop=1" : ""}${pictureUrlTail(version, thumb)}`,
+    ) ?? "";
   /** The Fix this image window's presets. */
   interactiveFixPresets = () => this.request<InteractiveFixPresets>("/api/interactive-images/fix-presets");
   /** 💾 Save as preset… of the Fix window (a built-in name is refused). */
@@ -1926,7 +1988,7 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, items }),
     });
-  /** ◀ Previous version / Next version ▶ of a chapter picture: version `index` becomes the chapter's picture. */
+  /** ◀ Previous / Next ▶ of a chapter picture: version `index` becomes the chapter's picture. */
   interactivePictureVersion = (folder: string, file: string, index: number) =>
     this.request<{ version: number; versions: number }>("/api/interactive-images/picture-version", {
       method: "POST",
@@ -1940,17 +2002,18 @@ export class Api {
       body: JSON.stringify(versionsOf ? { folder, versions_of: versionsOf } : { folder }),
     });
   /** A picture of one of `name`'s art versions (the card's file, or kept in the art history folder). */
-  interactiveVersionPictureUrl = (folder: string, name: string, rel: string): string =>
+  interactiveVersionPictureUrl = (folder: string, name: string, rel: string, version = "", thumb = 0): string =>
     this.assetUrl(
-      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}&version_of=${encodeURIComponent(name)}`,
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}&version_of=${encodeURIComponent(name)}${pictureUrlTail(version, thumb)}`,
     ) ?? "";
   /**
    * A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. `version`
-   * (the file's size and change time) lets the webview keep the picture until the file changes.
+   * (the file's size and change time) lets the webview keep the picture until the file changes. `thumb`: a
+   * reduced copy at most that many pixels on its long side.
    */
-  interactivePictureUrl = (folder: string, rel: string, book = false, version = ""): string =>
+  interactivePictureUrl = (folder: string, rel: string, book = false, version = "", thumb = 0): string =>
     this.assetUrl(
-      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}${version ? `&v=${encodeURIComponent(version)}` : ""}`,
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}${pictureUrlTail(version, thumb)}`,
     ) ?? "";
   builtinStylePictureUrl = (value: string): string =>
     this.assetUrl(`/api/interactive-images/picture?builtin=${encodeURIComponent(value)}`) ?? "";

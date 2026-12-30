@@ -19,7 +19,7 @@ import flet as ft
 
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components._handlers import call_handler
-from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
+from glossarion_mobile.ui.components.dialogs import ConfirmDialog, center_answers, close_dialog
 from glossarion_mobile.ui.components.sheet import scroll_sheet
 from glossarion_mobile.ui.library.common import LibraryContext
 
@@ -142,8 +142,9 @@ def _scripted(ctx: Any, kind: str, title: str, body: str) -> Any:
 
 
 async def ask(ctx: Any, *, title: str, body: str = "", confirm: str = "Yes", cancel: str = "No",
-              destructive: bool = False, items: Any = None) -> bool:
-    """A ConfirmDialog awaited as a bool (the desktop Yes/No message boxes). Without a page: True.
+              destructive: bool = False, items: Any = None, centered: bool = False, extras: Any = None) -> bool:
+    """A ConfirmDialog awaited as a bool (the desktop Yes/No message boxes). Without a page: True. ``centered``: both
+    buttons in the middle, No (``cancel``) has the focus, and Escape or a tap outside is a No.
 
     A dialog closed any other way (the system back gesture closes Flutter dialog routes even
     when modal) answers No, so no caller waits forever."""
@@ -155,10 +156,14 @@ async def ask(ctx: Any, *, title: str, body: str = "", confirm: str = "Yes", can
     loop = asyncio.get_running_loop()
     answer: asyncio.Future = loop.create_future()
     dialog = ConfirmDialog(title=title, body=body, confirm_label=confirm, cancel_label=cancel, destructive=destructive,
-                           items=items, on_confirm=lambda: answer.done() or answer.set_result(True),
+                           items=items, extras=extras, on_confirm=lambda: answer.done() or answer.set_result(True),
                            on_cancel=lambda: answer.done() or answer.set_result(False))
     # set before show_dialog (Flet wraps the handler present when the dialog opens)
     dialog.dialog.on_dismiss = lambda e: answer.done() or answer.set_result(False)
+    if centered:
+        center_answers(dialog.dialog, ctx.page)
+        dialog.dialog.modal = False
+        dialog.cancel_button.autofocus = True
     ctx.show(dialog)
     ctx.extras["last_dialog"] = dialog
     return bool(await answer)

@@ -18,7 +18,11 @@ reference art are made without a translation (``interactive_images_runner.build_
 counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
 Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
 is kept as a version. With ``fix_image`` (``{"file", "prompt"}``: the Gallery's Fix this image…) the picture is sent
-back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``).
+back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``). With
+``redraw_images`` (``{"files": [...], "prompt": str | None}``: the Gallery's Fix selected / Regenerate selected) several
+pictures are redrawn at the same time (``interactive_images_runner.redraw_images``; None = regenerate). With
+``expand_style_reference`` (Characters › Expand Art style reference) one new picture is drawn in the selected art style
+and becomes the art style reference in the app's settings (``interactive_images_runner.expand_style_reference``).
 """
 
 from __future__ import annotations
@@ -86,6 +90,12 @@ def run(ctx: Any) -> dict:
     if isinstance(fix, dict):
         return _run_fix_image(ctx, core, runner, owner, config, folder, str(fix.get("file") or ""),
                               str(fix.get("prompt") or ""))
+    several = ctx.params.get("redraw_images")
+    if isinstance(several, dict):
+        return _run_redraw_images(ctx, core, runner, owner, config, folder, [str(f) for f in several.get("files") or ()],
+                                  several.get("prompt"))
+    if ctx.params.get("expand_style_reference"):
+        return _run_expand_style(ctx, core, runner, owner, config, folder)
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -183,6 +193,57 @@ def _run_fix_image(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, fo
     return {"ok": True, "outputs": []}
 
 
+def _run_redraw_images(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str, files: list,
+                       prompt: Any) -> dict:
+    """Gallery › Fix selected / Regenerate selected: ``interactive_images_runner.redraw_images`` with one progress step
+    per picture. A failed picture does not fail the job unless every one failed."""
+    label = "Regenerating pictures" if prompt is None else "Fixing pictures"
+    total, done, lock = len(files), [0], threading.Lock()
+    ctx.phase(label)
+    ctx.host.emit("progress", label=label, completed=0, total=total)
+
+    def on_result(_result: Any) -> None:
+        with lock:
+            done[0] += 1
+            ctx.host.emit("progress", label=label, completed=done[0], total=total)
+
+    result = runner.redraw_images(
+        config, folder, files, None if prompt is None else str(prompt), stop_event=_CtxStop(ctx), log=ctx.log,
+        batch=runner.batch_settings_from_owner(owner), glossary_path=core.find_book_glossary(folder, owner) or "",
+        recompile=runner.owner_recompiler(owner), on_result=on_result)
+    ctx.set_result(redraw_images={"done": result.done, "total": len(result.results) or total, "fix": prompt is not None,
+                                  "failed": [[item.file, str(item.error)] for item in result.failed],
+                                  "stopped": bool(result.stopped), "error": result.error,
+                                  "summary": result.summary()})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.error or not result.done:
+        return {"ok": False, "outputs": [], "error": result.summary()}
+    ctx.phase(result.summary())
+    return {"ok": True, "outputs": []}
+
+
+def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str) -> dict:
+    """The new picture is stored as the art style here, not by the screen, which may be closed by then."""
+    ctx.phase("Expanding the art style reference")
+    result = runner.expand_style_reference(config, folder, stop_event=_CtxStop(ctx), log=ctx.log,
+                                           batch=runner.batch_settings_from_owner(owner))
+    store = getattr(getattr(ctx, "service", None), "config_store", None)
+    if result.ok and store is not None:
+        values: dict = {}
+        core.set_expanded_style_reference(values, result.path)
+        store.set_many(values)
+        store.flush()
+    ctx.set_result(expand_style_reference={"path": result.path if result.ok else "", "stopped": result.stopped,
+                                           "error": result.error})
+    if result.ok:
+        ctx.phase("Art style reference expanded")
+        return {"ok": True, "outputs": []}
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    return {"ok": False, "outputs": [], "error": result.error or "no picture was made"}
+
+
 def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any, folder: str,
                     references: dict) -> dict:
     """Tools > Interactive Images > Characters: ``params["references"]`` = ``{"names": [...] | None, "steps":
@@ -209,7 +270,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     else:
         total = len(core.selected_reference_characters(core.load_glossary_entries(folder, glossary or None, owner, config), config,
                                                        core.load_references(folder)))
-    done = [0]
+    finished, lock = [], threading.Lock()
     ctx.phase("Character references")
     ctx.host.emit("progress", label="Character references", completed=0, total=total)
 
@@ -217,9 +278,11 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
         if status == "start":
             ctx.phase(f"Character references: {name}")
             return
-        done[0] += 1
-        ctx.host.emit("progress", label="Character references", completed=min(done[0], max(total, 1)),
-                      total=total)
+        with lock:
+            finished.append(name)   # (twice when a character's profile failed and its art was still drawn)
+            ctx.set_result(references_finished=list(finished))   # these cards stop saying "working…"
+            ctx.host.emit("progress", label="Character references", completed=min(len(set(finished)), max(total, 1)),
+                          total=total)
 
     result = runner.build_character_references(
         config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,

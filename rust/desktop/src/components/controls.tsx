@@ -585,7 +585,7 @@ export function KeyValueField({ value, onChange, disabled }: {
 export const ANSWER_BUTTON = "min-w-[140px]";
 
 /** In-app modal replacing broken `window.confirm()` on Linux WebKitGTK. */
-export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, centered = false, children }: {
+export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, onConfirm, onCancel, choices, onChoice, centered = false, defaultCancel = false, children }: {
   open: boolean; title: string; message: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean;
   onConfirm: () => void; onCancel: () => void;
   /** Several answers instead of one Confirm button, one under the other; the first is the suggested one. */
@@ -593,6 +593,8 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
   onChoice?: (id: string) => void;
   /** The buttons in the middle and equally wide ({@link ANSWER_BUTTON}). */
   centered?: boolean;
+  /** The Cancel button has the focus: Enter answers No. */
+  defaultCancel?: boolean;
   /** More controls between the message and the buttons. */
   children?: ReactNode;
 }) {
@@ -629,6 +631,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
       <div className={`mt-5 flex ${centered ? "justify-center gap-3.5" : "justify-end gap-2"}`}>
         <button
           type="button"
+          autoFocus={defaultCancel}
           onClick={onCancel}
           className={`rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover ${centered ? ANSWER_BUTTON : ""}`}
         >
@@ -647,6 +650,16 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
         )}
       </div>
     </Modal>
+  );
+}
+
+/** A question before paid requests: Yes / No in the middle, No unless you pick Yes. */
+export interface Question { title: string; message: string; onYes: () => void }
+
+export function QuestionModal({ question, onClose }: { question: Question | null; onClose: () => void }) {
+  return (
+    <ConfirmModal open={!!question} title={question?.title ?? ""} message={question?.message ?? ""} centered defaultCancel
+      confirmLabel="Yes" cancelLabel="No" onCancel={onClose} onConfirm={() => { onClose(); question?.onYes(); }} />
   );
 }
 

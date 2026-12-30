@@ -436,11 +436,115 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
         return None
 
 
+class ChecklistRow:
+    """One entry of :func:`build_checklist_dialog`'s list, with a checkbox's few methods (the list draws only the rows
+    in view: a checkbox widget for each of a glossary's 1200 names took a second to lay out)."""
+
+    __slots__ = ('dialog', 'value', 'label', 'base', 'tip', 'badge', 'checked', 'hidden')
+
+    def __init__(self, dialog, value, label, base, tip, checked):
+        self.dialog, self.value, self.label, self.base, self.tip = dialog, value, label.casefold(), base, tip
+        self.badge, self.checked, self.hidden = '', checked, False
+
+    def text(self):
+        return f"{self.base} · {self.badge}" if self.badge else self.base
+
+    def toolTip(self):
+        return self.tip
+
+    def isChecked(self):
+        return self.checked
+
+    def setChecked(self, checked):
+        self.checked = bool(checked)
+        self.dialog.list.viewport().update()
+
+    def isHidden(self):
+        return self.hidden
+
+
+def _checklist_view(dialog):
+    """The list of :func:`build_checklist_dialog`: its rows are painted (Other Settings' checkbox and the text), a
+    click anywhere on a row or Space ticks it."""
+    from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate
+    from qt_widget_helpers import paint_check_box
+
+    class Model(QAbstractListModel):
+        rows = ()
+
+        def rowCount(self, parent=QModelIndex()):
+            return 0 if parent.isValid() else len(self.rows)
+
+        def data(self, index, role=Qt.DisplayRole):
+            row = self.rows[index.row()] if 0 <= index.row() < len(self.rows) else None
+            if row is None:
+                return None
+            if role in (Qt.DisplayRole, Qt.AccessibleTextRole):
+                return row.text()
+            if role == Qt.ToolTipRole:
+                return row.tip or None
+            if role == Qt.CheckStateRole:
+                return Qt.Checked if row.checked else Qt.Unchecked
+            return None
+
+        def show(self, rows):
+            self.beginResetModel()
+            self.rows = list(rows)
+            self.endResetModel()
+
+    class Delegate(QStyledItemDelegate):
+        BOX = 14
+
+        def sizeHint(self, option, index):
+            return QSize(120, option.fontMetrics.height() + 9)
+
+        def paint(self, painter, option, index):
+            row = index.model().rows[index.row()]
+            hovered = bool(option.state & QStyle.State_MouseOver)
+            rect = option.rect
+            if hovered or option.state & QStyle.State_HasFocus:
+                painter.fillRect(rect, QColor('#2a2d33'))
+            paint_check_box(painter, QRect(rect.left() + 6, rect.center().y() - self.BOX // 2, self.BOX, self.BOX),
+                            row.checked, hovered)
+            text = rect.adjusted(6 + self.BOX + 8, 0, -4, 0)
+            painter.setPen(QColor('#e2e8f0'))
+            painter.setFont(option.font)
+            painter.drawText(text, int(Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine),
+                             option.fontMetrics.elidedText(row.text(), Qt.ElideRight, text.width()))
+
+    class View(QListView):
+        def keyPressEvent(self, event):
+            if event.key() == Qt.Key_Space and self.currentIndex().isValid():
+                toggle(self.currentIndex())
+                event.accept()
+                return
+            super().keyPressEvent(event)
+
+    view = View(dialog)
+    view.setModel(Model(view))
+    view.setItemDelegate(Delegate(view))
+    view.setUniformItemSizes(True)
+    view.setMouseTracking(True)
+    view.setSelectionMode(QAbstractItemView.NoSelection)
+    view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+    view.setStyleSheet("QListView { background-color: #1e1e1e; border: 1px solid #3a4555; outline: none; }")
+
+    def toggle(index):
+        row = view.model().rows[index.row()]
+        row.setChecked(not row.checked)
+    view.clicked.connect(toggle)
+    view.doubleClicked.connect(toggle)   # its second release is no "clicked": two quick clicks tick and untick
+    return view
+
+
 def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None,
                            search=None, kinds=None, groups=None, group_texts=("All", "None"), sorts=None,
-                           sort_tooltip=None):
+                           sort_tooltip=None, loading="Loading…"):
     """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
-    ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
+    ``prompt``, one checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
     the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
     the list. ``search``: a search box with that placeholder above the list (it matches a box's label or tooltip).
     ``kinds``: ``{value: kind}``, adds a dropdown ("All types", then each kind with its count) beside the search.
@@ -452,12 +556,18 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     a grey note after it (``dlg.sort_note``, hidden until given a text); ``dlg.set_order(index, values)`` gives the
     order of sort ``index`` (until then, and for an index never given one, ``items`` order) and
     ``dlg.set_badges({value: text})`` puts " · text" after a box's label. A new order moves the boxes and keeps
-    their ticks. Not shown:
+    their ticks. ``items`` None: the dialog opens with the spinning Halgakos over ``loading`` and Save greyed out,
+    until ``dlg.set_items(items, checked, kinds, groups, prompt)`` fills it (give ``kinds`` / ``groups`` ``{}`` here
+    to have their dropdowns). Not shown:
     ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
-    else None. ``dlg.checkboxes`` maps each value to its checkbox."""
-    from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget,
-                                   QLineEdit, QComboBox)
+    else None. ``dlg.checkboxes`` maps each value to its :class:`ChecklistRow`; ``dlg.shown_values()`` lists the
+    values in view, in the list's order."""
+    from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit, QComboBox,
+                                   QStackedWidget)
+    from qt_widget_helpers import HalgakosLoadingWidget, style_combo
 
+    waiting = items is None
+    has_kinds, has_groups = (kinds is not None, groups is not None) if waiting else (bool(kinds), bool(groups))
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
     dlg.setMinimumSize(350, 300)
@@ -466,43 +576,24 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     prompt_label.setWordWrap(True)
     dlg_layout.addWidget(prompt_label)
     dlg.search = dlg.kind_combo = dlg.group_combo = dlg.sort_combo = dlg.sort_note = None
-    if search or kinds or groups or sorts:
+    if search or has_kinds or has_groups or sorts:
         filter_row = QHBoxLayout()
         if search:
             dlg.search = QLineEdit()
             dlg.search.setPlaceholderText(search)
             dlg.search.setClearButtonEnabled(True)
             filter_row.addWidget(dlg.search, 1)
-        if kinds:
-            from qt_widget_helpers import style_combo
-            counts = {}
-            for kind in kinds.values():
-                counts[kind] = counts.get(kind, 0) + 1
+        if has_kinds:
             dlg.kind_combo = QComboBox()
-            dlg.kind_combo.addItem(f"All types ({len(kinds)})", None)
-            for kind, count in counts.items():
-                dlg.kind_combo.addItem(f"{kind.capitalize()} ({count})", kind)
             style_combo(dlg.kind_combo)
+            dlg.kind_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
             filter_row.addWidget(dlg.kind_combo)
-        if groups:
-            from qt_widget_helpers import style_combo
-            counts, missing = {}, 0
-            for value, _label, *_tip in items:
-                group = groups.get(value) or ''
-                if group:
-                    counts[group] = counts.get(group, 0) + 1
-                else:
-                    missing += 1
+        if has_groups:
             dlg.group_combo = QComboBox()
-            dlg.group_combo.addItem(f"{group_texts[0]} ({len(items)})", None)
-            for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold())):
-                dlg.group_combo.addItem(f"{group} ({count})", group)
-            if missing:
-                dlg.group_combo.addItem(f"{group_texts[1]} ({missing})", '')
             style_combo(dlg.group_combo)
+            dlg.group_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
             filter_row.addWidget(dlg.group_combo)
         if sorts:
-            from qt_widget_helpers import style_combo
             dlg.sort_combo = QComboBox()
             for text in sorts:
                 dlg.sort_combo.addItem(str(text))
@@ -518,86 +609,110 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
                 dlg.search.setMinimumWidth(130)   # the note must not squeeze the search to "Search n…"
         dlg_layout.addLayout(filter_row)
 
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    scroll_widget = QWidget()
-    scroll_layout = QVBoxLayout(scroll_widget)
-    ticked = set(checked or ())
+    dlg.list = _checklist_view(dlg)
+    dlg.loading = HalgakosLoadingWidget(loading) if waiting else None
+    dlg.no_match = QLabel("No matches")
+    dlg.no_match.setStyleSheet("color: gray; padding: 8px;")
+    pages = QStackedWidget()
+    for page in (dlg.list, dlg.no_match) + ((dlg.loading,) if waiting else ()):
+        pages.addWidget(page)
+    dlg_layout.addWidget(pages, 1)
     dlg.checkboxes = {}
-    labels = {}
-    texts = {}   # each box's own text (the badge goes after it)
-    for item in items:
-        value, label = item[0], item[1]
-        labels[value] = str(label).casefold()
-        group = (groups or {}).get(value) or ''
-        texts[value] = f"{label} ({group})" if group else label
-        cb = self._create_styled_checkbox(texts[value])
-        cb.setChecked(value in ticked)
-        if len(item) > 2 and item[2]:
-            cb.setToolTip(item[2])
-        scroll_layout.addWidget(cb)
-        dlg.checkboxes[value] = cb
-    scroll_layout.addStretch()
-    scroll.setWidget(scroll_widget)
-    dlg_layout.addWidget(scroll)
-    if dlg.search is not None or dlg.kind_combo is not None or dlg.group_combo is not None:
-        no_match = QLabel("No matches")
-        no_match.setStyleSheet("color: gray;")
-        no_match.hide()
-        scroll_layout.insertWidget(0, no_match)
+    dlg.item_kinds, dlg.item_groups = {}, {}
+    orders = {}
 
-        def _filter(*_args):
-            query = dlg.search.text().strip().casefold() if dlg.search is not None else ''
-            kind = dlg.kind_combo.currentData() if dlg.kind_combo is not None else None
-            group = dlg.group_combo.currentData() if dlg.group_combo is not None else None
-            shown = 0
-            for value, cb in dlg.checkboxes.items():
-                match = ((kind is None or kinds.get(value) == kind)
-                         and (group is None or (groups.get(value) or '') == group)
-                         and (not query or query in labels[value] or query in cb.toolTip().casefold()))
-                cb.setVisible(match)
-                shown += match
-            no_match.setVisible(bool(dlg.checkboxes) and not shown)
-        if dlg.search is not None:
-            dlg.search.textChanged.connect(_filter)
+    def _show_rows(*_args):
+        """The rows that match the search and the dropdowns, in the chosen order."""
+        query = dlg.search.text().strip().casefold() if dlg.search is not None else ''
+        kind = dlg.kind_combo.currentData() if dlg.kind_combo is not None else None
+        group = dlg.group_combo.currentData() if dlg.group_combo is not None else None
+        order = (orders.get(dlg.sort_combo.currentIndex()) if dlg.sort_combo is not None else None) or ()
+        rows = [dlg.checkboxes[value] for value in order if value in dlg.checkboxes]
+        listed = {id(row) for row in rows}
+        rows += [row for row in dlg.checkboxes.values() if id(row) not in listed]
+        shown = []
+        for row in rows:
+            row.hidden = not ((kind is None or dlg.item_kinds.get(row.value) == kind)
+                              and (group is None or (dlg.item_groups.get(row.value) or '') == group)
+                              and (not query or query in row.label or query in row.tip.casefold()))
+            if not row.hidden:
+                shown.append(row)
+        model = dlg.list.model()
+        if [id(row) for row in model.rows] != [id(row) for row in shown]:
+            top = dlg.list.verticalScrollBar().value()
+            model.show(shown)
+            dlg.list.verticalScrollBar().setValue(top)
+        pages.setCurrentWidget(dlg.no_match if dlg.checkboxes and not shown else dlg.list)
+
+    def _set_order(index, values):
+        orders[int(index)] = list(values or ())
+        if dlg.sort_combo.currentIndex() == int(index):
+            _show_rows()
+
+    def _set_badges(badges):
+        for value, row in dlg.checkboxes.items():
+            badge = (badges or {}).get(value)
+            row.badge = '' if badge is None else str(badge)
+        dlg.list.viewport().update()
+
+    def _set_items(items, checked=(), kinds=None, groups=None, prompt=None):
+        if prompt:
+            prompt_label.setText(prompt)
+        dlg.item_kinds, dlg.item_groups = dict(kinds or {}), dict(groups or {})
+        ticked = set(checked or ())
+        dlg.checkboxes = {}
+        for item in items:
+            value, label = item[0], str(item[1])
+            group = dlg.item_groups.get(value) or ''
+            dlg.checkboxes[value] = ChecklistRow(dlg, value, label, f"{label} ({group})" if group else label,
+                                                 str(item[2]) if len(item) > 2 and item[2] else '', value in ticked)
         if dlg.kind_combo is not None:
-            dlg.kind_combo.currentIndexChanged.connect(_filter)
+            counts = {}
+            for kind in dlg.item_kinds.values():
+                counts[kind] = counts.get(kind, 0) + 1
+            blocked = dlg.kind_combo.blockSignals(True)
+            dlg.kind_combo.clear()
+            dlg.kind_combo.addItem(f"All types ({len(dlg.item_kinds)})", None)
+            for kind, count in counts.items():
+                dlg.kind_combo.addItem(f"{kind.capitalize()} ({count})", kind)
+            dlg.kind_combo.blockSignals(blocked)
         if dlg.group_combo is not None:
-            dlg.group_combo.currentIndexChanged.connect(_filter)
+            counts, missing = {}, 0
+            for value in dlg.checkboxes:
+                group = dlg.item_groups.get(value) or ''
+                if group:
+                    counts[group] = counts.get(group, 0) + 1
+                else:
+                    missing += 1
+            blocked = dlg.group_combo.blockSignals(True)
+            dlg.group_combo.clear()
+            dlg.group_combo.addItem(f"{group_texts[0]} ({len(dlg.checkboxes)})", None)
+            for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold())):
+                dlg.group_combo.addItem(f"{group} ({count})", group)
+            if missing:
+                dlg.group_combo.addItem(f"{group_texts[1]} ({missing})", '')
+            dlg.group_combo.blockSignals(blocked)
+        _set_ready(True)
+        _show_rows()
+
+    def _set_ready(ready):
+        for widget in [dlg.search, dlg.kind_combo, dlg.group_combo, dlg.sort_combo, dlg.save_btn] + (
+                [dlg.select_all_btn, dlg.select_none_btn] if select_buttons else []):
+            if widget is not None:
+                widget.setEnabled(ready)
+        if not ready:
+            pages.setCurrentWidget(dlg.loading)
+
+    dlg.shown_values = lambda: [row.value for row in dlg.list.model().rows]
+    dlg.set_items = _set_items
+    if dlg.search is not None:
+        dlg.search.textChanged.connect(_show_rows)
+    for combo in (dlg.kind_combo, dlg.group_combo, dlg.sort_combo):
+        if combo is not None:
+            combo.currentIndexChanged.connect(_show_rows)
     if dlg.sort_combo is not None:
-        orders = {}
-        first_box = 1 if scroll_layout.count() > len(dlg.checkboxes) + 1 else 0   # after "No matches"
-
-        def _apply_order(*_args):
-            order = orders.get(dlg.sort_combo.currentIndex()) or list(dlg.checkboxes)
-            boxes = [dlg.checkboxes[value] for value in order if value in dlg.checkboxes]
-            listed = {id(cb) for cb in boxes}
-            boxes += [cb for cb in dlg.checkboxes.values() if id(cb) not in listed]
-            current = [scroll_layout.itemAt(first_box + i).widget() for i in range(len(boxes))]
-            if current == boxes:
-                return
-            scroll_widget.setUpdatesEnabled(False)
-            try:
-                for cb in boxes:
-                    scroll_layout.removeWidget(cb)
-                for i, cb in enumerate(boxes):
-                    scroll_layout.insertWidget(first_box + i, cb)
-            finally:
-                scroll_widget.setUpdatesEnabled(True)
-
-        def _set_order(index, values):
-            orders[int(index)] = list(values or ())
-            if dlg.sort_combo.currentIndex() == int(index):
-                _apply_order()
-
-        def _set_badges(badges):
-            for value, cb in dlg.checkboxes.items():
-                badge = (badges or {}).get(value)
-                cb.setText(f"{texts[value]} · {badge}" if badge not in (None, '') else texts[value])
-
         dlg.set_order = _set_order
         dlg.set_badges = _set_badges
-        dlg.sort_combo.currentIndexChanged.connect(_apply_order)
     if note:
         note_label = QLabel(note)
         note_label.setWordWrap(True)
@@ -611,13 +726,13 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             button = QPushButton(text)
             button.setStyleSheet("background-color: #3a5f8a; color: white; padding: 4px 10px; border-radius: 3px;")
             # with a search or type chosen, only the boxes it shows change
-            button.clicked.connect(lambda _c=False, s=state: [cb.setChecked(s) for cb in dlg.checkboxes.values()
-                                                              if not cb.isHidden()])
+            button.clicked.connect(lambda _c=False, s=state: [row.setChecked(s) for row in dlg.list.model().rows])
             btn_row.addWidget(button)
             buttons.append(button)
         dlg.select_all_btn, dlg.select_none_btn = buttons
     save_btn = QPushButton("Save")
-    save_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; padding: 6px 16px;")
+    save_btn.setStyleSheet("QPushButton { background-color: #28a745; color: white; font-weight: bold; padding: 6px 16px; }"
+                           " QPushButton:disabled { background-color: #3d3d3d; color: #888888; }")
     cancel_btn = QPushButton("Cancel")
     cancel_btn.setStyleSheet("background-color: #6c757d; color: white; padding: 6px 16px;")
     btn_row.addStretch()
@@ -628,10 +743,14 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     dlg.selected = None
 
     def _save():
-        dlg.selected = [value for value, cb in dlg.checkboxes.items() if cb.isChecked()]
+        dlg.selected = [value for value, row in dlg.checkboxes.items() if row.checked]
         dlg.accept()
     save_btn.clicked.connect(_save)
     cancel_btn.clicked.connect(dlg.reject)
+    if waiting:
+        _set_ready(False)
+    else:
+        _set_items(items, checked, kinds, groups)
     return dlg
 
 

@@ -374,7 +374,12 @@ def test_gallery_dialog_filters_selects_and_deletes_several(tmp_path):
     dialog.show()
     assert dialog.list.count() == 3
     assert [dialog.list.item(i).text() for i in range(3)] == ['Ch. 1 · Mira', 'Ch. 2 · Mira, Tomas', 'Ch. 3']
-    assert not dialog.list.item(0).icon().isNull()
+    from PySide6.QtTest import QTest
+    for _ in range(500):                                                   # read on threads
+        if dialog.fully_loaded():
+            break
+        QTest.qWait(10)
+    assert not dialog.list.pixmap(dialog.list.item(0)).isNull()
     # the character filter lists the glossary's names (also those without an image)
     names = [dialog.character_combo.itemText(i) for i in range(dialog.character_combo.count())]
     assert names == [ixg.ALL_CHARACTERS, 'Hana', 'Mira', 'Tomas']
@@ -445,7 +450,9 @@ def test_gallery_is_reachable_from_the_progress_tab_and_the_settings(tmp_path, m
     QApplication.processEvents()
     assert panel.gallery_btn.text() == '🖼 Gallery'
     dialog = owner._interactive_gallery_dialog
-    assert dialog.isVisible() and dialog.list.count() == 3
+    assert dialog.isVisible()
+    dialog.ensure_loaded()
+    assert dialog.list.count() == 3
     panel.gallery_btn.click()                                           # the same button closes it (no label)
     assert not dialog.isVisible() and panel.gallery_btn.text() == '🖼 Gallery'
     settings = ixg.InteractiveImagesDialog(owner, None, output_dir=str(out))
@@ -567,7 +574,7 @@ def test_references_list_the_translation_glossary_automatically_with_no_load_but
     assert names() == ['Mira', 'Tomas  (not in glossary)']
     glossary.unlink()
     editor._poll_glossary()
-    assert 'No glossary in use' in editor.glossary_label.text()
+    assert 'has no glossary' in editor.glossary_label.text()
     editor.deleteLater()
 
 

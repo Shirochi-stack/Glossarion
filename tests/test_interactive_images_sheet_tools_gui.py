@@ -103,7 +103,7 @@ def test_the_strip_shows_the_card_order_and_a_drag_reorders_as_one_undo_step(boo
     card.set_expanded(True)
     assert card.thumbs.pictures() == rels and card.thumbs.dragEnabled()
     assert 'drag to reorder' in card.thumbs.item(1).toolTip() and 'school uniform' in card.thumbs.item(1).toolTip()
-    assert card.undo_art_btn.text() == '◀ Previous version' and card.redo_art_btn.text() == 'Next version ▶'
+    assert card.undo_art_btn.text() == '◀ Previous' and card.redo_art_btn.text() == 'Next ▶'
     assert card.version_label.text() == 'v1 / 1' and not card.versions_btn.isHidden()
     assert not card.undo_art_btn.isHidden() and not card.undo_art_btn.isEnabled()
     assert card.undo_art_btn.toolTip() == "This is the first version"

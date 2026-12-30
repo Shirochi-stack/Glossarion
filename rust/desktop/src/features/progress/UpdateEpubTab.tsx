@@ -23,7 +23,7 @@ export const STATUS_COLOURS: Record<string, string> = {
 export function HalgakosLoading({ text = UPDATE_TAB_LOADING }: { text?: string }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 py-10" data-testid="update-epub-loading">
-      <img src={HALGAKOS_ICON} alt="" aria-hidden="true" className="h-20 w-auto animate-pulse select-none" draggable={false} />
+      <img src={HALGAKOS_ICON} alt="" aria-hidden="true" className="h-20 w-auto animate-[spin_2.4s_linear_infinite] select-none" draggable={false} />
       <div
         role="progressbar"
         aria-label={text}

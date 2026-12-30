@@ -1651,6 +1651,15 @@ def images_skip_rules(service: Any, ipc: Any) -> dict:
     return ipc.glossary_skip_rules(config, owner)
 
 
+def pending_counts(service: Any, book: Mapping[str, Any]) -> tuple:
+    """Blocking: how many chapters Build pending works on and how many characters it makes first."""
+    from glossarion_mobile.ui.tools.interactive_images import missing_characters
+
+    ipc, folder = _images_core(service), book_workspace(service, book)
+    return (len(ipc.pending_keys(ipc.open_progress(folder, images_skip_rules(service, ipc)))),
+            missing_characters(service.config_snapshot(), folder))
+
+
 def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optional[ImagesView] = None) -> ImagesView:
     """Blocking: the Images tab model (rows, stats, staleness) over ``interactive_images_progress_core``."""
     try:

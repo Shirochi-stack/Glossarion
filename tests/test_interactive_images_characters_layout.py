@@ -146,7 +146,7 @@ def test_the_page_is_two_columns_settings_left_cards_right_and_remembers_the_wid
         assert right.isAncestorOf(widget)
     assert not editor.splitter.isAncestorOf(editor.book_combo) and not splitter.isAncestorOf(editor.glossary_label)
     # the cards take the whole height of their column under the toolbar
-    assert editor.scroll.height() > right.height() - editor.generate_split.height() - 40
+    assert editor.scroll.height() > right.height() - editor.generate_split.height() - editor.selection_bar.height() - 40
     assert left.width() >= 380 and right.width() > left.width()
     splitter.moveSplitter(520, 1)
     _settle()

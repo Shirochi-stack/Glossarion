@@ -65,9 +65,11 @@ def set_config(ctx: Any, key: str, value: Any) -> None:
 
 class FixImageSheet:
     """The Fix this image sheet of one chapter picture. ``start(image, prompt)`` (async) starts the fix job and
-    answers its id (None: it did not start); the sheet closes when it started."""
+    answers its id (None: it did not start); the sheet closes when it started. ``count``: the text is for that many
+    pictures (Fix selected; ``image`` is the first, for the thumbnail)."""
 
-    def __init__(self, ctx: Any, image: Any, *, start: Callable[[Any, str], Any], key: str = "ix-fix") -> None:
+    def __init__(self, ctx: Any, image: Any, *, start: Callable[[Any, str], Any], key: str = "ix-fix",
+                 count: int = 1) -> None:
         core = _core()
         self.ctx = ctx
         self.image = image
@@ -77,9 +79,10 @@ class FixImageSheet:
         self.file = os.path.basename(str(getattr(image, "file", image) or ""))
         caption = str(getattr(image, "caption", "") or "")
         muted = ft.Colors.ON_SURFACE_VARIANT
-        self.title = ft.Text(self.file + (f"  ·  {caption}" if caption else ""), weight=ft.FontWeight.W_600,
+        name = self.file + (f"  ·  {caption}" if caption else "")
+        self.title = ft.Text(f"{count} pictures" if count > 1 else name, weight=ft.FontWeight.W_600,
                              max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, key=f"{key}-title")
-        self.thumb = ft.Container(content=self._thumbnail(), width=THUMB, height=THUMB, alignment=ft.Alignment.CENTER,
+        self.thumb = ft.Container(content=ft.ProgressRing(width=20, height=20, stroke_width=2), width=THUMB, height=THUMB, alignment=ft.Alignment.CENTER,
                                   border_radius=tokens.RADII["card"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
                                   clip_behavior=ft.ClipBehavior.HARD_EDGE, key=f"{key}-thumb")
         self.preset_dd = ft.Dropdown(label="Preset", dense=True, expand=True, key=f"{key}-preset",
@@ -98,8 +101,11 @@ class FixImageSheet:
                                    on_change=lambda e: self._update_reset(push=True), key=f"{key}-text")
         self.note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.TERTIARY, visible=False,
                             key=f"{key}-note")
-        self.fix_button = ft.FilledButton(content="🛠 Fix", key=f"{key}-fix",
-                                          tooltip="Send the picture with this text and replace it with the result",
+        self.fix_button = ft.FilledButton(content=f"🛠 Fix {count} pictures" if count > 1 else "🛠 Fix",
+                                          key=f"{key}-fix",
+                                          tooltip=("Send each picture with this text and replace it with the result"
+                                                   if count > 1 else
+                                                   "Send the picture with this text and replace it with the result"),
                                           on_click=lambda e: ctx.spawn(self.fix()))
         self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel", on_click=lambda e: self.close())
         self.column = ft.Column([
@@ -122,19 +128,13 @@ class FixImageSheet:
                                     on_dismiss=lambda e: setattr(self, "_page", None), key=f"{key}-sheet")
         self.fill(core.last_fix_preset(config_snapshot(ctx)))
 
-    def _thumbnail(self) -> ft.Control:
-        path = str(getattr(self.image, "path", "") or "")
-        data = None
-        if path and os.path.isfile(path):
-            try:
-                import interactive_images_progress_core as ipc
+    async def load_thumb(self) -> None:
+        from glossarion_mobile.ui.library import thumbs
 
-                data = ipc.gallery_thumbnail(path, 256)
-            except Exception:
-                data = None
-        if not data:
-            return ft.Icon(ft.Icons.BROKEN_IMAGE)
-        return ft.Image(src=data, fit=ft.BoxFit.CONTAIN, width=THUMB - 4, height=THUMB - 4)
+        data = await self.ctx.io(thumbs.read, str(getattr(self.image, "path", "") or ""), 256)
+        self.thumb.content = (ft.Image(src=data, fit=ft.BoxFit.COVER, width=THUMB, height=THUMB) if data
+                              else ft.Icon(ft.Icons.BROKEN_IMAGE))
+        self._push(self.thumb)
 
     # ---- presets ------------------------------------------------------------------------------------
 
@@ -295,6 +295,7 @@ class FixImageSheet:
         self._page = page
         if page is not None:
             page.show_dialog(self.sheet)
+            self.ctx.spawn(self.load_thumb())
         return self
 
     def close(self) -> None:

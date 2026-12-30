@@ -1,22 +1,38 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, MoreHorizontal, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
-import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { ConfirmModal, type Question, QuestionModal, SelectDropdown, Toggle } from "../../components/controls";
 import type {
-  Api, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
+  Api, CropBox, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
   InteractivePrompt, InteractiveReferences, InteractiveReplaceArt,
-  InteractiveStyles, JobInfo,
+  InteractiveStylePicture, InteractiveStyles, JobInfo,
 } from "../../lib/api";
 import { isTauri, openFile, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
-import { useWorkspace } from "../../state/workspace";
+import { adoptExpandedStyle, EXPAND_STYLE_JOB, useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
+import { HALGAKOS_ICON, HalgakosLoading } from "../progress/UpdateEpubTab";
+import { CROP_LABEL, CROP_TIP, CropImageModal } from "./InteractiveCropImage";
 import { FIX_GIF, FIX_LABEL, FIX_TOOLTIP, FIX_WORKING, FixImageModal } from "./InteractiveFixImage";
-import { galleryDeleteConfirmation, InteractiveGalleryModal, pictureDeleteConfirmation } from "./InteractiveGallery";
+import {
+  FIX_SELECTED_LABEL, galleryDeleteConfirmation, type GalleryJob, InteractiveGalleryModal, pictureDeleteConfirmation,
+  REGENERATE_SELECTED_LABEL, regenerateSelectedQuestion, TILE_THUMB,
+} from "./InteractiveGallery";
+import {
+  EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
+  generateReferencesQuestion, type ReferenceChoice, REFERENCE_CHOICES, regenerateSelectedCharactersQuestion,
+} from "./interactiveQuestions";
 import { PictureViewer, type PictureAction, type ViewerItem } from "./InteractivePictureViewer";
 
 const BTN =
   "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
+/** The card's own buttons: small, so its art row and its version row each stay on one line. */
+const CARD_BTN =
+  "rounded-[6px] border border-hairline bg-card px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
+/** The reduced copies of the folded card's picture and of the picture strips. */
+const CARD_THUMB = 160;
+const STRIP_THUMB = 320;
 const FIELD = "w-full rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg";
 /** The character card's Narrator box tooltip (PySide6 interactive_images_gui.py, verbatim). */
 const NARRATOR_TIP =
@@ -79,8 +95,10 @@ function Section({ title, children, hint }: { title: string; hint?: string; chil
   );
 }
 
-function Thumb({ src, label, tip, onRemove, removeLabel, active, onClick, drag }: {
+function Thumb({ src, label, tip, onRemove, removeLabel, active, onClick, drag, shaped = false }: {
   src: string; label: string; onRemove?: () => void; removeLabel?: string; active?: boolean; onClick?: () => void;
+  /** As wide as the picture's own shape makes it (the art style pictures). */
+  shaped?: boolean;
   /** The tooltip, when it says more than the label ("Click to open"). */
   tip?: string;
   /** A card picture: dragged within the strip, right-click for its menu. */
@@ -89,13 +107,13 @@ function Thumb({ src, label, tip, onRemove, removeLabel, active, onClick, drag }
   };
 }) {
   return (
-    <div className={`relative h-24 w-20 overflow-hidden rounded-[7px] border ${active ? "border-accent" : "border-hairline"} ${drag?.dragging ? "opacity-40" : ""}`}
+    <div className={`relative h-24 ${shaped ? "min-w-10 max-w-56" : "w-20"} overflow-hidden rounded-[7px] border ${active ? "border-accent" : "border-hairline"} ${drag?.dragging ? "opacity-40" : ""}`}
       draggable={!!drag} onDragStart={drag ? (e) => { if (e.dataTransfer) e.dataTransfer.effectAllowed = "move"; drag.onDragStart(); } : undefined}
       onDragOver={drag ? (e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; } : undefined}
       onDrop={drag ? (e) => { e.preventDefault(); drag.onDrop(); } : undefined}
       onDragEnd={drag?.onDragEnd}
       onContextMenu={drag?.onContextMenu}>
-      <img src={src} alt={label} title={tip ?? label} draggable={false} className={`h-full w-full object-cover ${onClick ? "cursor-pointer" : ""}`} onClick={onClick} />
+      <img src={src} alt={label} title={tip ?? label} draggable={false} loading="lazy" decoding="async" className={`h-full ${shaped ? "w-auto" : "w-full"} object-cover ${onClick ? "cursor-pointer" : ""}`} onClick={onClick} />
       {onRemove && (
         <button type="button" aria-label={removeLabel ?? `Remove ${label}`} title={removeLabel} onClick={onRemove}
           className="absolute top-1 right-1 rounded-full bg-black/60 p-0.5 text-white hover:text-danger">
@@ -141,9 +159,12 @@ export function pictureTooltip(p: InteractivePicture, drawnCount: number): strin
  * USE_VERSION_LABEL, verbatim): every art change is a version, none is ever dropped; ◀ / ▶ step through them, View
  * versions opens the gallery on them.
  */
-export const PREVIOUS_VERSION_LABEL = "◀ Previous version";
-export const NEXT_VERSION_LABEL = "Next version ▶";
+export const PREVIOUS_VERSION_LABEL = "◀ Previous";
+export const NEXT_VERSION_LABEL = "Next ▶";
 export const VIEW_VERSIONS_LABEL = "🖼 View versions";
+/** The unfolded card's 🗑 Delete. */
+export const DELETE_CHARACTER_LABEL = "🗑 Delete";
+export const DELETE_CHARACTER_TIP = "Remove this character's reference images and profile";
 export const VIEW_VERSIONS_TIP = "Open the Gallery on this character's art versions; pick one there with Use this version";
 export const USE_VERSION_LABEL = "✔ Use this version";
 /** The gallery viewer's 🔄 Regenerate image of a chapter picture (the server sends the same texts). */
@@ -208,7 +229,7 @@ type ViewerState =
   | { mode: "pictures"; items: ViewerItem[]; index: number };
 
 const ACCENT_BTN =
-  "rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40";
+  "rounded-[6px] bg-accent px-2 py-0.5 text-[11.5px] font-semibold whitespace-nowrap text-white hover:opacity-95 disabled:opacity-40";
 const MENU_BOX = "rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]";
 
 /** A click outside the open menu closes it (and never reaches the card row, which would fold the card). */
@@ -255,6 +276,45 @@ export function RegenerateArtSplit({ name, label, title, disabled, onGenerate }:
                 Generate
               </button>
             </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * **✨ Generate all missing ▾**: the button writes the missing profiles and draws the missing art, ▾ only one of them;
+ * while this page's job runs it is ⏹ Stop generating.
+ */
+function GenerateReferencesSplit({ running, stopping, disabled, onGenerate, onStop }: {
+  running: boolean; stopping: boolean; disabled: boolean; onGenerate: (choice: ReferenceChoice) => void; onStop: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  if (running) {
+    return <button type="button" className={`${BTN} whitespace-nowrap`} disabled={stopping} data-testid="references-stop" onClick={onStop}>⏹ Stop generating</button>;
+  }
+  return (
+    <div className="relative flex">
+      <button type="button" className={`${BTN} rounded-r-none whitespace-nowrap`} disabled={disabled} data-testid="generate-references"
+        title={REFERENCE_CHOICES[2].tip} onClick={() => onGenerate("both")}>
+        ✨ Generate all missing
+      </button>
+      <button type="button" className={`${BTN} rounded-l-none border-l-0 px-2`} disabled={disabled} aria-haspopup="menu" aria-expanded={open}
+        aria-label="Choose what to generate" title="Choose what to generate: profiles only, art from profiles, or both" onClick={() => setOpen((o) => !o)}>
+        ▾
+      </button>
+      {open && (
+        <>
+          <MenuBackdrop onClose={() => setOpen(false)} />
+          <div role="menu" aria-label="Choose what to generate" className={`absolute top-full right-0 z-30 mt-1 w-64 ${MENU_BOX}`}>
+            {REFERENCE_CHOICES.map((c) => (
+              <button key={c.id} type="button" role="menuitem" title={c.tip}
+                className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+                onClick={() => { setOpen(false); onGenerate(c.id); }}>
+                {c.label}
+              </button>
+            ))}
           </div>
         </>
       )}
@@ -605,11 +665,15 @@ export function pickGenderOptions(pool: PoolEntry[]): Array<{ value: string; lab
 
 /** The sort dropdown (PySide6 core.PICK_SORT_TEXTS): Most frequent (the default) / Glossary order. */
 export const PICK_SORT_TEXTS = ["Most frequent", "Glossary order"] as const;
-/** The grey note beside it while the mentions are counted (PySide6 core.PICK_COUNTING_TEXT). */
-export const PICK_COUNTING_TEXT = "counting…";
+/** The note beside it while the mentions are counted. */
+export const PICK_COUNTING_TEXT = "Counting names…";
+/** A longer list draws only the rows in view. */
+const PICK_VIRTUAL_ROWS = 150;
 const PICK_SORT_TOOLTIP =
   "Most frequent: the entries the book's source text mentions most come first (every spelling and alias of an " +
   "entry counts). Glossary order: the order of the glossary file.";
+
+const NO_POOL: PoolEntry[] = [];
 
 /** The last mention counts of each book (by its folder), shown at once when Pick characters opens again. */
 const pickCountsSeen = new Map<string, InteractivePickFrequency>();
@@ -619,22 +683,64 @@ export function pickCountLabel(p: PoolEntry, count?: number): string {
   return count === undefined ? pickLabel(p) : `${pickLabel(p)} · ${count.toLocaleString("en-US")}`;
 }
 
+/** One Pick characters row. */
+const PickRow = memo(function PickRow({ p, on, count, showKind, onTick }: {
+  p: PoolEntry; on: boolean; count: number | undefined; showKind: boolean; onTick: (name: string, on: boolean) => void;
+}) {
+  return (
+    <label className="flex h-7 cursor-pointer items-center gap-2 rounded-[6px] px-1.5 text-[13px] text-fg hover:bg-card-hover">
+      <input type="checkbox" className="accent-[var(--accent)]" checked={on} onChange={(e) => onTick(p.name, e.target.checked)} />
+      <span className="min-w-0 flex-1 truncate">{pickCountLabel(p, count)}</span>
+      {showKind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
+    </label>
+  );
+});
+
+/** The rows of the list; a long one (a glossary of a thousand entries) draws only those in view. */
+function PickRows({ shown, ticked, counts, showKind, empty, onTick }: {
+  shown: PoolEntry[]; ticked: Set<string>; counts: Record<string, number> | undefined; showKind: boolean; empty: string;
+  onTick: (name: string, on: boolean) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const long = shown.length > PICK_VIRTUAL_ROWS;
+  const rows = useVirtualizer({ count: long ? shown.length : 0, getScrollElement: () => box.current, estimateSize: () => 28, overscan: 8 });
+  const row = (p: PoolEntry) => <PickRow p={p} on={ticked.has(p.name)} count={counts?.[p.name]} showKind={showKind} onTick={onTick} />;
+  return (
+    <div ref={box} className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
+      {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{empty}</p>}
+      {long ? (
+        <div className="relative w-full" style={{ height: rows.getTotalSize() }}>
+          {rows.getVirtualItems().map((v) => (
+            <div key={shown[v.index].name} className="absolute top-0 left-0 w-full" style={{ transform: `translateY(${v.start}px)` }}>{row(shown[v.index])}</div>
+          ))}
+        </div>
+      ) : shown.map((p) => <div key={p.name}>{row(p)}</div>)}
+    </div>
+  );
+}
+
 /**
  * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box, an entry-type, a gender
  * and a sort dropdown above the list. Select all / Select none change only the entries shown; ticks on hidden ones are
  * kept. Most frequent (the default) needs the mention counts (`loadCounts`, counted by the engine off the UI thread
- * and cached): until they come the list stays in glossary order with "counting…", then each name shows its count and
+ * and cached): until they come the list stays in glossary order with "Counting names…", then each name shows its count and
  * the list re-sorts. Ticks are kept by name, so a re-sort never loses one.
  */
-export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembered }: {
-  pool: InteractivePick["pool"];
+export function PickCharactersModal({ pool: loaded, error = "", onSave, onClose, loadCounts, remembered }: {
+  /** The glossary entries; undefined while they are read (the window is open at once, without a Save). */
+  pool: InteractivePick["pool"] | undefined;
+  error?: string;
   onSave: (names: string[]) => void;
   onClose: () => void;
   loadCounts?: () => Promise<InteractivePickFrequency>;
-  /** The counts of an earlier opening: shown at once (no "counting…"), replaced if the engine's answer differs. */
+  /** The counts of an earlier opening: shown at once (no "Counting names…"), replaced if the engine's answer differs. */
   remembered?: InteractivePickFrequency;
 }) {
-  const [ticked, setTicked] = useState<Set<string>>(() => new Set(pool.filter((p) => p.ticked).map((p) => p.name)));
+  const pool = loaded ?? NO_POOL;
+  // what you ticked or unticked yourself, over the list's own ticks (which may arrive after the window opened)
+  const [changed, setChanged] = useState<Map<string, boolean>>(() => new Map());
+  const ticked = useMemo(() => new Set(pool.filter((p) => changed.get(p.name) ?? p.ticked).map((p) => p.name)), [pool, changed]);
+  const onTick = useCallback((name: string, on: boolean) => setChanged((c) => new Map(c).set(name, on)), []);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
   const [gender, setGender] = useState("");
@@ -676,9 +782,9 @@ export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembe
   const shown = ordered.filter((p) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
     && (!q || p.name.toLowerCase().includes(q)));
   const setShown = (on: boolean) =>
-    setTicked((t) => {
-      const n = new Set(t);
-      for (const p of shown) (on ? n.add(p.name) : n.delete(p.name));
+    setChanged((c) => {
+      const n = new Map(c);
+      for (const p of shown) n.set(p.name, on);
       return n;
     });
   return (
@@ -686,7 +792,7 @@ export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembe
       className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Pick characters</h3>
       <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
-        Tick the glossary entries that get a profile and a reference picture in this book ({pool.length} entries of every type).
+        Tick the glossary entries that get a profile and a reference picture in this book{loaded ? ` (${pool.length} entries of every type)` : ""}.
       </p>
       <div className="relative mt-3">
         <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
@@ -702,20 +808,22 @@ export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembe
         </div>
       </div>
       {/* while the engine counts: a grey note under the sort dropdown (the list keeps glossary order) */}
-      <div className="flex h-4 justify-end text-[11px] leading-4 text-muted">
-        {counting && <span data-testid="pick-counting">{PICK_COUNTING_TEXT}</span>}
+      <div className="mt-1 flex h-5 items-center justify-end gap-1.5 text-[11.5px] text-muted">
+        {counting && loaded && (
+          <>
+            <img src={HALGAKOS_ICON} alt="" aria-hidden="true" className="h-5 w-auto animate-[spin_2.4s_linear_infinite]" />
+            <span data-testid="pick-counting">{PICK_COUNTING_TEXT}</span>
+          </>
+        )}
       </div>
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
-        {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{pool.length ? "No matches" : "No glossary entries: this book has no glossary in use."}</p>}
-        {shown.map((p) => (
-          <label key={p.name} className="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[13px] text-fg hover:bg-card-hover">
-            <input type="checkbox" className="accent-[var(--accent)]" checked={ticked.has(p.name)}
-              onChange={(e) => setTicked((t) => { const n = new Set(t); if (e.target.checked) n.add(p.name); else n.delete(p.name); return n; })} />
-            <span className="flex-1">{pickCountLabel(p, frequency?.counts[p.name])}</span>
-            {!kind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
-          </label>
-        ))}
-      </div>
+      {loaded ? (
+        <PickRows shown={shown} ticked={ticked} counts={frequency?.counts} showKind={!kind} onTick={onTick}
+          empty={pool.length ? "No matches" : "No glossary entries: this book has no glossary in use."} />
+      ) : (
+        <div className="mt-2 flex min-h-0 flex-1 rounded-[8px] border border-hairline p-2" data-testid="pick-loading">
+          {error ? <p className="text-[12.5px] text-danger">{error}</p> : <HalgakosLoading text="Loading characters…" />}
+        </div>
+      )}
       <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
         Characters added with Add character are always included. Unticking a character keeps the profile and pictures it already has.
       </p>
@@ -724,7 +832,8 @@ export function PickCharactersModal({ pool, onSave, onClose, loadCounts, remembe
         <button type="button" className={BTN} onClick={() => setShown(false)}>Select none</button>
         <div className="flex-1" />
         <button type="button" className={BTN} onClick={onClose}>Cancel</button>
-        <button type="button" className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95"
+        <button type="button" className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
+          disabled={!loaded} title={loaded ? undefined : "The list is still loading"}
           onClick={() => onSave(pool.filter((p) => ticked.has(p.name)).map((p) => p.name))}>
           💾 Save
         </button>
@@ -765,7 +874,7 @@ export function profileStateText(c: InteractiveCharacter, draft?: string): strin
 }
 
 /** What a card's Generate buttons do (the engine's CardStep). */
-export type GenerateStep = "profile" | "art" | "additional";
+export type GenerateStep = "profile" | "art" | "both" | "additional";
 
 const foldName = (name: string) => name.replace(/\s+/g, " ").trim().toLowerCase();
 
@@ -805,17 +914,9 @@ export function batchButtonText(base: string, count: number): string {
   return count <= 1 ? base : `${base} (${count})`;
 }
 
-/** The selection bar's text (PySide6 ReferencesEditor._sync_selection, verbatim). */
-export function selectionText(count: number): string {
-  return `${count} selected: Generate profile or Generate art on any of them works on all ${count}`
-    + `${count > 1 ? ", in parallel (batch mode)" : ""}. Ctrl click ticks a card, Shift click a range.`;
-}
-
-/** The question before a Generate profile replaces profiles that are your own text (PySide6 generate / generate_selected). */
-export function regenerateProfileQuestion(names: string[], edited: string[]): string {
-  if (names.length === 1) return `${names[0]}'s profile is your own text. Replace it with a new one?`;
-  return `${edited.length} of the ${names.length} selected profile(s) are your own text (${edited.slice(0, 5).join(", ")}`
-    + `${edited.length > 5 ? "…" : ""}). Replace them with new ones?`;
+/** The question before a card's Generate profile replaces your own text (PySide6 generate). */
+export function regenerateProfileQuestion(name: string): string {
+  return `${name}'s profile is your own text. Replace it with a new one?`;
 }
 
 /** A card's Generate buttons' tooltips (PySide6 CharacterCard._art_tip / _show_button_labels). */
@@ -840,6 +941,8 @@ export const ADDITIONAL_ART_LABEL = "Add additional art";
 export const CARD_WORKING_TEXT = "working…";
 /** How often a card's job is checked while it runs. */
 export const JOB_POLL_MS = 1000;
+/** The Art style reference choice Expand Art style reference makes. */
+const STYLE_EXPANDED = "expanded";
 /** The most Reference sheets per character (PySide6 / Rust MAX_REFERENCE_SHEETS). */
 const MAX_REFERENCE_SHEETS = 12;
 
@@ -871,11 +974,45 @@ export interface CardJob {
   names?: string[];
   id: string;
   stopping: boolean;
-  /** 🔄 Regenerate image / 🛠 Fix this image…: the chapter picture being drawn again or fixed (no card works). */
-  picture?: string;
-  /** The picture's job is Fix this image (else Regenerate image). */
+  /** 🔄 Regenerate / 🛠 Fix of chapter pictures: each file with its stamp from before (no card works). */
+  pictures?: Record<string, string>;
+  /** The pictures' job is a Fix (else a Regenerate). */
   fix?: boolean;
+  /** ✨ Expand Art style reference (no card works). */
+  expand?: boolean;
 }
+
+/** The job kinds that redraw chosen chapter pictures. */
+const PICTURE_JOB_KINDS = ["interactive_images_fix_image", "interactive_images_regenerate_image", "interactive_images_fix_images", "interactive_images_regenerate_images"];
+
+/** What a job step changes on a card (its art; for profiles alone, the profile): differs from before = this card got it. */
+const cardMark = (c: InteractiveCharacter, step?: GenerateStep) =>
+  (step === "profile" ? `${c.profile_updated}|${c.profile}` : `${c.version_count ?? 1}|${c.version_text ?? ""}`);
+
+/** The last references of each book: a page opened again shows them at once while they are read anew. */
+const refsSeen = new WeakMap<Api, Map<string, InteractiveReferences>>();
+
+/** `next` with every character (and the big lists) that did not change kept as the same object, so only changed cards draw again. */
+export function shareRefs(old: InteractiveReferences | null, next: InteractiveReferences): InteractiveReferences {
+  if (!old) return next;
+  const same = <T,>(a: T, b: T): T => (JSON.stringify(a) === JSON.stringify(b) ? a : b);
+  const known = new Map(old.characters.map((c) => [c.name, c]));
+  return {
+    ...next,
+    replace_art: same(old.replace_art, next.replace_art),
+    pick: same(old.pick, next.pick),
+    characters: next.characters.map((c) => { const k = known.get(c.name); return k ? same(k, c) : c; }),
+  };
+}
+
+/** How many cards are built at a time, so a book with hundreds of them never blocks the window. */
+const CARD_SLICE = 10;
+/** The selection bar's jobs over every ticked character (PySide6's bar). */
+const BATCH_BUTTONS: Array<{ step: GenerateStep; label: string; tip: string }> = [
+  { step: "profile", label: "Regenerate profiles", tip: "Write the profile of every selected character again" },
+  { step: "art", label: "Regenerate art", tip: "Draw the reference art of every selected character again (the art they have stays available as a version)" },
+  { step: "both", label: "Regenerate both", tip: "Write the profiles, then draw the art from them" },
+];
 
 /** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
 function CardPicture({ src, count }: { src: string; count: number }) {
@@ -907,16 +1044,16 @@ interface CardProps {
   /** One references edit; true once stored (an error shows above the cards). */
   edit: (body: Parameters<Api["editInteractiveReferences"]>[0]) => Promise<boolean>;
   addPicture: (name: string, path: string) => Promise<void>;
-  pic: (rel: string, version?: string) => string;
+  pic: (rel: string, version?: string, thumb?: number) => string;
   /** A card picture: opened in the viewer, its menu (right-click), or Delete… (asks first). */
   onPicture: (name: string, rel: string, how: "open" | "menu" | "delete", at?: { x: number; y: number }) => void;
   /** The strip's dragged order. */
   onReorder: (name: string, rels: string[]) => void;
-  /** ◀ Previous version / Next version ▶, and View versions (the gallery on this character's versions). */
+  /** ◀ Previous / Next ▶, and View versions (the gallery on this character's versions). */
   onArt: (name: string, step: "previous" | "next" | "view") => void;
   /** Replace art's choices and their state (the server's), and a choice picked from the card's menu. */
   replaceArt: InteractiveReplaceArt | undefined;
-  onReplaceArt: (name: string, source: "own" | "book" | "generated", typedPath: string) => void;
+  onReplaceArt: (name: string, source: "own" | "book" | "generated", typedPath: string) => unknown;
   /** Reference sheets per character as shown now. */
   sheets: number;
   /** This card's job ("working…" and Stop), or undefined. */
@@ -944,7 +1081,7 @@ interface CardProps {
 /**
  * One character (PySide6 CharacterCard): a folded row with the first picture, the name, the glossary gender and
  * text, the profile state, the Priority slider and the Narrator box. A click on the row unfolds it: every picture,
- * the profile (saved by itself a moment after the typing stops), Add own image and the ⋯ menu (Remove character…).
+ * the profile (saved by itself a moment after the typing stops), Add own image, Replace art and 🗑 Delete.
  * The unfolded part is only built while it is open.
  */
 const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onPicture,
@@ -957,7 +1094,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
   const pictures = cardPictures(c);
   const drawnCount = pictures.filter((p) => p.drawn).length;
   const priority = c.priority ?? 0;
-  const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "") : "";
+  const thumbSrc = c.thumb ? pic(c.thumb, c.thumb_version ?? "", CARD_THUMB) : "";
   const toggle = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button, input, label, a, textarea")) return;
     // Ctrl / Meta click ticks the card, Shift click ticks the range; a plain click folds it
@@ -978,7 +1115,7 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
       <div className="flex cursor-pointer items-start gap-2" onClick={toggle} data-testid={`card-row-${c.name}`}
         onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}>
         <input type="checkbox" className="mt-1 accent-[var(--accent)]" aria-label={`Select ${c.name}`} checked={selected}
-          title="Tick several entries to run Generate profile or Generate art on all of them at once (Ctrl click a card ticks it, Shift click a range)"
+          title="Select this character for Regenerate profiles / Regenerate art above the cards (Ctrl click a card ticks it, Shift click a range)"
           data-testid={`select-${c.name}`} onChange={() => undefined}
           onClick={(e) => onSelect(c.name, e.shiftKey ? "range" : "toggle")} />
         <button type="button" className="mt-0.5 w-4 shrink-0 text-[12px] text-muted hover:text-fg" aria-expanded={open}
@@ -1033,53 +1170,57 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                   : { folder: bookRef, action: "set_narrator" })} />
               Narrator (&quot;I&quot;)
             </label>
-            <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
-              disabled={busy} title={tips.profile} data-testid={`generate-profile-${c.name}`} onClick={() => onGenerate(c.name, "profile")}>
-              {batchButtonText(hasProfile ? "Regenerate profile" : "Generate profile", count)}
-            </button>
-            {hasArt ? (
-              <RegenerateArtSplit name={c.name} label={batchButtonText("Regenerate art", count)} title={tips.art} disabled={busy}
-                onGenerate={(versions) => onGenerate(c.name, "art", versions)} />
-            ) : (
-              <button type="button" className={ACCENT_BTN}
-                disabled={busy} title={tips.art} data-testid={`generate-art-${c.name}`} onClick={() => onGenerate(c.name, "art")}>
-                {batchButtonText("Generate art", count)}
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <div className="flex flex-wrap items-center gap-1" data-testid={`card-art-row-${c.name}`}>
+              <button type="button" className={ACCENT_BTN} disabled={busy} title={tips.profile}
+                data-testid={`generate-profile-${c.name}`} onClick={() => onGenerate(c.name, "profile")}>
+                {batchButtonText(hasProfile ? "Regenerate profile" : "Generate profile", count)}
               </button>
-            )}
-            {c.has_drawn_art && (
-              <button type="button" className="rounded-[7px] bg-accent px-2.5 py-1 text-[12px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
-                disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
-                data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
-                {batchButtonText(ADDITIONAL_ART_LABEL, count)}
-              </button>
-            )}
+              {hasArt ? (
+                <RegenerateArtSplit name={c.name} label={batchButtonText("Regenerate art", count)} title={tips.art} disabled={busy}
+                  onGenerate={(versions) => onGenerate(c.name, "art", versions)} />
+              ) : (
+                <button type="button" className={ACCENT_BTN}
+                  disabled={busy} title={tips.art} data-testid={`generate-art-${c.name}`} onClick={() => onGenerate(c.name, "art")}>
+                  {batchButtonText("Generate art", count)}
+                </button>
+              )}
+              {c.has_drawn_art && (
+                <button type="button" className={ACCENT_BTN}
+                  disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
+                  data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
+                  {batchButtonText(ADDITIONAL_ART_LABEL, count)}
+                </button>
+              )}
+              {job && (
+                <button type="button" className={CARD_BTN} disabled={job.stopping} title="Stop this character's job"
+                  data-testid={`stop-${c.name}`} onClick={onStop}>
+                  Stop
+                </button>
+              )}
+            </div>
             {showVersions && (
-              <>
-                <button type="button" className={BTN} disabled={versionIndex <= 0 || busy}
+              <div className="flex items-center gap-1 whitespace-nowrap" data-testid={`card-version-row-${c.name}`}>
+                <button type="button" className={`${CARD_BTN} [font-variant-emoji:text]`} disabled={versionIndex <= 0 || busy}
                   title={c.previous_version_tip || "This is the first version"}
                   data-testid={`previous-version-${c.name}`} onClick={() => onArt(c.name, "previous")}>
                   {PREVIOUS_VERSION_LABEL}
                 </button>
-                <span className="text-[11.5px] text-muted tabular-nums" data-testid={`version-${c.name}`}
+                <span className="px-0.5 text-[11.5px] text-muted tabular-nums" data-testid={`version-${c.name}`}
                   title="The art version shown on the card, of all the versions kept">
                   {c.version_text || `v${versionIndex + 1} / ${versionCount}`}
                 </span>
-                <button type="button" className={BTN} disabled={versionIndex >= versionCount - 1 || busy}
+                <button type="button" className={`${CARD_BTN} [font-variant-emoji:text]`} disabled={versionIndex >= versionCount - 1 || busy}
                   title={c.next_version_tip || "This is the last version"}
                   data-testid={`next-version-${c.name}`} onClick={() => onArt(c.name, "next")}>
                   {NEXT_VERSION_LABEL}
                 </button>
-                <button type="button" className={BTN} title={VIEW_VERSIONS_TIP} data-testid={`view-versions-${c.name}`}
+                <button type="button" className={CARD_BTN} title={VIEW_VERSIONS_TIP} data-testid={`view-versions-${c.name}`}
                   onClick={() => onArt(c.name, "view")}>
                   {VIEW_VERSIONS_LABEL}
                 </button>
-              </>
-            )}
-            {job && (
-              <button type="button" className={BTN} disabled={job.stopping} title="Stop this character's job"
-                data-testid={`stop-${c.name}`} onClick={onStop}>
-                Stop
-              </button>
+              </div>
             )}
           </div>
           {status && <div className="text-[11.5px] text-accent" data-testid={`card-status-${c.name}`}>{status}</div>}
@@ -1091,19 +1232,10 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
         busy={busy} />}
     </div>
   );
-}, (a, b) =>
-  a.open === b.open && a.draft === b.draft && a.bookRef === b.bookRef && a.edit === b.edit && a.addPicture === b.addPicture
-  && a.pic === b.pic && a.onToggle === b.onToggle && a.onDraft === b.onDraft && a.onPicture === b.onPicture
-  && a.onReorder === b.onReorder && a.onArt === b.onArt && a.onReplaceArt === b.onReplaceArt
-  && JSON.stringify(a.replaceArt) === JSON.stringify(b.replaceArt)
-  && a.sheets === b.sheets && a.job === b.job && a.busy === b.busy && a.status === b.status
-  && a.onAdditionalArt === b.onAdditionalArt && a.onStop === b.onStop
-  && a.selected === b.selected && a.selectedCount === b.selectedCount && a.onSelect === b.onSelect && a.onGenerate === b.onGenerate
-  && a.notVisibleLabel === b.notVisibleLabel && a.notVisibleClear === b.notVisibleClear && a.notVisibleTip === b.notVisibleTip
-  && JSON.stringify(a.c) === JSON.stringify(b.c));
+});
 
 /**
- * The unfolded part of a card: every picture, the profile box, Add own image and the ⋯ menu. The profile saves
+ * The unfolded part of a card: every picture, the profile box, Add own image and 🗑 Delete. The profile saves
  * itself PROFILE_AUTOSAVE_MS after the typing stops (and at once when the card folds); the head shows
  * "profile: unsaved changes" only while a save is pending.
  */
@@ -1117,7 +1249,6 @@ function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, a
   const [path, setPath] = useState("");
   // the picture being dragged within the strip
   const [dragging, setDragging] = useState<string | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // the latest text and the save, for the timer and the fold (unmount) flush
@@ -1160,7 +1291,7 @@ function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, a
           </div>
         )}
         {pictures.map((p) => (
-          <Thumb key={p.rel} src={pic(p.rel)} label={pictureTooltip(p, drawnCount)} onClick={() => onPicture(c.name, p.rel, "open")}
+          <Thumb key={p.rel} src={pic(p.rel, p.stamp, STRIP_THUMB)} label={pictureTooltip(p, drawnCount)} onClick={() => onPicture(c.name, p.rel, "open")}
             removeLabel={`Delete ${p.rel}…`}
             onRemove={() => onPicture(c.name, p.rel, "delete")}
             drag={{
@@ -1191,21 +1322,10 @@ function CardDetails({ c, draft, bookRef, pictures, drawnCount, onDraft, edit, a
         <button type="button" className={BTN} onClick={() => { const p = path; setPath(""); void addPicture(c.name, p); }}>
           <ImagePlus size={12} /> Add own image…
         </button>
-        <div className="relative">
-          <button type="button" className={BTN} aria-label={`More actions for ${c.name}`} title="More actions for this character"
-            aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((o) => !o)}>
-            <MoreHorizontal size={14} />
-          </button>
-          {menuOpen && (
-            <div role="menu" className="absolute right-0 bottom-full z-20 mb-1 w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]">
-              <button type="button" role="menuitem"
-                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-danger hover:bg-card-hover"
-                onClick={() => { setMenuOpen(false); setConfirmRemove(true); }}>
-                <Trash2 size={12} /> Remove character…
-              </button>
-            </div>
-          )}
-        </div>
+        <button type="button" className={`${BTN} whitespace-nowrap text-danger`} aria-label={`Delete ${c.name}`} title={DELETE_CHARACTER_TIP}
+          onClick={() => setConfirmRemove(true)}>
+          {DELETE_CHARACTER_LABEL}
+        </button>
       </div>
       <ConfirmModal open={confirmRemove} title="Remove character" danger confirmLabel="Remove"
         message={`Remove ${c.name}'s reference images and profile from this book?`}
@@ -1305,7 +1425,32 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   api: Api; bookRef: string; whichCharacters?: WhichCharacters;
 }) {
   const { config, setValue } = useSettings();
-  const [refs, setRefs] = useState<InteractiveReferences | null>(null);
+  const [refs, setRefs] = useState<InteractiveReferences | null>(() => refsSeen.get(api)?.get(bookRef) ?? null);
+  // the list was read since the page opened (Pick characters is not saved from a remembered one)
+  const [fresh, setFresh] = useState(false);
+  const takeRefs = useCallback((next: InteractiveReferences) => {
+    const books = refsSeen.get(api) ?? new Map<string, InteractiveReferences>();
+    refsSeen.set(api, books.set(bookRef, next));
+    setRefs((old) => shareRefs(old, next));
+    setFresh(true);
+  }, [api, bookRef]);
+  // a list read while an edit is stored may be from before it: it is dropped and read again after the edit
+  const edits = useRef({ count: 0, running: 0, missed: false });
+  // (each finished card reads the list: an answer that comes after a newer one is dropped)
+  const reads = useRef({ asked: 0, shown: 0 });
+  const readRefs = useCallback(() => {
+    const at = edits.current.count;
+    const turn = ++reads.current.asked;
+    api.interactiveReferences(bookRef).then((next) => {
+      if (turn < reads.current.shown) return;
+      reads.current.shown = turn;
+      if (edits.current.running) edits.current.missed = true;
+      else if (edits.current.count !== at) readRefs();
+      else takeRefs(next);
+    }).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, [api, bookRef, takeRefs]);
+  // the cards built so far (a slice at a time)
+  const [built, setBuilt] = useState(CARD_SLICE);
   const [error, setError] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [newName, setNewName] = useState("");
@@ -1317,7 +1462,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     pickCountsSeen.set(bookRef, found);
     return found;
   }, [api, bookRef]);
-  // the unfolded cards, by name: kept while the book stays, forgotten when it changes
+  // the unfolded cards, by name (another book is another editor: `key`)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   // the picture viewer (a card's pictures, or the gallery's shown list), the card picture menu, Rename…, Delete…
   const [viewer, setViewer] = useState<ViewerState | null>(null);
@@ -1325,8 +1470,9 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [renaming, setRenaming] = useState<{ name: string; pic: InteractivePicture } | null>(null);
   const [deleting, setDeleting] = useState<Array<{ name: string; rel: string; label: string }> | null>(null);
   // the gallery viewer's chapter picture: 🛠 Fix this image…'s window, 🗑 Delete's question
-  const [fixing, setFixing] = useState<InteractiveGalleryItem | null>(null);
-  const [deletingImage, setDeletingImage] = useState<InteractiveGalleryItem | null>(null);
+  // (one picture, or the gallery's ticked ones)
+  const [fixing, setFixing] = useState<InteractiveGalleryItem[] | null>(null);
+  const [deletingImages, setDeletingImages] = useState<InteractiveGalleryItem[] | null>(null);
   const [galleryOpen, setGalleryOpen] = useState(false);
   // View versions: the gallery on one character's art versions ('' = the whole gallery)
   const [versionsOf, setVersionsOf] = useState("");
@@ -1339,28 +1485,39 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const anchor = useRef("");
-  // Generate profile on profiles that are your own text asks first
-  const [confirmGen, setConfirmGen] = useState<{ names: string[]; edited: string[] } | null>(null);
+  // the one question before paid work (Yes / No)
+  const [question, setQuestion] = useState<Question | null>(null);
+  // Expand Art style reference: why it was not done ('' = nothing to say)
+  const [styleNote, setStyleNote] = useState("");
 
   useEffect(() => {
-    if (!bookRef) return;
-    setError("");
-    setExpanded(new Set());
-    setDrafts({});
-    setSelected(new Set());
-    api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [api, bookRef]);
+    if (bookRef) readRefs();
+  }, [bookRef, readRefs]);
+  const cardCount = refs?.characters.length ?? 0;
+  useEffect(() => {
+    if (built >= cardCount) return;
+    const timer = setTimeout(() => setBuilt((n) => n + CARD_SLICE), 0);
+    return () => clearTimeout(timer);
+  }, [built, cardCount]);
 
   const edit = useCallback(async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
+    edits.current.count += 1;
+    edits.current.running += 1;
     try {
-      setRefs(await api.editInteractiveReferences(body));
+      takeRefs(await api.editInteractiveReferences(body));
       setError("");
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return false;
+    } finally {
+      edits.current.running -= 1;
+      if (edits.current.missed && !edits.current.running) {
+        edits.current.missed = false;
+        readRefs();
+      }
     }
-  }, [api]);
+  }, [api, takeRefs, readRefs]);
   const addPicture = useCallback(async (name: string, typed: string) => {
     let path = typed.trim();
     if (!path && isTauri()) path = (await pickPaths({ title: "Add a reference picture", filters: IMAGE_FILTERS }))[0] ?? "";
@@ -1379,7 +1536,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     else n[name] = text;
     return n;
   }), []);
-  const cardPic = useCallback((rel: string, version = "") => api.interactivePictureUrl(bookRef, rel, false, version), [api, bookRef]);
+  const cardPic = useCallback((rel: string, version = "", thumb = 0) => api.interactivePictureUrl(bookRef, rel, false, version, thumb), [api, bookRef]);
   // the latest references for the stable card callbacks
   const refsRef = useRef(refs);
   refsRef.current = refs;
@@ -1405,24 +1562,43 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   // it is a job like any other, so the Stop Translation button stops it too and another job keeps it off
   const currentJob = useWorkspace((s) => s.currentJob);
   const [cardJob, setCardJob] = useState<CardJob | null>(null);
+  const [jobProgress, setJobProgress] = useState<JobInfo["progress"] | null>(null);
+  // from the job's events and from the polling, whichever is further
+  const takeProgress = useCallback((now: JobInfo["progress"] | undefined) => {
+    if (now?.total) setJobProgress((p) => (p && p.total === now.total && (p.completed ?? 0) >= (now.completed ?? 0) ? p : now));
+  }, []);
+  // the jobs seen to end (their last event may come later)
+  const endedJobs = useRef(new Set<string>());
   const [statuses, setStatuses] = useState<Record<string, string>>({});
   const setStatus = useCallback((name: string, text: string) => setStatuses((m) => ({ ...m, [name]: text })), []);
+  // the worked cards as they were when the job started: a finished one says done, whatever becomes of the others
+  const before = useRef<{ step?: GenerateStep; marks: Map<string, string> }>({ marks: new Map() });
+  const cardStatus = (c: InteractiveCharacter) => {
+    const text = statuses[c.name] ?? "";
+    const { step, marks } = before.current;
+    return text && step && step !== "additional" && marks.has(c.name) && marks.get(c.name) !== cardMark(c, step) ? "done" : text;
+  };
   const otherJob = !!currentJob && currentJob.id !== cardJob?.id && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
   const busy = !!cardJob || otherJob;
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   // a card's job: Add additional art, Regenerate sheet (from…)
-  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, picture?: string, fix?: boolean) => {
+  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, expand?: boolean, step?: GenerateStep) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
     for (const n of names) setStatus(n, CARD_WORKING_TEXT);
+    before.current = { step, marks: new Map((refsRef.current?.characters ?? []).filter((c) => names.includes(c.name)).map((c) => [c.name, cardMark(c, step)])) };
     try {
       // the job reads Reference sheets per character from the stored settings
       const flush = useSettings.getState().flushNow;
       if (typeof flush === "function") await flush();
       const job = await start();
-      setCardJob({ name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, picture, fix });
+      setJobProgress(null);
+      setCardJob({
+        name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, fix, expand,
+        pictures: pictures && Object.fromEntries(pictures.map((p) => [p.file, p.stamp ?? ""])),
+      });
       setError("");
       return "";
     } catch (e) {
@@ -1440,22 +1616,26 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   }, []);
   /** One job for all `names`: one request each, in parallel with batch mode, each result saved as it arrives. */
   const runGenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
-    if (step === "profile") {
+    if (step === "profile" || step === "both") {
       setDrafts((d) => { const n = { ...d }; for (const x of names) delete n[x]; return n; });
     }
     // Regenerate art ▾ with several versions: each drawn at once and kept as its own version
     void startCardJob(names, () => (versions > 1
       ? api.interactiveGenerate(bookRef, names, step, versions)
-      : api.interactiveGenerate(bookRef, names, step)));
+      : api.interactiveGenerate(bookRef, names, step)), undefined, false, false, step);
   }, [api, bookRef, startCardJob]);
+  /** Several ticked characters: one question (the number, and how many profiles are your own text), then one job. */
+  const askRegenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
+    const edited = step === "art" ? [] : editedProfileNames(refsRef.current?.characters ?? [], names);
+    setQuestion({ ...regenerateSelectedCharactersQuestion(step, names.length, edited, versions), onYes: () => runGenerate(names, step, versions) });
+  }, [runGenerate]);
   const onGenerate = useCallback((name: string, step: GenerateStep, versions = 1) => {
     const names = generateNames(name);
-    if (step === "profile") {
-      const edited = editedProfileNames(refsRef.current?.characters ?? [], names);
-      if (edited.length) { setConfirmGen({ names, edited }); return; }
-    }
-    runGenerate(names, step, versions);
-  }, [generateNames, runGenerate]);
+    if (names.length > 1) askRegenerate(names, step, versions);
+    else if (step === "profile" && editedProfileNames(refsRef.current?.characters ?? [], names).length) {
+      setQuestion({ title: "Regenerate profile", message: regenerateProfileQuestion(name), onYes: () => runGenerate(names, step) });
+    } else runGenerate(names, step, versions);
+  }, [generateNames, runGenerate, askRegenerate]);
   const onSelect = useCallback((name: string, how: "toggle" | "range") => {
     const order = (refsRef.current?.characters ?? []).map((c) => c.name);
     setSelected((s) => {
@@ -1489,49 +1669,56 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     cardsRef.current?.focus({ preventScroll: true });
     void edit({ folder: bookRef, action: step === "previous" ? "previous_version" : "next_version", name });
   }, [bookRef, edit]);
-  // a chapter picture changed (Regenerate image, another version picked): its new URL stamp, so no old copy shows
-  const [picStamps, setPicStamps] = useState<Record<string, string>>({});
-  const bumpPicture = useCallback((file: string) => setPicStamps((m) => ({ ...m, [file]: `${Date.now()}` })), []);
-  /** The open gallery viewer's chapter pictures read again (their versions changed). */
-  const reloadViewerPictures = useCallback(() => {
-    api.interactiveGallery(bookRef).then((g) => setViewer((v) => (v && v.mode === "gallery" && !v.versionsOf
-      ? { ...v, items: v.items.map((it) => g.items.find((x) => x.id === it.id) ?? it) }
-      : v))).catch(() => undefined);
-  }, [api, bookRef]);
-  /** 🔄 Regenerate image: the chapter picture `file` drawn again as a job (the viewer shows it working). */
-  const startPictureJob = useCallback((file: string) => {
-    void startCardJob([], () => api.interactiveRegenerateImage(bookRef, file), file);
+  // the open gallery reads its list again (it also does so by itself while any job runs)
+  const [galleryTick, setGalleryTick] = useState(0);
+  const refreshGallery = useCallback(() => setGalleryTick((n) => n + 1), []);
+  const galleryRefresh = useMemo(() => ({ refs, galleryTick }), [refs, galleryTick]);
+  /** The gallery's list was read again: the open viewer shows the new pictures and their versions. */
+  const onGalleryItems = useCallback((items: InteractiveGalleryItem[]) => {
+    const now = new Map(items.map((i) => [i.id, i]));
+    setViewer((v) => (v?.mode === "gallery" ? { ...v, items: v.items.map((it) => now.get(it.id) ?? it) } : v));
+  }, []);
+  /** 🔄 Regenerate image: the chapter picture drawn again as a job (the viewer shows it working). */
+  const startPictureJob = useCallback((item: InteractiveGalleryItem) => {
+    void startCardJob([], () => api.interactiveRegenerateImage(bookRef, item.file), [item]);
   }, [api, bookRef, startCardJob]);
-  /** 🛠 Fix this image…'s Fix: the chapter picture `file` sent back with the window's text as a job ('' = started). */
-  const startFixJob = useCallback((file: string, prompt: string, preset: string) =>
-    startCardJob([], () => api.interactiveFixImage(bookRef, file, prompt, preset), file, true), [api, bookRef, startCardJob]);
-  /** 🗑 Delete of a chapter picture (asked first): its figure, file, record and versions; the viewer shows the next one. */
-  const deleteChapterPicture = useCallback(async (item: InteractiveGalleryItem) => {
+  /** 🔄 Regenerate selected: one job, several pictures at once. */
+  const startRegenerate = useCallback((items: InteractiveGalleryItem[]) => {
+    void startCardJob([], () => api.interactiveRedrawImages(bookRef, items.map((i) => i.file)), items);
+  }, [api, bookRef, startCardJob]);
+  /** 🛠 Fix…'s Fix: the pictures sent back with the window's text as one job ('' = started). */
+  const startFixJob = useCallback((items: InteractiveGalleryItem[], prompt: string, preset: string) =>
+    startCardJob([], () => (items.length > 1
+      ? api.interactiveRedrawImages(bookRef, items.map((i) => i.file), { prompt, preset })
+      : api.interactiveFixImage(bookRef, items[0].file, prompt, preset)), items, true), [api, bookRef, startCardJob]);
+  /** 🗑 Delete of chapter pictures (asked first): their figures, files, records and versions; the viewer shows the next one. */
+  const deleteChapterPictures = useCallback(async (list: InteractiveGalleryItem[]) => {
     try {
-      const r = await api.interactiveDeleteImages(bookRef, [{ key: item.key, file: item.file }]);
+      const r = await api.interactiveDeleteImages(bookRef, list.map(({ key, file }) => ({ key, file })));
       setError(r.skipped.length
         ? `${r.skipped.length} image(s) were kept: ${r.skipped.slice(0, 3).map((s) => `${s.file}: ${s.reason}`).join("; ")}`
         : "");
       if (r.deleted > 0) {
-        setViewer((v) => (v && v.mode === "gallery" ? { ...v, items: v.items.filter((it) => it.id !== item.id) } : v));
+        const kept = new Set(r.skipped.map((s) => s.file));
+        const gone = new Set(list.filter((i) => !kept.has(i.file)).map((i) => i.id));
+        setViewer((v) => (v && v.mode === "gallery" ? { ...v, items: v.items.filter((it) => !gone.has(it.id)) } : v));
       }
-      // the gallery reads its pictures again
-      api.interactiveReferences(bookRef).then(setRefs).catch(() => undefined);
+      refreshGallery();
+      readRefs();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [api, bookRef]);
-  /** ◀ Previous version / Next version ▶ of a chapter picture. */
+  }, [api, bookRef, readRefs, refreshGallery]);
+  /** ◀ Previous / Next ▶ of a chapter picture. */
   const switchPictureVersion = useCallback(async (file: string, index: number) => {
     try {
       await api.interactivePictureVersion(bookRef, file, index);
-      bumpPicture(file);
-      reloadViewerPictures();
+      refreshGallery();
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [api, bookRef, bumpPicture, reloadViewerPictures]);
+  }, [api, bookRef, refreshGallery]);
   /** ✔ Use this version (the versions gallery and its viewer). */
   const pickVersion = useCallback((name: string, index: number) => {
     void edit({ folder: bookRef, action: "use_version", name, index });
@@ -1558,14 +1745,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const j = cardJobRef.current;
     if (!j || j.stopping) return;
     setCardJob({ ...j, stopping: true });
-    void api.stopJob(j.id).catch(() => undefined);
+    // the requests under way are dropped, what is finished is kept (PySide6's Stop)
+    void api.stopJob(j.id, true).catch(() => undefined);
   }, [api]);
   useEffect(() => {
     if (!cardJob) return;
     const { id } = cardJob;
-    const worked = cardJob.picture ? [] : cardJob.names ?? [cardJob.name];
-    const picture = cardJob.picture;
-    const label = cardJob.fix ? FIX_LABEL : REGENERATE_IMAGE_LABEL;
     let live = true;
     const tick = async () => {
       let job;
@@ -1575,25 +1760,127 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       } catch {
         return;
       }
-      if (!live || !job || !["done", "failed", "stopped"].includes(job.state)) return;
+      if (!live || !job) return;
+      if (!["done", "failed", "stopped"].includes(job.state)) {
+        takeProgress(job.progress);
+        return;
+      }
       live = false;
+      const mine = cardJobRef.current?.id === id ? cardJobRef.current : cardJob;
+      const { pictures, fix } = mine;
+      const worked = pictures ? [] : (mine.names ?? [mine.name]).filter(Boolean);
+      endedJobs.current.add(id);
       setCardJob(null);
       for (const n of worked) setStatus(n, job.state === "done" ? "done" : job.state === "stopped" ? "stopped" : "failed (see the log)");
-      if (picture) {
-        // the viewer shows the new picture and its versions
-        bumpPicture(picture);
-        reloadViewerPictures();
+      if (pictures) {
+        refreshGallery();
+        const several = (job.progress?.total ?? Object.keys(pictures).length) > 1;
+        const label = fix ? (several ? FIX_SELECTED_LABEL : FIX_LABEL) : several ? REGENERATE_SELECTED_LABEL : REGENERATE_IMAGE_LABEL;
         if (job.state === "failed") setError(`${label}: ${job.error || "failed (see the log)"}`);
       }
-      api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+      if (mine.expand) {
+        if (job.state === "done") adoptExpandedStyle(job.outputs?.[0]);
+        else setStyleNote(job.state === "stopped" ? "Stopped: the art style reference is unchanged." : job.error || "failed (see the log)");
+      } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
+      readRefs();
     };
     const timer = setInterval(() => void tick(), JOB_POLL_MS);
     return () => { live = false; clearInterval(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, bookRef, cardJob?.id]);
+  // a job of this page that already runs (this page was left, or it was started elsewhere): its progress, Stop and end show here too
+  // (another book's job only keeps the buttons off)
+  const books = useWorkspace((s) => s.books);
+  useEffect(() => {
+    if (cardJob || !currentJob || endedJobs.current.has(currentJob.id) || !currentJob.kind.startsWith("interactive_images_")) return;
+    const folder = currentJob.inputs[0];
+    if (folder !== bookRef && !books.some((b) => b.output_folder === folder && [b.id, b.path, b.source_path].includes(bookRef))) return;
+    setJobProgress(null);
+    setCardJob({ name: "", id: currentJob.id, stopping: currentJob.state === "stopping",
+      pictures: PICTURE_JOB_KINDS.includes(currentJob.kind) ? {} : undefined, fix: currentJob.kind.includes("_fix_"),
+      expand: currentJob.kind === EXPAND_STYLE_JOB });
+  }, [cardJob, currentJob, books, bookRef]);
+  // any other job (a run) may have written profiles and art: the cards are read again when it ends
+  const runningId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const was = runningId.current;
+    runningId.current = currentJob?.id;
+    if (was && was !== currentJob?.id && was !== cardJobRef.current?.id && !endedJobs.current.has(was) && bookRef) readRefs();
+  }, [currentJob?.id, bookRef, readRefs]);
+  useEffect(() => {
+    if (cardJob && currentJob?.id === cardJob.id) takeProgress(currentJob.progress);
+  }, [cardJob, currentJob, takeProgress]);
+  // each finished card shows its new profile and art at once
+  const cardsJob = cardJob && !cardJob.pictures && !cardJob.expand ? cardJob : null;
+  const cardsDone = cardsJob ? jobProgress?.completed ?? 0 : 0;
+  useEffect(() => { if (cardsDone) readRefs(); }, [cardsDone, readRefs]);
+  const galleryJob = useMemo<GalleryJob | null>(() => {
+    if (!cardJob?.pictures) return null;
+    const now = jobProgress;
+    const total = now?.total ?? Object.keys(cardJob.pictures).length;
+    const text = total > 1
+      ? `${cardJob.fix ? "Fixing" : "Regenerating"} the pictures: ${now?.completed ?? 0} of ${total} done`
+      : cardJob.fix ? FIX_WORKING : REGENERATE_IMAGE_WORKING;
+    return { text, stopping: cardJob.stopping, files: cardJob.pictures, onStop: stopCardJob };
+  }, [cardJob, jobProgress, stopCardJob]);
+
+  // the art style picture the choice stands for, and its crop
+  const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs?.style_reference ?? "none";
+  const expandedPath = typeof config.interactive_images_style_reference_expanded_path === "string" ? config.interactive_images_style_reference_expanded_path : "";
+  const stylePath = typeof config.interactive_images_style_reference_path === "string" ? config.interactive_images_style_reference_path : "";
+  const [stylePicture, setStylePicture] = useState<{ choice: string; found: InteractiveStylePicture } | null>(null);
+  const [cropping, setCropping] = useState(false);
+  const styleLoaded = !!refs;
+  useEffect(() => {
+    if (!styleLoaded || choice === "none") return;
+    let live = true;
+    // your own image: once the path is typed (the server reads it from the stored settings)
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          if (choice === "custom") await useSettings.getState().flushNow();
+          const found = await api.interactiveStylePicture(bookRef, choice);
+          if (live) setStylePicture({ choice, found });
+        } catch {
+          if (live) setStylePicture(null);
+        }
+      })();
+    }, choice === "custom" ? 400 : 0);
+    return () => { live = false; clearTimeout(timer); };
+  }, [api, bookRef, styleLoaded, choice, stylePath, expandedPath, refs?.style_book, refs?.style_generated]);
+  const styleFound = stylePicture?.choice === choice && stylePicture.found.available ? stylePicture.found : null;
+  /** The art style picture's URL: `plain` unless it is cropped (then only that part shows). */
+  const styleSrc = (plain: string, thumb = 0) => (styleFound?.box
+    ? api.interactiveStylePictureUrl(bookRef, choice, true, `${styleFound.stamp ?? ""}|${styleFound.box.join(",")}`, thumb)
+    : plain);
+  const saveCrop = async (box: CropBox | null) => {
+    try {
+      setStylePicture({ choice, found: await api.interactiveStyleCrop(bookRef, choice, box) });
+      return "";
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  };
+  // Expanded reference: listed as soon as there is one
+  const styleOptions = [...(refs?.style_reference_options ?? [])];
+  if (expandedPath && !styleOptions.some((o) => o.value === STYLE_EXPANDED)) styleOptions.push({ value: STYLE_EXPANDED, label: "Expanded reference" });
+  const styleLabel = styleOptions.find((o) => o.value === choice)?.label ?? choice;
+  const askExpand = () => setQuestion({
+    title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION,
+    onYes: () => {
+      setStyleNote("");
+      void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, true).then(setStyleNote);
+    },
+  });
+  const askReferences = (step: ReferenceChoice) => setQuestion({
+    title: GENERATE_REFERENCES_TITLE, message: generateReferencesQuestion(step),
+    onYes: () => void startCardJob([], () => api.interactiveGenerateMissing(bookRef, step)),
+  });
   const sheets = referenceSheetsSetting(config.interactive_images_reference_sheets);
   // the ticked cards that are still in the list, in the cards' order
   const selectedNames = selectionInOrder((refs?.characters ?? []).map((c) => c.name), selected);
+
+  const selectedSet = new Set(selectedNames);
 
   // the settings column's first box: Pick characters (once the book's references are loaded), then the settings
   const whichBox = (pickRow?: React.ReactNode) => (pickRow || whichCharacters) && (
@@ -1619,9 +1906,29 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       </>
     );
   }
-  if (!refs) return <>{whichBox()}</>;
-  const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs.style_reference;
-  const pic = (rel: string) => api.interactivePictureUrl(bookRef, rel);
+  // Pick characters opens at once, also while the list is still read
+  const pickButton = <button type="button" className={BTN} onClick={() => setPicking(true)}>☑ Pick characters…</button>;
+  const picker = picking && (
+    <PickCharactersModal pool={fresh ? refs?.pick.pool : undefined} error={fresh ? "" : error} onClose={() => setPicking(false)}
+      loadCounts={loadPickCounts} remembered={pickCountsSeen.get(bookRef)}
+      onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
+  );
+  if (!refs) {
+    return (
+      <>
+        <div className="@container" data-testid="characters-layout">
+          <div className="grid grid-cols-1 gap-x-5 @4xl:grid-cols-[minmax(380px,2fr)_minmax(0,3fr)] @4xl:items-start">
+            <div className="min-w-0">{whichBox(pickButton)}</div>
+            <section className="surface-card mb-5 flex min-h-[420px] min-w-0 rounded-[12px] p-5" data-testid="interactive-loading">
+              <HalgakosLoading text="Loading characters…" />
+            </section>
+          </div>
+        </div>
+        {picker}
+      </>
+    );
+  }
+  const pic = (rel: string, version = "", thumb = 0) => api.interactivePictureUrl(bookRef, rel, false, version, thumb);
   const findPic = (name: string, rel: string) => {
     const c = refs.characters.find((x) => x.name === name);
     return c ? cardPictures(c).find((p) => p.rel === rel) : undefined;
@@ -1687,7 +1994,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       const pics = c ? cardPictures(c) : [];
       index = pics.findIndex((p) => p.rel === viewer.rel);
       if (index < 0) index = Math.min(viewer.index, pics.length - 1);
-      items = pics.map((p) => ({ id: p.rel, src: cardPic(p.rel), title: p.title }));
+      items = pics.map((p) => ({ id: p.rel, src: cardPic(p.rel, p.stamp), thumb: cardPic(p.rel, p.stamp, STRIP_THUMB), title: p.title }));
       if (pics[index]) current = { name: viewer.name, pic: pics[index] };
       onIndex = (i) => setViewer({ mode: "card", name: viewer.name, rel: pics[i].rel, index: i });
       onGroup = (d) => {
@@ -1707,7 +2014,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       index = live.findIndex((it) => it.id === viewer.id);
       if (index < 0) index = Math.min(viewer.index, live.length - 1);
       items = live.map((it, i) => ({
-        id: it.id, src: api.interactiveVersionPictureUrl(bookRef, who, it.file), title: `${it.caption} (${i + 1} / ${live.length})`,
+        id: it.id, src: api.interactiveVersionPictureUrl(bookRef, who, it.file, it.stamp), width: it.width, height: it.height,
+        thumb: api.interactiveVersionPictureUrl(bookRef, who, it.file, it.stamp, TILE_THUMB), title: `${it.caption} (${i + 1} / ${live.length})`,
       }));
       const it = live[index];
       if (it && typeof it.version === "number") {
@@ -1728,8 +2036,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       items = live.map((it, i) => {
         const p = it.kind === "sheet" ? findPic(it.characters[0], it.file) : undefined;
         const title = p ? `${it.characters[0]} — ${p.label}` : it.caption;
-        const src = it.kind === "image" ? api.interactivePictureUrl(bookRef, it.file, false, picStamps[it.file] ?? "") : pic(it.file);
-        return { id: it.id, src, title: `${title} (${i + 1} / ${live.length})` };
+        return {
+          id: it.id, src: pic(it.file, it.stamp), thumb: pic(it.file, it.stamp, TILE_THUMB), width: it.width, height: it.height,
+          title: `${title} (${i + 1} / ${live.length})`,
+        };
       });
       const it = live[index];
       const p = it?.kind === "sheet" ? findPic(it.characters[0], it.file) : undefined;
@@ -1738,7 +2048,11 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         // a chapter picture (PySide6's order): 📄 Go to chapter, 🛠 Fix this image…, 🔄 Regenerate image, 🗑 Delete,
         // and its versions once it has more than one
         const gif = it.file.toLowerCase().endsWith(".gif");
-        const mine = cardJob?.picture === it.file;
+        // its job runs (`mine`); it is still being drawn until its file changes
+        const mine = cardJob?.pictures?.[it.file] !== undefined;
+        // a job taken over: which pictures it draws is not known, so none is deleted under it
+        const kept = mine || (!!cardJob?.pictures && Object.keys(cardJob.pictures).length === 0);
+        const drawing = mine && cardJob?.pictures?.[it.file] === (it.stamp ?? "");
         const chapterPath = it.chapter_path ?? "";
         versionActions = [{
           label: GO_TO_CHAPTER_LABEL, disabled: !chapterPath || !isTauri(),
@@ -1747,19 +2061,20 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         }, {
           label: FIX_LABEL, disabled: busy || gif,
           title: gif ? FIX_GIF : busy ? "A job is running" : FIX_TOOLTIP,
-          onClick: () => setFixing(it),
+          onClick: () => setFixing([it]),
         }, {
           label: REGENERATE_IMAGE_LABEL, disabled: busy || gif,
           title: gif ? REGENERATE_IMAGE_GIF : busy ? "A job is running" : REGENERATE_IMAGE_TIP,
-          onClick: () => startPictureJob(it.file),
+          onClick: () => startPictureJob(it),
         }, {
-          label: DELETE_IMAGE_LABEL, danger: true, disabled: mine, title: mine ? "A job is working on this picture" : DELETE_IMAGE_TIP,
-          onClick: () => setDeletingImage(it),
+          label: DELETE_IMAGE_LABEL, danger: true, disabled: kept,
+          title: mine ? "A job is working on this picture" : kept ? "A job is running" : DELETE_IMAGE_TIP,
+          onClick: () => setDeletingImages([it]),
         }];
         // the Delete key asks to delete it (PySide6)
         viewerKeys = (e) => {
           if (e.key !== "Delete" || e.altKey || e.ctrlKey || e.metaKey) return false;
-          if (!mine) setDeletingImage(it);
+          if (!kept) setDeletingImages([it]);
           return true;
         };
         if (mine) versionActions.push({ label: "⏹ Stop", disabled: cardJob?.stopping, onClick: stopCardJob });
@@ -1772,7 +2087,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             { label: NEXT_VERSION_LABEL, disabled: at >= count - 1 || busy, onClick: () => void switchPictureVersion(it.file, at + 1) },
           );
         }
-        if (mine) viewerStatus = cardJob?.fix ? FIX_WORKING : REGENERATE_IMAGE_WORKING;
+        if (drawing) viewerStatus = cardJob?.fix ? FIX_WORKING : REGENERATE_IMAGE_WORKING;
       }
       onIndex = (i) => setViewer({ ...viewer, id: live[i].id, index: i });
     }
@@ -1781,7 +2096,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     } else {
       viewerView = (
         <PictureViewer items={items} index={index} onIndex={onIndex} onGroup={onGroup} onClose={() => setViewer(null)}
-          paused={!!renaming || !!deleting || !!menu || !!fixing || !!deletingImage} status={viewerStatus}
+          paused={!!renaming || !!deleting || !!menu || !!fixing || !!deletingImages} status={viewerStatus}
           actions={current ? pictureActions(current.name, current.pic, true) : versionActions}
           onKey={current ? pictureKeys(current.name, current.pic) : viewerKeys} />
       );
@@ -1801,7 +2116,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const pickRow = (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={BTN} onClick={() => setPicking(true)}>☑ Pick characters…</button>
+        {pickButton}
         {refs.pick.picked && (
           <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "clear_pick" })}>
             ↺ Use Max characters again
@@ -1814,6 +2129,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   // Wide (the panel at least 56rem): the settings and the art style on the left, the cards on the right with
   // their own scroll filling the window's height (PySide6's Characters splitter); narrow: one column.
   return (
+    <>
     <div className="@container" data-testid="characters-layout">
     <div className="grid grid-cols-1 gap-x-5 @4xl:grid-cols-[minmax(380px,2fr)_minmax(0,3fr)] @4xl:items-start">
     <div className="min-w-0" data-testid="characters-settings-column">
@@ -1821,11 +2137,27 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       <Section title="Art style" hint={refs.style_reference_hint}>
         <div className="flex flex-wrap items-center gap-3">
           <SelectDropdown label="Art style reference" value={choice} className="w-64"
-            options={refs.style_reference_options} onChange={(v) => setValue("interactive_images_style_reference", v)} />
-          {!["none", "book", "generated", "custom"].includes(choice) && (
-            <Thumb src={api.builtinStylePictureUrl(choice)} label={refs.style_reference_label || choice}
-              tip={`${refs.style_reference_label || choice}\n${CLICK_TO_OPEN}`}
-              onClick={() => openStylePictures([{ id: choice, src: api.builtinStylePictureUrl(choice), title: refs.style_reference_label || choice }], 0)} />
+            options={styleOptions} onChange={(v) => setValue("interactive_images_style_reference", v)} />
+          {!["none", "book", "generated", "custom", STYLE_EXPANDED].includes(choice) && (
+            <Thumb shaped src={styleSrc(api.builtinStylePictureUrl(choice), STRIP_THUMB)} label={styleLabel}
+              tip={`${styleLabel}\n${CLICK_TO_OPEN}`}
+              onClick={() => openStylePictures([{ id: choice, src: styleSrc(api.builtinStylePictureUrl(choice)), title: styleLabel }], 0)} />
+          )}
+          {(choice === "custom" || choice === STYLE_EXPANDED) && styleFound && (() => {
+            const label = choice === "custom" ? styleFound.name ?? "Your own image" : styleLabel;
+            const url = (thumb = 0) => api.interactiveStylePictureUrl(bookRef, choice, true, `${styleFound.stamp ?? ""}|${styleFound.box?.join(",") ?? ""}`, thumb);
+            return (
+              <Thumb shaped src={url(STRIP_THUMB)} label={label} tip={`${styleFound.name ?? label}\n${CLICK_TO_OPEN}`}
+                onClick={() => openStylePictures([{ id: choice, src: url(), title: label }], 0)} />
+            );
+          })()}
+          {choice !== "none" && (
+            <div className="flex flex-col items-start gap-1">
+              <button type="button" className={BTN} disabled={!styleFound} title={styleFound ? CROP_TIP : "There is no picture to crop"} onClick={() => setCropping(true)}>
+                {CROP_LABEL}
+              </button>
+              {styleFound?.box && <span className="px-0.5 text-[11.5px] text-muted" data-testid="style-cropped">Cropped</span>}
+            </div>
           )}
         </div>
         {choice === "generated" && (() => {
@@ -1839,8 +2171,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           const caption = generated[at]?.caption ?? used;
           return (
             <div className="flex flex-wrap items-center gap-3" data-testid="style-generated">
-              <Thumb src={pic(used)} active label={caption} tip={`${caption}\n${used}\n${CLICK_TO_OPEN}`}
-                onClick={() => openStylePictures(generated.map((g) => ({ id: g.rel, src: pic(g.rel), title: g.caption })), at)} />
+              <Thumb shaped src={styleSrc(pic(used, generated[at]?.stamp, STRIP_THUMB), STRIP_THUMB)} active label={caption} tip={`${caption}\n${used}\n${CLICK_TO_OPEN}`}
+                onClick={() => openStylePictures(generated.map((g) => ({
+                  id: g.rel, src: g.rel === used ? styleSrc(pic(g.rel, g.stamp)) : pic(g.rel, g.stamp), title: g.caption,
+                })), at)} />
               <button type="button" className={BTN} data-testid="style-generated-choose"
                 title="Pick the generated picture used as the art style" onClick={() => setChoosingStyle(true)}>
                 {STYLE_GENERATED_CHOOSE}
@@ -1859,19 +2193,36 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             : <div className="flex flex-wrap gap-2">
                 {refs.book_images.map((rel, i) => (
                   // the chosen picture opens in the viewer; another one becomes the chosen one
-                  <Thumb key={rel} src={api.interactivePictureUrl(bookRef, rel, true)} active={refs.style_book === rel} label={rel}
+                  <Thumb shaped key={rel} src={refs.style_book === rel
+                    ? styleSrc(api.interactivePictureUrl(bookRef, rel, true, "", STRIP_THUMB), STRIP_THUMB)
+                    : api.interactivePictureUrl(bookRef, rel, true, "", STRIP_THUMB)} active={refs.style_book === rel} label={rel}
                     tip={refs.style_book === rel ? `${rel}\n${CLICK_TO_OPEN}` : `${rel}\nClick to use this picture`}
                     onClick={() => (refs.style_book === rel
-                      ? openStylePictures(refs.book_images.map((r) => ({ id: r, src: api.interactivePictureUrl(bookRef, r, true), title: r })), i)
+                      ? openStylePictures(refs.book_images.map((r) => ({
+                        id: r, src: r === rel ? styleSrc(api.interactivePictureUrl(bookRef, r, true)) : api.interactivePictureUrl(bookRef, r, true), title: r,
+                      })), i)
                       : void edit({ folder: bookRef, action: "set_style_book", rel }))} />
                 ))}
               </div>
         )}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {cardJob?.expand ? (
+            <button type="button" className={BTN} disabled={cardJob.stopping} data-testid="style-expand-stop" onClick={stopCardJob}>⏹ Stop</button>
+          ) : (
+            <button type="button" className={BTN} disabled={!styleFound || busy} data-testid="style-expand" onClick={askExpand}
+              title={busy ? "A job is running" : styleFound ? EXPAND_STYLE_TIP : "There is no picture to expand"}>
+              {EXPAND_STYLE_LABEL}
+            </button>
+          )}
+          {cardJob?.expand
+            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{EXPAND_STYLE_WORKING}</span>
+            : styleNote && <span className={`text-[12px] ${styleNote.startsWith("Stopped") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">{styleNote}</span>}
+        </div>
         <div>
           <div className="mb-1 text-[12.5px] font-medium text-fg">Your art-style pictures</div>
           <div className="mb-2 flex flex-wrap gap-2">
             {refs.style.map((rel, i) => (
-              <Thumb key={rel} src={pic(rel)} label={rel} tip={`${rel}\n${CLICK_TO_OPEN}`} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })}
+              <Thumb shaped key={rel} src={pic(rel, "", STRIP_THUMB)} label={rel} tip={`${rel}\n${CLICK_TO_OPEN}`} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })}
                 onClick={() => openStylePictures(refs.style.map((r) => ({ id: r, src: pic(r), title: r })), i)} />
             ))}
           </div>
@@ -1879,10 +2230,11 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         </div>
       </Section>
     </div>
-    <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
+    <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:z-10 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
       data-testid="characters-cards-column">
-        <div className="flex items-center gap-2">
-          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] text-fg">Character references</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] whitespace-nowrap text-fg">Character references</div>
+          <GenerateReferencesSplit running={!!cardsJob} stopping={!!cardsJob?.stopping} disabled={busy} onGenerate={askReferences} onStop={stopCardJob} />
           <button type="button" className={BTN} title="The book's pictures and, under Reference sheets, the characters' pictures"
             onClick={() => setGalleryOpen(true)}>
             🖼 Gallery…
@@ -1891,52 +2243,66 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
           Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
-        {picking && (
-          <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)} loadCounts={loadPickCounts}
-            remembered={pickCountsSeen.get(bookRef)}
-            onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
-        )}
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <input aria-label="New character" className={`${FIELD} w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
-          <button type="button" className={BTN} disabled={!newName.trim()}
+        {refs.glossary_note && <div className="mt-0.5 text-[11.5px] text-muted" data-testid="glossary-note">{refs.glossary_note}</div>}
+        <div className="mt-3 flex items-center gap-2">
+          <input aria-label="New character" className={`${FIELD} max-w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
+          <button type="button" className={`${BTN} whitespace-nowrap`} disabled={!newName.trim()}
             onClick={() => { const n = newName.trim(); setNewName(""); void edit({ folder: bookRef, action: "add_character", name: n }); }}>
             Add character
           </button>
         </div>
         {error && <p className="mt-2 text-[12.5px] text-danger">{error}</p>}
-        {selectedNames.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg" data-testid="selection-bar">
-            <span data-testid="selection-text">
-              {cardJob?.names && cardJob.names.length > 1 ? `Working on ${cardJob.names.length} selected entries…` : selectionText(selectedNames.length)}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[12px] text-fg" data-testid="selection-bar">
+          <button type="button" className={CARD_BTN} disabled={!refs.characters.length}
+            onClick={() => setSelected(new Set(refs.characters.map((c) => c.name)))}>Select all</button>
+          <button type="button" className={CARD_BTN} disabled={!selectedNames.length} onClick={() => setSelected(new Set())}>Select none</button>
+          <span className="px-1 text-muted tabular-nums" data-testid="selection-text" title="Ctrl click ticks a card, Shift click a range">
+            {selectedNames.length} selected
+          </span>
+          {BATCH_BUTTONS.map(({ step, label, tip }) => (
+            <button key={step} type="button" className={ACCENT_BTN} disabled={busy || !selectedNames.length} title={tip}
+              data-testid={`selected-${step}`} onClick={() => askRegenerate(selectedNames, step)}>
+              {label} ({selectedNames.length})
+            </button>
+          ))}
+          {cardsJob && (
+            <span className="px-1 text-accent" data-testid="cards-job">
+              {(cardsJob.names?.length ?? 0) > 1 ? `Working on ${cardsJob.names?.length} selected characters…`
+                : cardsJob.name ? `Working on ${cardsJob.name}…` : "Generating…"}
+              {(jobProgress?.total ?? 0) > 1 && ` ${jobProgress?.completed ?? 0} of ${jobProgress?.total} done`}
             </span>
-            <button type="button" className={BTN} onClick={() => setSelected(new Set())}>Clear selection</button>
-          </div>
-        )}
+          )}
+        </div>
         {/* the cards' own scroll on wide windows; focusable only so a card button that turns off can park the focus */}
         <div ref={cardsRef} tabIndex={-1} className="mt-3 min-h-0 flex-1 space-y-1.5 outline-none [overflow-anchor:none] @4xl:overflow-y-auto @4xl:pr-1"
           data-testid="character-cards">
-          {refs.characters.map((c) => (
+          {refs.characters.slice(0, built).map((c) => (
             <CharacterCard key={c.name} c={c} open={expanded.has(c.name)} draft={drafts[c.name]} bookRef={bookRef}
               onToggle={toggleCard} onDraft={setDraft} edit={edit} addPicture={addPicture} pic={cardPic}
               onPicture={onPicture} onReorder={onReorder} onArt={onArt} replaceArt={refs.replace_art}
-              onReplaceArt={(n, s, typed) => void onReplaceArt(n, s, typed)}
+              onReplaceArt={onReplaceArt}
               sheets={sheets} job={cardJob && (cardJob.names ?? [cardJob.name]).includes(c.name) ? cardJob : undefined} busy={busy}
-              status={statuses[c.name] ?? ""} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
-              selected={selectedNames.includes(c.name)} selectedCount={selectedNames.length} onSelect={onSelect}
+              status={cardStatus(c)} onAdditionalArt={startAdditionalArt} onStop={stopCardJob}
+              selected={selectedSet.has(c.name)} selectedCount={selectedSet.has(c.name) ? selectedNames.length : 0} onSelect={onSelect}
               onGenerate={onGenerate} notVisibleLabel={refs.not_visible_label ?? NOT_VISIBLE_LABEL}
               notVisibleClear={refs.not_visible_clear_label ?? NOT_VISIBLE_CLEAR_LABEL}
               notVisibleTip={refs.not_visible_tooltip ?? NOT_VISIBLE_TOOLTIP} />
           ))}
         </div>
         {galleryOpen && (
-          <InteractiveGalleryModal api={api} bookRef={bookRef} refresh={refs} versionsOf={versionsOf}
+          <InteractiveGalleryModal api={api} bookRef={bookRef} refresh={galleryRefresh} onItems={onGalleryItems} versionsOf={versionsOf}
             onClose={() => { setGalleryOpen(false); setVersionsOf(""); }}
             onUseVersion={(item) => { if (typeof item.version === "number") pickVersion(versionsOf, item.version); }}
-            useVersionDisabled={busy} pictureStamp={(file) => picStamps[file] ?? ""}
+            busy={busy} job={galleryJob} notice={error} onFix={setFixing}
+            onRegenerate={(items) => { if (items.length > 1) setQuestion({ title: "Regenerate images", message: regenerateSelectedQuestion(items.length), onYes: () => startRegenerate(items) }); else startRegenerate(items); }}
             onOpen={(items: InteractiveGalleryItem[], index: number) => setViewer({
               mode: "gallery", items, id: items[index]?.id ?? "", index, versionsOf: versionsOf || undefined,
             })}
-            onDelete={(items) => setDeleting(items.map((i) => ({ name: i.characters[0], rel: i.file, label: i.label })))}
+            onDelete={(items) => {
+              const images = items.filter((i) => i.kind === "image");
+              if (images.length) setDeletingImages(images);
+              else setDeleting(items.map((i) => ({ name: i.characters[0], rel: i.file, label: i.label })));
+            }}
             onRename={(item) => {
               const p = findPic(item.characters[0], item.file);
               if (p) setRenaming({ name: item.characters[0], pic: p });
@@ -1945,7 +2311,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         {viewerView}
         {choosingStyle && (
           <ReplaceArtPicker title={STYLE_GENERATED_PICKER_TITLE} single initial={refs.style_generated ? [refs.style_generated] : []}
-            items={(refs.replace_art?.generated ?? []).map((g) => ({ rel: g.rel, src: pic(g.rel), caption: g.caption }))}
+            items={(refs.replace_art?.generated ?? []).map((g) => ({ rel: g.rel, src: pic(g.rel, g.stamp, STRIP_THUMB), caption: g.caption }))}
             onClose={() => setChoosingStyle(false)}
             onPick={(rels) => {
               setChoosingStyle(false);
@@ -1955,8 +2321,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         {replacing && (
           <ReplaceArtPicker title={replaceArtPickerTitle(replacing.source, replacing.name)}
             items={replacing.source === "book"
-              ? refs.book_images.map((rel) => ({ rel, src: api.interactivePictureUrl(bookRef, rel, true), caption: rel.split("/").pop() ?? rel }))
-              : (refs.replace_art?.generated ?? []).map((g) => ({ rel: g.rel, src: pic(g.rel), caption: g.caption }))}
+              ? refs.book_images.map((rel) => ({ rel, src: api.interactivePictureUrl(bookRef, rel, true, "", STRIP_THUMB), caption: rel.split("/").pop() ?? rel }))
+              : (refs.replace_art?.generated ?? []).map((g) => ({ rel: g.rel, src: pic(g.rel, g.stamp, STRIP_THUMB), caption: g.caption }))}
             onClose={() => setReplacing(null)}
             onPick={(rels) => {
               const { name, source } = replacing;
@@ -1975,19 +2341,21 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               void edit({ folder: bookRef, action: "rename_picture", name, rel: p.rel, text });
             }} />
         )}
-        <ConfirmModal open={!!confirmGen} title={confirmGen && confirmGen.names.length > 1 ? "Regenerate profiles" : "Regenerate profile"}
-          confirmLabel="Replace" message={confirmGen ? regenerateProfileQuestion(confirmGen.names, confirmGen.edited) : ""}
-          onCancel={() => setConfirmGen(null)}
-          onConfirm={() => { const g = confirmGen; setConfirmGen(null); if (g) runGenerate(g.names, "profile"); }} />
+        <QuestionModal question={question} onClose={() => setQuestion(null)} />
         {fixing && (
-          <FixImageModal api={api} file={fixing.file} caption={fixing.caption}
-            thumb={api.interactivePictureUrl(bookRef, fixing.file, false, picStamps[fixing.file] ?? "")}
-            onClose={() => setFixing(null)} onFix={(text, preset) => startFixJob(fixing.file, text, preset)} />
+          <FixImageModal api={api} file={fixing[0].file} count={fixing.length}
+            caption={fixing.slice(0, 4).map((f) => f.caption).join(", ") + (fixing.length > 4 ? "…" : "")}
+            thumb={pic(fixing[0].file, fixing[0].stamp, STRIP_THUMB)}
+            onClose={() => setFixing(null)} onFix={(text, preset) => startFixJob(fixing, text, preset)} />
         )}
-        <ConfirmModal open={!!deletingImage} danger confirmLabel="Delete" title="Delete Images"
-          message={galleryDeleteConfirmation(1)}
-          onCancel={() => setDeletingImage(null)}
-          onConfirm={() => { const it = deletingImage; setDeletingImage(null); if (it) void deleteChapterPicture(it); }} />
+        {cropping && styleFound && (
+          <CropImageModal src={api.interactiveStylePictureUrl(bookRef, choice, false, styleFound.stamp ?? "")} name={styleFound.name ?? ""}
+            width={styleFound.width} height={styleFound.height} box={styleFound.box ?? null} onSave={saveCrop} onClose={() => setCropping(false)} />
+        )}
+        <ConfirmModal open={!!deletingImages} danger confirmLabel="Delete" title="Delete Images"
+          message={galleryDeleteConfirmation(deletingImages?.length ?? 0)}
+          onCancel={() => setDeletingImages(null)}
+          onConfirm={() => { const list = deletingImages; setDeletingImages(null); if (list) void deleteChapterPictures(list); }} />
         <ConfirmModal open={!!deleting} danger confirmLabel="Delete"
           title={deleting?.length === 1 ? (findPic(deleting[0].name, deleting[0].rel)?.drawn === false ? "Delete image" : "Delete sheet") : "Delete pictures"}
           message={deleting ? pictureDeleteConfirmation(deleting.map((d) => [d.name, d.label] as [string, string])) : ""}
@@ -2005,6 +2373,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     </section>
     </div>
     </div>
+    {picker}
+    </>
   );
 }
 
@@ -2023,7 +2393,7 @@ export function InteractiveImagesPanel({ whichCharacters }: { whichCharacters?: 
             onChange={(v) => setValue("interactive_images_tts", v)} />
         </div>
       </Section>
-      <InteractiveReferencesEditor api={api} bookRef={bookRef} whichCharacters={whichCharacters} />
+      <InteractiveReferencesEditor key={bookRef} api={api} bookRef={bookRef} whichCharacters={whichCharacters} />
       <InteractiveStylesEditor api={api} />
       <InteractivePromptsEditor api={api} />
     </div>

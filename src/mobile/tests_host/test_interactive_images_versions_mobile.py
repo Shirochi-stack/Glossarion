@@ -1,6 +1,6 @@
 """Tools > Interactive Images on mobile (owner 2026-12-21): Replace art ▾ with From the book's images… / From generated
 images… (the shared picture picker), the Art style reference thumbnail in the app's own viewer, the art versions on a
-card (◀ Previous version, "v2 / 5", Next version ▶, View versions), Regenerate art ▾ with a number of versions (the
+card (◀ Previous, "v2 / 5", Next ▶, View versions), Regenerate art ▾ with a number of versions (the
 job's ``versions``, passed to the runner) and ✔ Use this version in the versions gallery and its viewer.
 
 Run from src/mobile:
@@ -122,7 +122,7 @@ def test_the_picture_picker_ticks_and_answers_the_paths(tmp_path):
     ctx = types.SimpleNamespace(page=None, push=lambda *a: None)
     picker = PicturePicker(ctx, paths, title="Pick", labels=["A", "B"], multiple=False)
     picker.render()
-    assert [t.key for t in picker.grid.controls] == ["ix-pick-tile-0", "ix-pick-tile-1"] and picker.use_button.disabled
+    assert [t.content.key for t in picker.grid.controls] == ["ix-pick-tile-0", "ix-pick-tile-1"] and picker.use_button.disabled
     assert picker.toggle(1) == [paths[1]] and picker.toggle(0) == [paths[0]]   # one at a time
     assert not picker.use_button.disabled
     ticked = PicturePicker(ctx, paths, title="Pick", multiple=False, current=paths[1])
@@ -298,7 +298,7 @@ def test_the_gallery_viewer_regenerates_a_picture_and_switches_its_versions(tmp_
         assert viewer.regenerate_image_button.visible and not viewer.regenerate_image_button.disabled
         assert viewer.regenerate_image_button.content == core.REGENERATE_IMAGE_LABEL
         # the title row holds an expanding title: a wrapping row there is a Flutter layout error (a grey viewer)
-        assert viewer.title.expand and not viewer.column.controls[0].wrap
+        assert viewer.title.expand and not any(row.wrap for row in viewer.column.controls[:1])
         assert viewer.regenerate_image_button.tooltip == core.REGENERATE_IMAGE_TIP
         row = list(viewer.column.controls[-1].controls)   # Go to chapter, Fix this image… (hidden here), Regenerate
         assert row.index(viewer.regenerate_image_button) == row.index(viewer.fix_button) + 1 == \
@@ -311,7 +311,7 @@ def test_the_gallery_viewer_regenerates_a_picture_and_switches_its_versions(tmp_
         assert ipc.add_picture_version(str(folder), first.file, _solid((250, 250, 250))) == (1, 2)
         await gallery.load()                                                    # the poll's read
         assert viewer.version_row.visible and viewer.picture_version_text.value == "v2 / 2"
-        assert "v2 / 2" in viewer.info.value
+        assert "v2 / 2" not in viewer.info.value                                # the version row says it once
         assert not viewer.previous_version_button.disabled and viewer.next_version_button.disabled
         assert await viewer.step_picture_version(-1) == (0, 2)
         assert viewer.picture_version_text.value == "v1 / 2" and viewer.previous_version_button.disabled

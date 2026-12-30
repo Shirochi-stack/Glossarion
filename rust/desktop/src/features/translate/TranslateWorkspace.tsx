@@ -8,11 +8,12 @@ import {
   SlidersHorizontal, Sparkles, Square, Target, Thermometer, Trash2, Wrench, XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { isWheelLocked, SelectDropdown, Toggle, useWheelSelect } from "../../components/controls";
+import { isWheelLocked, type Question, QuestionModal, SelectDropdown, Toggle, useWheelSelect } from "../../components/controls";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import { isVideoQuestion } from "../../lib/api";
 import { pickGlossaryFile, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
+import { BUILD_PENDING_TITLE, buildPendingQuestion } from "../settings/interactiveQuestions";
 import { configModel, DEFAULT_DELAY, DEFAULT_DELAY_MAX, DEFAULT_TEMPERATURE, postQaScanEnabled } from "../../lib/defaults";
 import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
@@ -298,6 +299,21 @@ export function TranslateWorkspace() {
   };
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [question, setQuestion] = useState<Question | null>(null);
+  /** Interactive Images of the open book: asks first when chapters or characters are missing (PySide6's Build pending). */
+  const buildPending = async () => {
+    const run = () => void runJob("interactive_images");
+    let message = "";
+    try {
+      await useSettings.getState().flushNow();   // the count follows the settings as shown
+      if (api && activeBookPath) {
+        const { chapters, characters } = await api.interactivePending(activeBookPath);
+        message = buildPendingQuestion(chapters, characters);
+      }
+    } catch { /* the run says what is wrong */ }
+    if (message) setQuestion({ title: BUILD_PENDING_TITLE, message, onYes: run });
+    else run();
+  };
   const [savingAs, setSavingAs] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
   const logParentRef = useRef<HTMLDivElement>(null);
@@ -753,7 +769,7 @@ export function TranslateWorkspace() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => { setOpenPill(null); void runJob("interactive_images"); }}
+                      onClick={() => { setOpenPill(null); void buildPending(); }}
                       className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
                     >
                       <span>Interactive Images</span>
@@ -1879,6 +1895,7 @@ export function TranslateWorkspace() {
         )}
       </div>
 
+      <QuestionModal question={question} onClose={() => setQuestion(null)} />
       {reviewOpen && <ReviewModal onClose={() => setReviewOpen(false)} />}
 
 

@@ -24,7 +24,7 @@ pub const SHEET_PARENTS_KEY: &str = "sheet_parents";
 /// `{character: {"undo": [step], "redo": [step]}}`; a step is `{label, time, state[, made, made_time]}`.
 /// Read as the character's art **versions** ([`References::art_versions`]): the `undo` states (oldest
 /// first), the art on the card (the current version), then the `redo` states (nearest first);
-/// ◀ Previous version / Next version ▶ walk them, a new change is added at the end.
+/// ◀ Previous / Next ▶ walk them, a new change is added at the end.
 pub const ART_HISTORY_KEY: &str = "art_history";
 /// No limit: every version is kept, and the files of every version (owner 2026-12-21: "ensure the
 /// logic preserves the versions").
@@ -32,8 +32,8 @@ pub const ART_HISTORY_LIMIT: Option<usize> = None;
 /// The art changes that edit the current version instead of making a new one.
 pub const ART_IN_PLACE_STEPS: [&str; 2] = ["Rename sheet", "Reorder pictures"];
 /// The card's version buttons (every GUI).
-pub const PREVIOUS_VERSION_LABEL: &str = "◀ Previous version";
-pub const NEXT_VERSION_LABEL: &str = "Next version ▶";
+pub const PREVIOUS_VERSION_LABEL: &str = "◀ Previous";
+pub const NEXT_VERSION_LABEL: &str = "Next ▶";
 pub const VIEW_VERSIONS_LABEL: &str = "🖼 View versions";
 pub const VIEW_VERSIONS_TIP: &str = "Open the Gallery on this character's art versions; pick one there with Use this version";
 pub const USE_VERSION_LABEL: &str = "✔ Use this version";
@@ -370,10 +370,10 @@ fn art_step_tooltip(verb: &str, step: &ArtStep, today: chrono::NaiveDate) -> Str
 /// viewer and the gallery; PySide6 `picture_delete_confirmation`).
 pub fn picture_delete_confirmation(pictures: &[(String, String)]) -> String {
     if let [(name, label)] = pictures {
-        return format!("Delete {name}'s picture \"{label}\"?\n◀ Previous version on {name}'s card brings it back.");
+        return format!("Delete {name}'s picture \"{label}\"?\n◀ Previous on {name}'s card brings it back.");
     }
     format!(
-        "Delete {} character pictures?\n◀ Previous version on each character's card brings them back.",
+        "Delete {} character pictures?\n◀ Previous on each character's card brings them back.",
         pictures.len()
     )
 }
@@ -904,7 +904,7 @@ impl References {
         format!("v{} / {count}", index + 1)
     }
 
-    /// ◀ Previous version (`delta` -1) / Next version ▶ (+1): which version it shows ("Show v1
+    /// ◀ Previous (`delta` -1) / Next ▶ (+1): which version it shows ("Show v1
     /// (Generate art, 4 sheets from 21:15)"), or why there is none.
     pub fn art_version_tooltip(&self, name: &str, delta: i64, today: Option<chrono::NaiveDate>) -> String {
         let today = today.unwrap_or_else(|| chrono::Local::now().date_naive());
@@ -943,13 +943,13 @@ impl References {
         current == index
     }
 
-    /// **◀ Previous version**. Returns true when it changed.
+    /// **◀ Previous**. Returns true when it changed.
     pub fn previous_art_version(&mut self, output_dir: &Path, name: &str) -> bool {
         let (index, _) = self.art_version_position(name);
         index > 0 && self.switch_art_version(output_dir, name, index - 1)
     }
 
-    /// **Next version ▶**. Returns true when it changed.
+    /// **Next ▶**. Returns true when it changed.
     pub fn next_art_version(&mut self, output_dir: &Path, name: &str) -> bool {
         let (index, _) = self.art_version_position(name);
         self.switch_art_version(output_dir, name, index + 1)
@@ -1255,6 +1255,14 @@ fn copy_atomic(from: &Path, to: &Path) -> anyhow::Result<()> {
     crate::interactive_images::write_bytes_atomic(to, &data)
 }
 
+/// Held from reading the progress file to writing it: a picture deleted while a job stores another one's new version
+/// must not put the old record back.
+static PROGRESS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_progress_file() -> std::sync::MutexGuard<'static, ()> {
+    PROGRESS_FILE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Runs `edit` on the progress record of the chapter picture `name` (a file name in `Interactive_Images/`) and saves
 /// the progress file when it succeeds.
 fn edit_picture_record<T>(
@@ -1262,6 +1270,7 @@ fn edit_picture_record<T>(
     name: &str,
     edit: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let _held = hold_progress_file();
     let mut data = read_progress(output_dir);
     let folded = fold(name);
     let record = data
@@ -1319,7 +1328,7 @@ pub fn add_picture_version(output_dir: &Path, name: &str, data: &[u8]) -> anyhow
     })
 }
 
-/// ◀ Previous version / Next version ▶ of a chapter picture: version `index` is copied over the chapter's picture and
+/// ◀ Previous / Next ▶ of a chapter picture: version `index` is copied over the chapter's picture and
 /// becomes the current one.
 pub fn switch_picture_version(output_dir: &Path, name: &str, index: usize) -> anyhow::Result<()> {
     let folder = interactive_dir(output_dir);
@@ -1405,6 +1414,7 @@ pub fn delete_gallery_images(
         }
     }
     let folder = interactive_dir(output_dir);
+    let _held = hold_progress_file();
     let mut data = read_progress(output_dir);
     let mut removed: Vec<(String, Vec<String>)> = Vec::new();
     for (key, files) in &groups {
@@ -1764,11 +1774,11 @@ mod tests {
         // the confirmation texts
         assert_eq!(
             picture_delete_confirmation(&[("Mira".into(), "Battle gear".into())]),
-            "Delete Mira's picture \"Battle gear\"?\n◀ Previous version on Mira's card brings it back."
+            "Delete Mira's picture \"Battle gear\"?\n◀ Previous on Mira's card brings it back."
         );
         assert_eq!(
             picture_delete_confirmation(&[("Mira".into(), "a".into()), ("Tomas".into(), "b".into())]),
-            "Delete 2 character pictures?\n◀ Previous version on each character's card brings them back."
+            "Delete 2 character pictures?\n◀ Previous on each character's card brings them back."
         );
     }
 
@@ -1831,6 +1841,42 @@ mod tests {
         assert_eq!(gallery_filter(&items, "tomas", GALLERY_SHEETS_KEY).len(), 0);
         assert_eq!(gallery_filter(&items, "tomas", "").len(), 1);
         assert_eq!(gallery_filter(&items, " mira ", GALLERY_SHEETS_KEY).len(), 3);
+    }
+
+    /// A picture deleted while a batch job stores another picture's new version: the version stays recorded.
+    #[test]
+    fn deleting_a_picture_keeps_the_version_a_job_stores_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let folder = interactive_dir(out);
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["a.png", "b.png"] {
+            std::fs::write(folder.join(f), b"old").unwrap();
+        }
+        let record = |f: &str| json!({"status": "completed", "file": f});
+        crate::interactive_images::write_json_atomic(
+            &crate::interactive_images::progress_path(out),
+            &json!({"chapters": {"c1": {"chapter": 1, "images": [record("a.png"), record("b.png")]}}}),
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let job = std::sync::Mutex::new(None);
+            // asked for once the deletion has read the progress file
+            let chapter = |key: &str| {
+                let stored = s.spawn(move || add_picture_version(out, "b.png", b"new").unwrap());
+                *job.lock().unwrap() = Some(stored);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                out.join(key)
+            };
+            let result = delete_gallery_images(out, &[("c1".into(), "a.png".into())], &chapter);
+            assert_eq!(result.deleted, 1);
+            let stored = job.lock().unwrap().take();
+            assert_eq!(stored.unwrap().join().unwrap(), 1);
+        });
+        let images = read_progress(out)["chapters"]["c1"]["images"].as_array().unwrap().clone();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["versions"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(folder.join("b.png")).unwrap(), b"new");
     }
 
     #[test]

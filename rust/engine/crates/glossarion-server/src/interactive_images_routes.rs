@@ -12,6 +12,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use glossarion_translator::glossary_files;
 use glossarion_translator::interactive_css as css;
 use glossarion_translator::interactive_images as ii;
 use glossarion_translator::interactive_images_art as art;
@@ -19,19 +20,25 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// `<file size>-<change time>` of a picture ('' when it cannot be read): the folded card's picture
-/// URL carries it, so the webview keeps the picture until the file changes.
+/// `<file size>-<change time>` of a picture ('' when it cannot be read): every picture URL carries it, so the
+/// webview keeps the picture until the file changes and shows the new one when it does.
 fn picture_version(path: &Path) -> String {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return String::new();
-    };
-    let changed = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{changed}", meta.len())
+    ii::file_stamp(path)
+}
+
+/// The size of a picture (its header is read once per state of the file): the tiles take its shape before it loads.
+fn picture_size(path: &Path, stamp: &str) -> Option<(u32, u32)> {
+    type Sizes = HashMap<PathBuf, (String, Option<(u32, u32)>)>;
+    static SIZES: std::sync::OnceLock<std::sync::Mutex<Sizes>> = std::sync::OnceLock::new();
+    let sizes = SIZES.get_or_init(Default::default);
+    if let Some((known, size)) = sizes.lock().ok()?.get(path) {
+        if known == stamp {
+            return *size;
+        }
+    }
+    let size = ii::picture_dimensions(path);
+    sizes.lock().ok()?.insert(path.to_path_buf(), (stamp.to_string(), size));
+    size
 }
 
 pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
@@ -41,6 +48,8 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/pick-frequency", post(pick_frequency_route))
         .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/generate", post(generate_route))
+        .route("/api/interactive-images/expand-style", post(expand_style_route))
+        .route("/api/interactive-images/pending", post(pending_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
         .route("/api/interactive-images/regenerate-image", post(regenerate_image_route))
@@ -51,6 +60,9 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/fix-presets/delete", post(fix_presets_delete_route))
         .route("/api/interactive-images/fix-presets/text", post(fix_presets_text_route))
         .route("/api/interactive-images/fix-presets/reset", post(fix_presets_reset_route))
+        .route("/api/interactive-images/redraw-images", post(redraw_images_route))
+        .route("/api/interactive-images/style-picture", post(style_picture_route))
+        .route("/api/interactive-images/style-crop", post(style_crop_route))
         .route("/api/interactive-images/delete-images", post(delete_images_route))
         .route("/api/interactive-images/picture", get(picture_route))
         .route("/api/interactive-images/prompts", get(prompts_route))
@@ -152,17 +164,20 @@ fn safe_rel(rel: &str) -> Option<PathBuf> {
     Some(p.to_path_buf())
 }
 
-/// The book's glossary rows as the run sees them (same-character links folded in).
-fn book_entries(st: &AppState, folder: &str, out: &Path, cfg: &Map<String, Value>) -> Vec<ii::GEntry> {
+/// The book's glossary rows as the run sees them (same-character links folded in), also in the No glossary mode, and
+/// the Characters page's line about that glossary.
+fn book_entries(st: &AppState, folder: &str, out: &Path, cfg: &Map<String, Value>) -> (Vec<ii::GEntry>, String) {
     let Some(book) = st.db.get_book(folder).ok().flatten() else {
-        return Vec::new();
+        return (Vec::new(), String::new());
     };
-    let entries: Vec<ii::GEntry> = st.glossary.list(&book.id).unwrap_or_default().iter().map(ii::GEntry::from_term).collect();
-    ii::merge_linked_entries(entries, ii::load_relations_tracker(cfg, out).as_ref())
+    let (rows, file) = glossary_files::interactive_images_glossary(&st.config, &st.glossary, &book);
+    let note = glossary_files::book_glossary_line(&st.config, file.as_deref());
+    let entries: Vec<ii::GEntry> = rows.iter().map(ii::GEntry::from_term).collect();
+    (ii::merge_linked_entries(entries, ii::load_relations_tracker(cfg, out).as_ref()), note)
 }
 
 /// A card's pictures in its order, each with its label and what its menu offers.
-fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
+fn card_pictures(dir: &Path, refs: &ii::References, name: &str) -> Vec<Value> {
     let pictures = refs.character_pictures(name);
     let count = pictures.len();
     pictures
@@ -177,6 +192,7 @@ fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
             };
             json!({
                 "rel": rel,
+                "stamp": picture_version(&dir.join(rel)),
                 "drawn": drawn,
                 "label": refs.picture_display_label(rel),
                 "name": refs.picture_name(rel),
@@ -191,10 +207,35 @@ fn card_pictures(refs: &ii::References, name: &str) -> Vec<Value> {
         .collect()
 }
 
+fn gallery_item_path(out: &Path, i: &art::GalleryImage) -> PathBuf {
+    i.path.clone().unwrap_or_else(|| ii::interactive_dir(out).join(&i.file))
+}
+
+/// Reads the pictures' sizes several at a time: a virus scanner makes the first opening of each file slow.
+fn read_sizes(out: &Path, items: &[art::GalleryImage]) {
+    std::thread::scope(|s| {
+        for part in items.chunks(items.len().div_ceil(12).max(1)) {
+            s.spawn(move || {
+                for i in part {
+                    let path = gallery_item_path(out, i);
+                    picture_size(&path, &picture_version(&path));
+                }
+            });
+        }
+    });
+}
+
 /// The gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, then the
 /// characters' pictures (the Chapter filter's "Reference sheets"), with the filters' choices.
-fn gallery_item_json(i: &art::GalleryImage) -> Value {
+fn gallery_item_json(out: &Path, i: &art::GalleryImage) -> Value {
+    let path = gallery_item_path(out, i);
+    let stamp = picture_version(&path);
+    let (width, height) = picture_size(&path, &stamp).unwrap_or_default();
     json!({
+        // this state of the file: a picture drawn again under the same name has another one
+        "stamp": stamp,
+        "width": width,
+        "height": height,
         "id": i.id,
         "key": i.key,
         "chapter": i.chapter_number,
@@ -219,9 +260,10 @@ fn gallery_item_json(i: &art::GalleryImage) -> Value {
 fn versions_gallery_json(out: &Path, refs: &ii::References, name: &str) -> Value {
     let key = refs.char_key(name);
     let items = art::gallery_art_versions(out, refs, &key);
+    read_sizes(out, &items);
     let (current, count) = refs.art_version_position(&key);
     json!({
-        "items": items.iter().map(gallery_item_json).collect::<Vec<_>>(),
+        "items": items.iter().map(|i| gallery_item_json(out, i)).collect::<Vec<_>>(),
         "chapters": [{"key": art::gallery_versions_key(&key), "label": art::gallery_versions_label(&key)}],
         "characters": [key.clone()],
         "sheets_key": art::GALLERY_SHEETS_KEY,
@@ -237,6 +279,7 @@ fn versions_gallery_json(out: &Path, refs: &ii::References, name: &str) -> Value
 fn gallery_json(out: &Path, refs: &ii::References) -> Value {
     let mut items = art::gallery_images(out);
     items.extend(art::gallery_reference_sheets(out, refs));
+    read_sizes(out, &items);
     let mut chapters: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     for item in items.iter().filter(|i| !i.is_sheet()) {
@@ -256,7 +299,7 @@ fn gallery_json(out: &Path, refs: &ii::References) -> Value {
     let items: Vec<Value> = items
         .iter()
         .map(|i| {
-            let mut v = gallery_item_json(i);
+            let mut v = gallery_item_json(out, i);
             // a chapter picture's chapter file (📄 Go to chapter opens it, as PySide6's open_path)
             if !i.is_sheet() && !i.key.is_empty() && safe_rel(&i.key).is_some() {
                 v["chapter_path"] = json!(out.join(&i.key).to_string_lossy());
@@ -308,7 +351,33 @@ async fn regenerate_image_route(State(st): State<AppState>, headers: HeaderMap, 
     }
 }
 
-/// The viewer's **◀ Previous version / Next version ▶** of a chapter picture (`folder`, `file`, `index`): that
+/// The gallery's **🛠 Fix selected (N)…** (`prompt`, `preset` as in Fix this image) / **🔄 Regenerate selected (N)** (no
+/// `prompt`) of `files` (chapter pictures): one job that redraws them in parallel. A GIF is refused.
+async fn redraw_images_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let listed = body.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+    let files: Vec<String> = listed.iter().filter_map(|f| chapter_picture_name(&json!({"file": f}))).collect();
+    if files.is_empty() || files.len() != listed.len() || files.iter().any(|f| f.to_ascii_lowercase().ends_with(".gif")) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Choose chapter pictures (no GIFs)");
+    }
+    let prompt = body.get("prompt").and_then(Value::as_str).map(String::from);
+    if prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Write what to fix first.");
+    }
+    let info = match st.jobs.submit_redraw_images_job(folder, files, prompt.clone()) {
+        Ok(info) => info,
+        Err(e) => return err_resp(StatusCode::CONFLICT, e.to_string()),
+    };
+    if let Some(prompt) = prompt {
+        remember_fix_preset(&st, body.get("preset").and_then(Value::as_str).unwrap_or(""), &prompt);
+    }
+    Json(info).into_response()
+}
+
+/// The viewer's **◀ Previous / Next ▶** of a chapter picture (`folder`, `file`, `index`): that
 /// version becomes the chapter's picture. Answers `{version, versions}`.
 async fn picture_version_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
@@ -469,13 +538,18 @@ async fn fix_image_route(State(st): State<AppState>, headers: HeaderMap, Json(bo
         Ok(info) => info,
         Err(e) => return err_resp(StatusCode::CONFLICT, e.to_string()),
     };
-    // the last preset used, and (PySide6's Fix) the preset keeps the text it was fixed with (a built-in as your edit)
+    remember_fix_preset(&st, &preset, &prompt);
+    Json(info).into_response()
+}
+
+/// The last preset used, and (PySide6's Fix) the preset keeps the text it was fixed with (a built-in as your edit).
+fn remember_fix_preset(st: &AppState, preset: &str, prompt: &str) {
     let cfg = st.config.get_all().unwrap_or_default();
     let mut updates = Map::new();
-    if !preset.is_empty() && cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) != Some(preset.as_str()) {
+    if !preset.is_empty() && cfg.get(ii::FIX_LAST_PRESET_KEY).and_then(Value::as_str) != Some(preset) {
         updates.insert(ii::FIX_LAST_PRESET_KEY.into(), json!(preset));
     }
-    if let Ok((key, value)) = ii::set_fix_preset_text(&cfg, &preset, &prompt) {
+    if let Ok((key, value)) = ii::set_fix_preset_text(&cfg, preset, prompt) {
         if cfg.get(key) != Some(&value) && !(value.is_null() && cfg.get(key).is_none()) {
             updates.insert(key.into(), value);
         }
@@ -483,7 +557,74 @@ async fn fix_image_route(State(st): State<AppState>, headers: HeaderMap, Json(bo
     if !updates.is_empty() {
         let _ = st.config.patch(&updates);
     }
-    Json(info).into_response()
+}
+
+/// The Art style reference picture of `choice` for a book (`folder`; not needed for a built-in or your own image),
+/// without its crop. Your own image is the one in the settings.
+fn style_original(st: &AppState, folder: &str, choice: &str) -> Option<PathBuf> {
+    let mut s = ii::Settings::from_map(&st.config.get_all().unwrap_or_default());
+    s.style_reference = ii::coerce_style_reference(choice);
+    let book = book_output(st, folder).ok();
+    let refs = book.as_ref().map(|(out, _)| ii::References::load(out)).unwrap_or_default();
+    let (out, source) = (book.as_ref().map(|b| b.0.as_path()), book.as_ref().map(|b| b.1.as_path()));
+    ii::style_reference_original(&s, out, &refs, source)
+}
+
+/// What the Art style section shows of `choice`'s picture: whether there is one, its size and its crop.
+fn style_picture_json(st: &AppState, folder: &str, choice: &str) -> Value {
+    let Some(path) = style_original(st, folder, choice) else {
+        return json!({"available": false});
+    };
+    let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
+    let stamp = picture_version(&path);
+    let (width, height) = picture_size(&path, &stamp).unwrap_or_default();
+    json!({
+        "available": true,
+        "name": path.file_name().unwrap_or_default().to_string_lossy(),
+        "key": ii::style_reference_crop_key(&path),
+        "box": ii::style_reference_crop(&crops, &path),
+        "stamp": stamp,
+        "width": width,
+        "height": height,
+    })
+}
+
+/// The Art style reference picture (`folder`, `choice`) and its crop.
+async fn style_picture_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (folder, choice) = (text("folder"), text("choice"));
+    match tokio::task::spawn_blocking(move || style_picture_json(&st, &folder, &choice)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "The picture could not be read"),
+    }
+}
+
+/// **✂ Crop…** saved (`folder`, `choice`, `box`: fractions, null = the whole picture): stored in the settings, the
+/// picture file is never changed. Answers like [`style_picture_route`].
+async fn style_crop_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (folder, choice) = (text("folder"), text("choice"));
+        let path = style_original(&st, &folder, &choice).ok_or("The picture file is missing")?;
+        let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
+        let crops = ii::with_style_reference_crop(&crops, &path, body.get("box")).map_err(|e| e.to_string())?;
+        let mut updates = Map::new();
+        updates.insert(ii::STYLE_REFERENCE_CROPS_KEY.into(), Value::Object(crops));
+        st.config.patch(&updates).map_err(|e| e.to_string())?;
+        Ok(style_picture_json(&st, &folder, &choice))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "The crop could not be saved"),
+    }
 }
 
 /// The chapter pictures of a Delete request (`items`: `[{key, file}]`): one file directly in `Interactive_Images/`
@@ -590,13 +731,13 @@ fn references_json(
                 // every picture in the card's order (the order you set) with what its menu and the
                 // viewer offer: the label (your name, else the sheet's), Regenerate sheet from…'s
                 // choices (never a cycle; none for the first sheet), Move left / right
-                "pictures": card_pictures(refs, &name),
+                "pictures": card_pictures(&ii::interactive_dir(out), refs, &name),
                 // ↶ Undo art / ↷ Redo art and their tooltips
                 "can_undo": refs.can_undo_art(&name),
                 "can_redo": refs.can_redo_art(&name),
                 "undo_tip": refs.art_undo_tooltip(&name, None),
                 "redo_tip": refs.art_redo_tooltip(&name, None),
-                // ◀ Previous version / Next version ▶, the card's "v2 / 5" and their tooltips
+                // ◀ Previous / Next ▶, the card's "v2 / 5" and their tooltips
                 "version_text": refs.art_version_text(&name),
                 "version_index": refs.art_version_position(&name).0,
                 "version_count": refs.art_version_position(&name).1,
@@ -624,7 +765,9 @@ fn references_json(
             })
         })
         .collect();
-    let books: Vec<String> = ii::book_images(out, Some(source))
+    let own = ii::book_images(out, Some(source));
+    let generated = art::generated_pictures(out, refs);
+    let books: Vec<String> = own
         .iter()
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"))
         .collect();
@@ -665,29 +808,32 @@ fn references_json(
         "style_generated_none": ii::STYLE_GENERATED_NONE,
         "style_reference": s.style_reference,
         "style_reference_label": ii::style_reference_label(&s.style_reference),
-        "style_reference_options": ii::STYLE_REFERENCE_OPTIONS.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
+        "style_reference_options": ii::style_reference_options(&s).iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
         "style_reference_hint": ii::STYLE_REFERENCE_HINT,
         // Replace art ▾: Your own image… / From the book's images… / From generated images…; a choice with no
         // pictures is greyed out and the note says why
         "replace_art": {
             "choices": art::REPLACE_ART_CHOICES.iter().map(|(v, l, tip)| json!({"value": v, "label": l, "tip": tip})).collect::<Vec<_>>(),
-            "has_book": !ii::book_images(out, Some(source)).is_empty(),
-            "has_generated": !art::generated_pictures(out, refs).is_empty(),
+            "has_book": !own.is_empty(),
+            "has_generated": !generated.is_empty(),
             // From generated images…'s picker: each picture (inside Interactive_Images/) and its caption
-            "generated": art::generated_pictures(out, refs).iter().map(|i| json!({"rel": i.file, "caption": i.caption()})).collect::<Vec<_>>(),
+            "generated": generated
+                .iter()
+                .map(|i| json!({"rel": i.file, "caption": i.caption(), "stamp": picture_version(&folder.join(&i.file))}))
+                .collect::<Vec<_>>(),
             "picker_titles": {"book": art::REPLACE_ART_PICKER_BOOK, "generated": art::REPLACE_ART_PICKER_GENERATED},
-            "note": art::replace_art_note(&replace_art_empty(out, source, refs)),
+            "note": art::replace_art_note(&replace_art_empty(own.is_empty(), generated.is_empty())),
         },
     })
 }
 
 /// The Replace art choices with no pictures to pick (the book's, the generated ones).
-fn replace_art_empty(out: &Path, source: &Path, refs: &ii::References) -> Vec<&'static str> {
+fn replace_art_empty(no_book: bool, no_generated: bool) -> Vec<&'static str> {
     let mut empty = Vec::new();
-    if ii::book_images(out, Some(source)).is_empty() {
+    if no_book {
         empty.push(art::REPLACE_ART_BOOK);
     }
-    if art::generated_pictures(out, refs).is_empty() {
+    if no_generated {
         empty.push(art::REPLACE_ART_GENERATED);
     }
     empty
@@ -747,14 +893,18 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, source) = book_output(&st2, &folder)?;
-        let mut refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
-        let entries = book_entries(&st2, &folder, &out, &cfg);
+        let (entries, note) = book_entries(&st2, &folder, &out, &cfg);
+        let guard = ii::references_lock();
+        let mut refs = ii::References::load(&out);
         // profiles saved before the "type" field get theirs (PySide6 ReferencesEditor._render_cards)
         if ii::migrate_profile_types(&mut refs, &entries, &ii::Settings::from_map(&cfg).entry_types) {
             refs.save(&out).map_err(|e| e.to_string())?;
         }
-        Ok(references_json(&out, &source, &refs, &cfg, &entries))
+        drop(guard);
+        let mut answer = references_json(&out, &source, &refs, &cfg, &entries);
+        answer["glossary_note"] = json!(note);
+        Ok(answer)
     })
     .await;
     match res {
@@ -776,7 +926,7 @@ async fn pick_frequency_route(State(st): State<AppState>, headers: HeaderMap, Js
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let (out, source) = book_output(&st2, &folder)?;
         let cfg = st2.config.get_all().unwrap_or_default();
-        let entries = book_entries(&st2, &folder, &out, &cfg);
+        let (entries, _) = book_entries(&st2, &folder, &out, &cfg);
         let translated: Vec<PathBuf> = match st2.db.get_book(&folder).ok().flatten() {
             Some(book) => ii::book_chapters(&st2.progress, &book)
                 .unwrap_or_default()
@@ -814,9 +964,11 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (out, source) = book_output(&st2, &text("folder"))?;
-        let mut refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
-        let entries = book_entries(&st2, &text("folder"), &out, &cfg);
+        let (entries, note) = book_entries(&st2, &text("folder"), &out, &cfg);
+        // a card job saves its results meanwhile
+        let guard = ii::references_lock();
+        let mut refs = ii::References::load(&out);
         let name = text("name");
         let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
         match text("action").as_str() {
@@ -901,7 +1053,10 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
             other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
-        Ok(references_json(&out, &source, &refs, &cfg, &entries))
+        drop(guard);
+        let mut answer = references_json(&out, &source, &refs, &cfg, &entries);
+        answer["glossary_note"] = json!(note);
+        Ok(answer)
     })
     .await;
     match res {
@@ -1087,7 +1242,8 @@ async fn additional_art_route(State(st): State<AppState>, headers: HeaderMap, Js
 /// **Generate profile / Generate art / Add additional art** of one card or of all the selected cards at once
 /// (`folder`, `names`, `step`: `profile` | `art` | `additional`): one job, one request per entry, in parallel (batch
 /// mode decides how many at a time), each result saved as it arrives. Answers with the job; its progress, the Stop
-/// (`/api/jobs/stop`) and the end are those of any job.
+/// (`/api/jobs/stop`) and the end are those of any job. `missing: true` instead of `names`: **Generate references**, what
+/// the characters the settings select still lack.
 async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -1099,22 +1255,60 @@ async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(bod
         .map(|a| a.iter().filter_map(Value::as_str).map(|n| ii::norm_space(n)).filter(|n| !n.is_empty()).collect())
         .unwrap_or_default();
     let Some(step) = body.get("step").and_then(Value::as_str).and_then(ii::CardStep::parse) else {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art or additional");
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The step is profile, art, both or additional");
     };
-    if names.is_empty() {
+    let missing = body.get("missing").and_then(Value::as_bool).unwrap_or(false);
+    if names.is_empty() && !missing {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "A character name is needed");
     }
     // Regenerate art ▾: how many versions to draw (1 = Regenerate art as before)
     let versions = body.get("versions").and_then(Value::as_u64).unwrap_or(1).clamp(1, art::MAX_REGENERATE_VERSIONS as u64) as usize;
-    match st.jobs.submit_card_references_job(folder, names, step, versions) {
+    match st.jobs.submit_card_references_job(folder, (!missing).then_some(names), step, versions) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
 }
 
+/// **✨ Expand Art style reference** (`folder`): starts the job that draws one new picture in the selected art style;
+/// done, that picture is the art style reference (stored) and its path is the job's output.
+async fn expand_style_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    match st.jobs.submit_expand_style_job(folder) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// What an Interactive Images run of the book (`folder`) would make (`{chapters, characters}`: the numbers in its
+/// question; `characters` get their missing profile or reference picture first).
+async fn pending_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let count = tokio::task::spawn_blocking(move || {
+        let book = st.db.get_book(&folder).ok().flatten()?;
+        let chapters = ii::book_chapters(&st.progress, &book).ok()?;
+        let cfg = st.config.get_all().unwrap_or_default();
+        let out = Path::new(&book.output_folder);
+        let (entries, _) = book_entries(&st, &folder, out, &cfg);
+        Some((ii::pending_chapter_count(&chapters, &cfg, out), ii::missing_reference_count(&entries, &cfg, out)))
+    })
+    .await;
+    match count {
+        Ok(Some((chapters, characters))) => Json(json!({"chapters": chapters, "characters": characters})).into_response(),
+        Ok(None) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Book not found"),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Counting failed"),
+    }
+}
+
 /// A picture for the editors' thumbnails: `rel` inside `Interactive_Images/` (`references/...`),
 /// or (`book=1`) relative to the output folder (the book's own pictures), or (`builtin=VALUE`) a
-/// built-in art-style picture.
+/// built-in art-style picture, or (`style=CHOICE`, `crop=1` for its crop) the Art style reference picture.
+/// `thumb=N`: a reduced copy at most N pixels on its long side (made once per state of the file).
 async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if !st.authorized(&headers, q.get("token").map(|s| s.as_str())) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -1125,6 +1319,8 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
             "image/png"
         } else if lc.ends_with(".webp") {
             "image/webp"
+        } else if lc.ends_with(".gif") {
+            "image/gif"
         } else {
             "image/jpeg"
         }
@@ -1135,11 +1331,28 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
             None => err_resp(StatusCode::NOT_FOUND, "No such picture"),
         };
     }
+    let folder = q.get("folder").cloned().unwrap_or_default();
+    if let Some(choice) = q.get("style").cloned() {
+        let crop = q.get("crop").is_some_and(|c| c == "1");
+        let found = tokio::task::spawn_blocking(move || {
+            let path = style_original(&st, &folder, &choice)?;
+            let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
+            match ii::style_reference_crop(&crops, &path).filter(|_| crop) {
+                Some(found) => Some(ii::cropped_style_reference(&path, found)),
+                None => Some(path),
+            }
+        })
+        .await;
+        return match found {
+            Ok(Some(path)) => send_picture(path, &q, mime).await,
+            _ => err_resp(StatusCode::NOT_FOUND, "No such picture"),
+        };
+    }
     let rel = q.get("rel").cloned().unwrap_or_default();
     let Some(rel_path) = safe_rel(&rel) else {
         return err_resp(StatusCode::BAD_REQUEST, "Invalid picture");
     };
-    let (out, _) = match book_output(&st, q.get("folder").map(String::as_str).unwrap_or("")) {
+    let (out, _) = match book_output(&st, &folder) {
         Ok(v) => v,
         Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
     };
@@ -1152,13 +1365,35 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
     } else {
         ii::interactive_dir(&out).join(rel_path)
     };
-    if !ii::is_reference_image(&full) {
+    let gif = rel.to_ascii_lowercase().ends_with(".gif") && full.is_file(); // GIF mode's chapter pictures
+    if !gif && !ii::is_reference_image(&full) {
         return err_resp(StatusCode::NOT_FOUND, "No such picture");
+    }
+    send_picture(full, &q, mime).await
+}
+
+/// The picture file `full` (its reduced copy with `thumb=N`).
+async fn send_picture(mut full: PathBuf, q: &HashMap<String, String>, mime: impl Fn(&str) -> &'static str) -> Response {
+    // decoding is processor work: a few at a time, so a gallery of 130 pictures leaves the app responsive
+    static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if let Some(edge) = q.get("thumb").and_then(|t| t.parse::<u32>().ok()) {
+        let edge = edge.clamp(64, 2048);
+        let path = full.clone();
+        let _slot = DECODES.acquire().await;
+        let small = tokio::task::spawn_blocking(move || {
+            ii::prune_thumbnails();
+            ii::picture_thumbnail(&path, edge)
+        })
+        .await;
+        if let Ok(Some(small)) = small {
+            full = small;
+        }
     }
     // a versioned URL (`v` = file size and change time) names one state of the file: it can be kept
     let cache = if q.get("v").is_some_and(|v| !v.is_empty()) { "private, max-age=31536000, immutable" } else { "no-cache" };
+    let kind = mime(&full.to_string_lossy());
     match tokio::fs::read(&full).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime(&rel)), (header::CACHE_CONTROL, cache)], bytes).into_response(),
+        Ok(bytes) => ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache)], bytes).into_response(),
         Err(_) => err_resp(StatusCode::NOT_FOUND, "No such picture"),
     }
 }
@@ -1424,6 +1659,24 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_drawn_again_under_its_name_has_another_stamp_and_its_size() {
+        // the header of a PNG of 30 x 40 (the size is read from it)
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x1e\0\0\0\x28\x08\x02\0\0\0\x66\x71\xdd\x45\0\0\0\0IDAT\x35\xaf\x06\x1e";
+        let tmp = tempfile::tempdir().unwrap();
+        let pic = tmp.path().join("own.png");
+        std::fs::write(&pic, png).unwrap();
+        let mut refs = ii::References::default();
+        let rel = refs.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
+        let first = gallery_json(tmp.path(), &refs)["items"][0].clone();
+        assert_eq!((first["width"].as_u64(), first["height"].as_u64()), (Some(30), Some(40)));
+        std::fs::write(ii::interactive_dir(tmp.path()).join(&rel), [png, b"more".as_slice()].concat()).unwrap();
+        let again = gallery_json(tmp.path(), &refs)["items"][0].clone();
+        assert_eq!(first["file"], again["file"]);
+        assert_ne!(first["stamp"], again["stamp"]);
+        assert_eq!(card_pictures(&ii::interactive_dir(tmp.path()), &refs, "Mira")[0]["stamp"], again["stamp"]);
+    }
+
+    #[test]
     fn references_json_gives_genders_and_the_folded_picture() {
         let tmp = tempfile::tempdir().unwrap();
         let entry = |name: &str, gender: &str| ii::GEntry {
@@ -1469,7 +1722,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 15);
+        assert_eq!(items.len(), 16);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");

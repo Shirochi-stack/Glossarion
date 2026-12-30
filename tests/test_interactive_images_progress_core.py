@@ -537,7 +537,13 @@ def test_the_glossary_is_the_one_translation_resolves_for_each_mode(tmp_path, mo
     assert resolve('Off', manual)[0] == manual
     other = _csv(tmp_path / 'mine' / 'other.csv', 'Yan')
     assert resolve('Off', None, {source: other})[0] == other                 # the per-book map (several books)
-    assert resolve('No Glossary', manual) == (None, None)                    # no glossary: none, whatever was loaded
+    # No glossary: translation uses none, but the pictures still know the book's characters (Pick characters was empty)
+    assert resolve('No Glossary', manual) == (None, auto)
+    lookup = core.book_glossary_lookup(str(output_dir), GlossaryResolver(dict(config, auto_glossary_mode='No Glossary')))
+    assert lookup() == auto
+    (output_dir / 'source_epub.txt').write_text(source, encoding='utf-8')
+    assert resolve('No Glossary', None, {source: other}) == (None, other)     # the one mapped to this book
+    (output_dir / 'source_epub.txt').unlink()
     # the characters the step uses come from that file
     names = core.character_names(core.load_glossary_entries(str(output_dir), owner=GlossaryResolver(
         dict(config, auto_glossary_mode='Balanced'))))

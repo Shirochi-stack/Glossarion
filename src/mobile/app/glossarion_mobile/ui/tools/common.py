@@ -180,13 +180,16 @@ class ToolsContext(LibraryContext):
 
 
 class JobWatch:
-    """Calls ``on_end(snapshot)`` once for each watched job when it reaches a terminal state."""
+    """Calls ``on_end(snapshot)`` once for each watched job when it reaches a terminal state, ``on_change(snapshot)``
+    on each change of its state and ``on_progress()`` when any job moved on (progress is not a state change)."""
 
     def __init__(self, ctx: ToolsContext, on_end: Callable[[Any], Any],
-                 on_change: Optional[Callable[[Any], Any]] = None) -> None:
+                 on_change: Optional[Callable[[Any], Any]] = None,
+                 on_progress: Optional[Callable[[], Any]] = None) -> None:
         self.ctx = ctx
         self.on_end = on_end
         self.on_change = on_change
+        self.on_progress = on_progress
         self.job_ids: set = set()
         self.ended: dict = {}
         self._unsubs: list = []
@@ -206,6 +209,9 @@ class JobWatch:
                 self._unsubs.append(on_transition(self._on_transition))
             except Exception:
                 log.debug("subscribing to job transitions failed", exc_info=True)
+        subscribe = getattr(jobs, "subscribe", None) if self.on_progress is not None else None
+        if callable(subscribe):
+            self._unsubs.append(subscribe(lambda _view: self.on_progress()))
 
     def stop(self) -> None:
         for unsub in self._unsubs:
@@ -245,8 +251,10 @@ class JobWatch:
             log.debug("reading the job queue failed", exc_info=True)
             return []
         found = []
-        for snap in (getattr(view, "active", None), *tuple(getattr(view, "queue", ()) or ())):
-            if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") not in kinds:
+        for snap in (getattr(view, "active", None), *tuple(getattr(view, "running", ()) or ()),
+                     *tuple(getattr(view, "queue", ()) or ())):
+            if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") not in kinds \
+                    or any(snap.id == other.id for other in found):
                 continue
             if match is not None:
                 try:
@@ -259,11 +267,12 @@ class JobWatch:
         return found
 
     def active(self) -> Optional[Any]:
-        """The watched job still queued or running (from the JobService)."""
+        """The watched job still queued or running (from the JobService); the one that runs before one that waits."""
         jobs = self.ctx.jobs
         snapshot = getattr(jobs, "snapshot", None) if jobs is not None else None
         if not callable(snapshot):
             return None
+        waiting = None
         for job_id in list(self.job_ids):
             if job_id in self.ended:
                 continue
@@ -272,8 +281,10 @@ class JobWatch:
             except Exception:
                 snap = None
             if snap is not None and not getattr(snap, "is_terminal", True):
-                return snap
-        return None
+                if getattr(getattr(snap, "state", None), "value", "") != "QUEUED":
+                    return snap
+                waiting = waiting or snap
+        return waiting
 
 
 # ---- widgets -------------------------------------------------------------------------------------

@@ -669,6 +669,10 @@ def test_images_tab_rows_chips_actions_and_build(tmp_path, fake_models):
                    if item.key in ("ix-act-delete", "ix-act-open_images", "ix-act-show_plan"))
         # Build pending / Build selected: interactive_images jobs on the workspace
         assert tab.build_reason() is None
+        ctx.extras["answers"] = [False]
+        assert await tab.build_pending() is None and not service.specs
+        assert ctx.extras["asked"][-1] == ("ask", core.BUILD_PENDING_TITLE, core.build_pending_question(2))
+        ctx.extras["answers"] = [True]
         await tab.build_pending()
         await tab.run_action("build", [tab.view.rows[2]])
         assert [(s.kind, s.inputs, s.params) for s in service.specs] == [

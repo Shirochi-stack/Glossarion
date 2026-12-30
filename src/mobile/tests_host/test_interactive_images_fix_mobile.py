@@ -34,6 +34,7 @@ pytest.importorskip("interactive_images_core")
 
 import interactive_images_core as core  # noqa: E402
 import interactive_images_runner as runner  # noqa: E402
+from glossarion_mobile.ui.library import thumbs  # noqa: E402
 
 HANDS = "Hands and fingers"
 
@@ -156,7 +157,7 @@ def test_the_viewer_shows_fix_this_image_in_the_desktop_order(tmp_path):
         # Go to chapter, Fix this image…, Regenerate image, Delete … Close (the desktop ImageViewerDialog)
         assert row[:4] == [viewer.chapter_button, viewer.fix_button, viewer.regenerate_image_button,
                            viewer.delete_button]
-        assert row[-1] is viewer.close_button
+        assert row[-1] is viewer.delete_button and viewer.column.controls[0].controls[-1] is viewer.close_button
         assert viewer.fix_button.content == "🛠 Fix this image…" and not viewer.fix_button.disabled
         sheet = viewer.fix_image()
         assert sheet is gallery.fix_sheet and sheet.file == first.file
@@ -276,13 +277,13 @@ def test_fix_sends_exactly_the_box_text_and_the_edited_built_in_is_what_is_sent(
         assert len(delays) == 1 and float(delays[0]) == 7.0                     # the API call delay applies
         assert _pixel(os.path.join(core.interactive_dir(str(folder)), image.file)) == (250, 250, 250)
         # the job list reports the end: the gallery and the open viewer read the picture again
-        shown = viewer._mtime
-        assert shown != os.path.getmtime(image.path)                            # the viewer still shows the old one
+        shown = viewer._stamp
+        assert shown != thumbs.file_stamp(image.path)                           # the viewer still shows the old one
         ctx.jobs.finish(job, state=JobState.DONE, result=run.results)
         for _ in range(20):
             await asyncio.sleep(0.01)
         assert not gallery.note.visible
-        assert viewer._mtime == os.path.getmtime(image.path)                    # the fixed picture is shown
+        assert viewer._stamp == thumbs.file_stamp(image.path)                   # the fixed picture is shown
         viewer.close()
 
     asyncio.run(scenario())

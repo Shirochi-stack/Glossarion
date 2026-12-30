@@ -756,6 +756,40 @@ def _sheet_targets(refs, name, sheet_jobs):
     return {rel: parent for rel, parent in wanted.items() if rel in drawn}
 
 
+def _reference_needs(refs, name, settings, steps, regenerate, implicit, sheet_jobs=None):
+    """What the character step makes for ``name``: ``(profile, art, no_appearance)``; ``implicit``: no names were
+    given (a run, Generate all missing); ``no_appearance``: its art is left out because the profile gives none."""
+    user_images, drawn = core.character_images(refs, name)
+    need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
+    # a character without art gets every reference sheet the profile plans (its outfits and accessories, up to
+    # Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none unless you
+    # asked again: only Add additional art adds the sheets it has not got yet
+    need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+    if implicit and core.is_not_visible(refs, name):
+        need_profile = need_art = False   # "Not a visible thing": never asked again (a card's own button asks anyway)
+    if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
+        need_art = True
+    if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
+        need_art = True
+    no_appearance = bool(need_art and not need_profile and implicit and settings.skip_unspecified_art
+                         and core.appearance_unspecified(core.profile_text(refs, name)))
+    return need_profile, need_art and not no_appearance, no_appearance
+
+
+def missing_reference_count(config, output_dir, glossary_path=None):
+    """How many characters a run makes a missing profile or reference picture for before its chapters (0 when **Make
+    missing profiles and pictures when a run starts** is off): the number in **Build pending**'s question.
+    ``glossary_path`` as in :func:`run_interactive_images`."""
+    settings = core.settings_from_config(config)
+    if not settings.reference_auto or not (settings.per_chapter > 0 or settings.per_chapter_auto):
+        return 0
+    glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
+    entries = core.load_glossary_entries(output_dir, glossary, config=config) if glossary else []
+    refs = core.load_references(output_dir)
+    return sum(any(_reference_needs(refs, name, settings, ('profile', 'art'), False, True)[:2])
+               for name in core.selected_reference_characters(entries, settings, refs))
+
+
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None,
                       refs=None, lock=None, expand=False, persist=True):
@@ -788,7 +822,6 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     # Generate all missing and a run (no names given) draw no picture of a character whose profile gives no
     # appearance; a card's own button names its character and draws it anyway
     implicit = names is None
-    skip_unspecified = implicit and settings.skip_unspecified_art
     if names is None:
         names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
     else:
@@ -798,23 +831,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     plan = []
     for name in names:
         with lock:
-            user_images, drawn = core.character_images(refs, name)
-            need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
-            if implicit and core.is_not_visible(refs, name):
-                need_profile = False   # "Not a visible thing": never asked again (a card's own button asks anyway)
-            # a character without art gets every reference sheet the profile plans (its outfits and accessories, up
-            # to Reference sheets per character); one with any art (yours, or sheets Glossarion drew) gets none
-            # unless you asked again: only Add additional art adds the sheets it has not got yet
-            need_art = 'art' in steps and (regenerate or not (user_images or drawn))
-            if implicit and core.is_not_visible(refs, name):
-                need_art = False
-            if ADDITIONAL_ART_STEP in steps and not regenerate and core.additional_sheets(refs, name, settings):
-                need_art = True
-            if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
-                need_art = True
-            if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
-                    core.profile_text(refs, name)):
-                need_art = False
+            need_profile, need_art, no_appearance = _reference_needs(refs, name, settings, steps, regenerate, implicit,
+                                                                     sheet_jobs)
+            if no_appearance:
                 log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
         if need_profile or need_art:
             plan.append((name, need_profile, need_art))
@@ -921,7 +940,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     result.errors.append(f"{name}: profile: {exc}")
                 log(f"⚠️ Interactive Images: profile of {name} failed: {exc}")
                 _notify(on_progress, name, 'failed', None)
-        if need_art and skip_unspecified:
+        if need_art and implicit and settings.skip_unspecified_art:
             with lock:
                 unspecified = core.appearance_unspecified(core.profile_text(refs, name))
                 if unspecified:
@@ -2142,7 +2161,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             tmp = target + '.tmp'
             with open(tmp, 'wb') as handle:
                 handle.write(data)
-            os.replace(tmp, target)
+            ipc.replace_file(tmp, target)
             for other in core.chapter_images_on_disk(output_dir, chapter.position):
                 if other != name and other.rsplit('.', 1)[0] == name.rsplit('.', 1)[0]:
                     _remove(os.path.join(folder, other))  # same k, older extension
@@ -2346,7 +2365,8 @@ def _convert_image(data, ext):
     return buffer.getvalue()
 
 
-def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, client_factory=None, recompile=None):
+def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, client_factory=None, recompile=None,
+              _shared=None):
     """Send one of the book's pictures back to the image model with ``prompt`` (an image-edit request) and replace
     the file with the picture that comes back.
 
@@ -2357,7 +2377,8 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
     uses (:func:`resolve_image_model`); the ratio asked for is the one closest to the picture's own size. The new
     picture is written atomically under the same name (re-encoded when the model returns another format).
     ``recompile(output_dir)`` runs after a fix when the book had a compiled EPUB/PDF and
-    ``interactive_images_recompile_after`` is on. Returns a :class:`FixResult`; never raises for a failed request."""
+    ``interactive_images_recompile_after`` is on. ``_shared``: ``(clients, dispatcher)`` of :func:`redraw_images`.
+    Returns a :class:`FixResult`; never raises for a failed request."""
     log = log or print
     stop_event = stop_event or threading.Event()
     client_factory = client_factory or _default_client_factory
@@ -2408,25 +2429,31 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
     except Exception as exc:
         return fail(f"a picture cannot be read ({exc})")
 
-    configure_image_key_pool(config, log)
+    if _shared is None:
+        configure_image_key_pool(config, log)
     log(f"🛠 Interactive Images: fixing {name} with {choice.model} ({choice.source}), ratio {result.ratio or 'any'}"
         + (f", {len(picked)} reference image(s)" if picked else ''))
     try:
         _check_stop(stop_event)
-        client = client_factory('image', choice.model, config, output_dir)
-        _set_image_aspect(client, result.ratio)
-        reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
-        _check_stop(stop_event)
-        data, ext = _image_bytes_from_response(client, reply)
+        with (_shared[1].request('image') if _shared else contextlib.nullcontext()), \
+                (_shared[0].checkout('image') if _shared else contextlib.nullcontext()) as client:
+            if client is None:
+                client = client_factory('image', choice.model, config, output_dir)
+            _set_image_aspect(client, result.ratio)
+            reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+            _check_stop(stop_event)
+            data, ext = _image_bytes_from_response(client, reply)
         _check_stop(stop_event)
         current = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
         current = 'jpg' if current == 'jpeg' else current
         if current in ('png', 'jpg', 'webp') and ext != current:
             data = _convert_image(data, current)
+        if not os.path.isfile(path):   # deleted in the gallery while it was drawn: it does not come back
+            return fail("the picture was deleted meanwhile")
         tmp = path + '.tmp'
         with open(tmp, 'wb') as handle:
             handle.write(data)
-        os.replace(tmp, path)
+        ipc.replace_file(tmp, path)
     except Exception as exc:
         _remove(path + '.tmp')
         if isinstance(exc, _Stop) or stop_event.is_set():
@@ -2470,7 +2497,7 @@ def _picture_entry(output_dir, name):
 
 
 def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, client_factory=None, batch=None,
-                     glossary_path=None, recompile=None):
+                     glossary_path=None, recompile=None, _shared=None):
     """Gallery › **Regenerate image**: draw one chapter picture again from its own record -- the scene prompt, the
     characters, the reference images it was drawn with (those still on disk), its aspect ratio -- through the
     chapter build's own request (:func:`_picture_content`, :func:`_draw_picture`; the profile's image prompt and
@@ -2535,10 +2562,13 @@ def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, cl
     except Exception as exc:
         return fail(f"a reference image cannot be read ({exc})")
 
-    configure_image_key_pool(config, log)
-    batch, env_batch = split_batch(batch, settings.image_workers)
-    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    if _shared is not None:   # one of several: redraw_images set up the key pool, the clients and the batch env
+        (clients, dispatcher), env_batch = _shared, None
+    else:
+        configure_image_key_pool(config, log)
+        batch, env_batch = split_batch(batch, settings.image_workers)
+        clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+        dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     log(f"🔄 Interactive Images: regenerating {name} with {choice.model} ({choice.source}), ratio {ratio or 'any'}"
         + (f", {len(picked)} reference image(s)" if picked else ''))
     try:
@@ -2568,6 +2598,179 @@ def regenerate_image(config, output_dir, image, *, stop_event=None, log=None, cl
         except Exception as exc:
             log(f"⚠️ Interactive Images: recompile failed: {exc}")
     return result
+
+
+@dataclass
+class RedrawResult:
+    """:func:`redraw_images`' result: one :class:`FixResult` / :class:`RegenerateResult` per picture, in order."""
+    results: List[FixResult] = field(default_factory=list)
+    fix: bool = False         # the pictures were fixed (else regenerated)
+    stopped: bool = False
+    recompiled: bool = False
+    error: str = ''           # why nothing could start ('' = the job ran; see each picture's own error)
+
+    @property
+    def done(self):
+        return sum(1 for one in self.results if one.ok)
+
+    @property
+    def failed(self):
+        return [one for one in self.results if one.error]
+
+    @property
+    def ok(self):
+        return not self.error and not self.stopped and not self.failed
+
+    def summary(self):
+        """One line for the gallery's note."""
+        verb = 'fixed' if self.fix else 'regenerated'
+        parts = [f"{self.done} of {len(self.results)} pictures {verb}"]
+        if self.failed:
+            parts.append(f"{len(self.failed)} failed ({self.failed[0].file}: {self.failed[0].error})")
+        left = len(self.results) - self.done - len(self.failed)
+        if left:
+            parts.append(f"{left} stopped (unchanged)")
+        return self.error or ', '.join(parts)
+
+
+#: the ratio of the expanded art style picture (over 8 characters side by side)
+EXPANDED_STYLE_RATIO = '16:9'
+
+
+def expand_style_reference(config, output_dir, *, stop_event=None, log=None, client_factory=None, batch=None):
+    """**Expand Art style reference**: one request draws a new picture (``expand_style_reference`` text) in the style
+    of the selected art style picture (its crop included), kept as ``references/art_style_expanded_<n>`` of the book.
+    Nothing is replaced and ``config`` is not changed: the app calls :func:`core.set_expanded_style_reference` with
+    the result's ``path``. Returns a :class:`FixResult`; never raises for a failed request."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = FixResult(ratio=EXPANDED_STYLE_RATIO)
+    settings = core.settings_from_config(config)
+    source = core.style_reference_file(settings, output_dir)
+    prompt = core.placeholder_text(settings, 'expand_style_reference').strip()
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not source:
+        result.error = "the selected art style reference has no picture"
+    elif not prompt:
+        result.error = "the expand_style_reference placeholder text is empty"
+    elif not choice.model:
+        result.error = ("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit "
+                        "pool model")
+    if result.error:
+        log(f"❌ Interactive Images: {result.error}")
+        return result
+    result.model, result.references = choice.model, 1
+    configure_image_key_pool(config, log)
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    log(f"✨ Interactive Images: expanding the art style reference {core.style_reference_label(settings.style_reference)}")
+    try:
+        content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            with dispatcher.request('image'), clients.checkout('image') as client:
+                _set_image_aspect(client, result.ratio)
+                reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+                _check_stop(stop_event)
+                data, ext = _image_bytes_from_response(client, reply)
+        if not data:
+            raise RuntimeError("the image model returned no image")
+        folder = os.path.join(core.interactive_dir(output_dir), 'references')
+        os.makedirs(folder, exist_ok=True)
+        ext = '.' + str(ext).lstrip('.')
+        used = {os.path.splitext(name)[0].lower() for name in os.listdir(folder)}
+        number = next(n for n in range(1, len(used) + 2) if f'art_style_expanded_{n}' not in used)
+        result.path = os.path.abspath(os.path.join(folder, f'art_style_expanded_{number}{ext}'))
+        temp = result.path + '.part'
+        with open(temp, 'wb') as handle:
+            handle.write(data)
+        os.replace(temp, result.path)
+        result.file = os.path.basename(result.path)
+        log(f"✅ Interactive Images: expanded art style reference saved as {result.path}")
+    except _Stop:
+        result.stopped = True
+        log("⏹ Interactive Images: Expand Art style reference was stopped")
+    except Exception as exc:
+        if stop_event.is_set():   # a request Stop cancelled is the stop, not a failure
+            result.stopped = True
+        else:
+            result.path, result.error = '', str(exc)
+            log(f"❌ Interactive Images: the art style reference was not expanded: {exc}")
+    return result
+
+
+#: pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more
+REDRAW_WORKERS = 4
+
+
+def redraw_images(config, output_dir, images, prompt=None, *, stop_event=None, log=None, client_factory=None,
+                  batch=None, glossary_path=None, recompile=None, on_result=None):
+    """Gallery › **Fix selected** / **Regenerate selected**: several chapter pictures in one job, in parallel.
+    ``prompt``: the fix text for every picture (:func:`fix_image`); None = :func:`regenerate_image` on each.
+
+    At once: the Parallel image requests setting, else the batch size, else (Batch Translation off, Auto)
+    :data:`REDRAW_WORKERS`; the requests share one dispatcher, so the threading delay spaces them.
+    ``on_result(result)`` (on a worker thread) after each picture, as soon as it is written. A failed picture does not
+    end the others. The book is compiled again once, at the end. Returns a :class:`RedrawResult`."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    out = RedrawResult(fix=prompt is not None)
+    names = list(dict.fromkeys(os.path.basename(str(getattr(image, 'file', image) or '').replace('\\', '/'))
+                               for image in images))
+    if not names:
+        out.error = "no picture is selected"
+        return out
+    settings = core.settings_from_config(config)
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not choice.model:
+        out.error = "no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model"
+        log(f"❌ Interactive Images: {out.error}")
+        return out
+    workers = settings.image_workers or (batch.workers if batch is not None and batch.parallel else REDRAW_WORKERS)
+    workers = max(1, min(workers, len(names)))
+    configure_image_key_pool(config, log)
+    batch, env_batch = split_batch(batch, workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    shared = clients, _Dispatcher(batch, stop_event, workers, env_batch)
+    log(f"{'🛠' if out.fix else '🔄'} Interactive Images: {'fixing' if out.fix else 'regenerating'} {len(names)} "
+        f"picture(s), {workers} at a time")
+    kwargs = dict(stop_event=stop_event, log=log, client_factory=client_factory, _shared=shared)
+
+    def one(name):
+        kind = FixResult if out.fix else RegenerateResult
+        if stop_event.is_set():
+            result = kind(file=name, stopped=True)
+        else:
+            try:
+                result = (fix_image(config, output_dir, name, prompt, **kwargs) if out.fix else
+                          regenerate_image(config, output_dir, name, glossary_path=glossary_path, **kwargs))
+            except Exception as exc:   # one picture never ends the others
+                log(f"❌ Interactive Images: {name}: {exc}")
+                result = kind(file=name, error=str(exc))
+        if on_result is not None:
+            try:
+                on_result(result)
+            except Exception:
+                pass
+        return result
+
+    with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+        with ThreadPoolExecutor(workers, thread_name_prefix='interactive-images-redraw') as pool:
+            out.results = list(pool.map(one, names))
+    out.stopped = any(result.stopped for result in out.results)
+    log(f"{'⏹' if out.stopped else '✅' if out.ok else '⚠️'} Interactive Images: {out.summary()}")
+    if out.done and recompile is not None and settings.recompile_after and _book_compiled(output_dir):
+        try:
+            log("📦 Interactive Images: recompiling the book")
+            recompile(output_dir)
+            out.recompiled = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: recompile failed: {exc}")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2696,8 +2899,9 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
+__all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'RedrawResult', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
            'build_character_references', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
-           'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
+           'image_pool_model', 'expand_style_reference', 'owner_recompiler',
+           'prepare_stylesheet', 'redraw_images', 'run_after_translation',
            'run_interactive_images']

@@ -243,11 +243,9 @@ def test_remove_character_is_in_the_menu_and_drops_the_pending_text_and_the_prio
             await screen.set_priority("Mira", 2)
             screen.set_card_open("Mira", True)
             mira = screen.cards["Mira"]
-            assert isinstance(mira.more_button.content, ix.ft.Text) and mira.more_button.content.value == "⋯"
-            [item] = mira.more_button.items
-            assert item.content == "Remove character…" and item.key == "ix-ref-clear-Mira"
+            assert mira.delete_button.content == "🗑 Delete" and mira.delete_button.tooltip == ix.DELETE_CHARACTER_TIP
             screen.profile_changed("Mira", "Typed before removing")
-            item.on_click(None)
+            mira.delete_button.on_click(None)
             await asyncio.sleep(0.3)   # past the pause: the dropped text is not saved afterwards
             assert asked == [("Remove character", "Remove Mira's reference images and profile from this book?",
                               ["remove", "cancel"])]

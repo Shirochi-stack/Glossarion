@@ -28,6 +28,8 @@ import flet as ft
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.loader import HalgakosLoader
+from glossarion_mobile.ui.components.windowed_list import WindowedList
 from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, number_keyboard, semantic, toggle
 
 log = logging.getLogger("glossarion.ui")
@@ -743,6 +745,49 @@ class EntryTypesEditor(FullScreenEditor):
         return {name: dict(config) for name, config in self.types.items()}
 
 
+#: the checklist's filter dropdowns: "All genders (1100)" fits
+FILTER_PADDING = ft.Padding.only(left=7)
+
+
+class CheckRow:
+    """One option of a ``ChecklistEditor``: its tick and whether the filters show it. The row outlives its checkbox
+    (``box``), which exists only while the row is mounted in the list."""
+
+    __slots__ = ("name", "key", "tooltip", "visible", "box", "_text", "_value")
+
+    def __init__(self, name: str, value: bool, key: str, text: Callable[[str], str]) -> None:
+        self.name, self.key, self.visible = name, key, True
+        self.tooltip: Any = None
+        self.box: Optional[ft.Checkbox] = None
+        self._text, self._value = text, bool(value)
+
+    @property
+    def label(self) -> str:
+        return self._text(self.name)
+
+    @property
+    def value(self) -> bool:
+        return self._value
+
+    @value.setter
+    def value(self, value: Any) -> None:
+        self._value = bool(value)
+        if self.box is not None:
+            self.box.value = self._value
+
+    def build(self) -> ft.Checkbox:
+        self.box = ft.Checkbox(label=self.label, value=self._value, tooltip=self.tooltip, key=self.key,
+                               on_change=self._ticked)
+        return self.box
+
+    def _ticked(self, e: Any) -> None:
+        self._value = bool(e.control.value)
+        try:
+            ft.context.mark_update_called()   # the box shows its own tick: nothing to send
+        except Exception:
+            pass
+
+
 class ChecklistEditor(FullScreenEditor):
     """A checkbox per option, saved as the list of ticked options (in ``options`` order): the entry-type picker
     below and Interactive Images' Pick characters. ``label(option)`` is a box's text; ``select_buttons`` adds
@@ -756,7 +801,14 @@ class ChecklistEditor(FullScreenEditor):
     matches the box's own text alone. ``sorts``: the names of the list's orders, a last dropdown (Pick characters:
     Most frequent / Glossary order) with a grey note after it (``sort_note``, hidden until given a text);
     :meth:`set_order` gives the order of a sort (until then ``options`` order) and :meth:`set_badges` puts " · text"
-    after a box's label (desktop ``build_checklist_dialog``). A new order moves the boxes and keeps their ticks."""
+    after a box's label (desktop ``build_checklist_dialog``). A new order moves the boxes and keeps their ticks.
+
+    The options are data (``boxes``: one :class:`CheckRow` each); only the rows near the screen have a checkbox (the
+    shared ``WindowedList``), so a list of a thousand names opens at once. ``loading``: the sheet opens with the
+    turning Halgakos and that text, and Save stays off until :meth:`set_options` gives the options."""
+
+    #: checkboxes made per step (the next ones when the scroll nears the end)
+    ROWS = 60
 
     #: the group dropdown's keys for "every option" and "the options without a group"
     GROUP_ALL = ""
@@ -769,10 +821,9 @@ class ChecklistEditor(FullScreenEditor):
                  on_saved: Optional[Callable[[Any], Any]] = None, search: str = "",
                  kinds: Optional[dict] = None, groups: Optional[dict] = None,
                  group_texts: Sequence[str] = ("All", "None"), sorts: Sequence[str] = (),
-                 sort_tooltip: str = "") -> None:
-        self.options = [str(o) for o in options]
-        ticked = set(checked or ())
-        self.checked = {name: name in ticked for name in self.options}
+                 sort_tooltip: str = "", loading: str = "") -> None:
+        self.loading = loading
+        self._set_options(options, checked, kinds, groups)
         self.prompt = prompt
         self.label = label or (lambda option: option)
         self.empty_text = empty_text
@@ -780,8 +831,6 @@ class ChecklistEditor(FullScreenEditor):
         self.select_buttons = select_buttons
         self.key_prefix = key_prefix
         self.search_hint = search
-        self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
-        self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
         self.group_texts = tuple(group_texts)
         self.sorts = tuple(str(s) for s in sorts or ())
         self.sort_tooltip = sort_tooltip
@@ -791,15 +840,56 @@ class ChecklistEditor(FullScreenEditor):
         self.sort_dropdown: Optional[ft.Dropdown] = None
         self.sort_note: Optional[ft.Text] = None
         self.no_match: Optional[ft.Text] = None
+        self.sort_busy: Any = None
+        self.rows: Any = None   # the WindowedList
         self.list_view: Optional[ft.ListView] = None
         self.orders: dict = {}
         self.badges: dict = {}
         self.boxes: dict = {}
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
+        self.save_button.disabled = bool(loading)
+
+    def _set_options(self, options: Sequence[str], checked: Sequence[str], kinds: Optional[dict],
+                     groups: Optional[dict]) -> None:
+        self.options = [str(o) for o in options]
+        ticked = set(checked or ())
+        self.checked = {name: name in ticked for name in self.options}
+        self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
+        self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
+
+    def set_options(self, options: Sequence[str], checked: Sequence[str] = (), *, kinds: Optional[dict] = None,
+                    groups: Optional[dict] = None, prompt: Optional[str] = None) -> None:
+        """What a sheet opened with ``loading`` was waiting for: the list takes the loader's place and Save is on."""
+        self._set_options(options, checked, kinds, groups)
+        if prompt is not None:
+            self.prompt = prompt
+        self.loading = ""
+        self.host.content = self._build_list()
+        self.save_button.disabled = False
+        self.ctx.push(self.host, self.save_button)
+
+    def set_failed(self, message: str) -> None:
+        """What the sheet was waiting for could not be read: ``message`` instead of the loader, Save stays off."""
+        self.host.content = None
+        self.ctx.push(self.host)
+        self.set_error(message)
+
+    def save(self) -> Any:
+        return False if self.loading else super().save()   # half-loaded options are no answer
+
+    def show(self) -> "FullScreenEditor":
+        super().show()
+        self.save_button.disabled = bool(self.loading)
+        return self
 
     def build_body(self) -> ft.Control:
+        self.host = ft.Container(expand=True, content=(
+            ft.Container(content=HalgakosLoader(text=self.loading, column=True, size=56), alignment=ft.Alignment.CENTER,
+                         key=f"{self.key_prefix}-loading") if self.loading else self._build_list()))
+        return self.host
+
+    def _build_list(self) -> ft.Control:
         header: list = []
-        controls: list = []
         if self.prompt:
             header.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                   color=ft.Colors.ON_SURFACE_VARIANT))
@@ -814,7 +904,7 @@ class ChecklistEditor(FullScreenEditor):
             for kind in self.kinds.values():
                 counts[kind] = counts.get(kind, 0) + 1
             self.kind_dropdown = ft.Dropdown(
-                value="", dense=True, width=170, key=f"{self.key_prefix}-kind",
+                value="", dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-kind",
                 options=[ft.DropdownOption(key="", text=f"All types ({len(self.kinds)})")]
                 + [ft.DropdownOption(key=kind, text=f"{kind.capitalize()} ({count})") for kind, count in counts.items()],
                 on_select=lambda e: self.apply_filter())
@@ -828,7 +918,7 @@ class ChecklistEditor(FullScreenEditor):
                 else:
                     missing += 1
             self.group_dropdown = ft.Dropdown(
-                value=self.GROUP_ALL, dense=True, width=170, key=f"{self.key_prefix}-group",
+                value=self.GROUP_ALL, dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-group",
                 options=[ft.DropdownOption(key=self.GROUP_ALL, text=f"{self.group_texts[0]} ({len(self.options)})")]
                 + [ft.DropdownOption(key=group, text=f"{group} ({count})")
                    for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))]
@@ -838,12 +928,14 @@ class ChecklistEditor(FullScreenEditor):
         sort_controls: list = []
         if self.sorts and self.options:
             self.sort_dropdown = ft.Dropdown(
-                value="0", dense=True, width=170, key=f"{self.key_prefix}-sort", tooltip=self.sort_tooltip or None,
+                value="0", dense=True, width=173, text_size=12, content_padding=FILTER_PADDING, key=f"{self.key_prefix}-sort",
+                tooltip=self.sort_tooltip or None,
                 options=[ft.DropdownOption(key=str(i), text=text) for i, text in enumerate(self.sorts)],
                 on_select=lambda e: self.apply_order())
             self.sort_note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                      visible=False, key=f"{self.key_prefix}-sort-note")
-            sort_controls = [self.sort_dropdown, self.sort_note]
+            self.sort_busy = ft.Container(visible=False, key=f"{self.key_prefix}-sort-busy")
+            sort_controls = [self.sort_dropdown, self.sort_busy, self.sort_note]
         if self.group_dropdown is not None and self.search_field is not None:
             # the search on its own line, the dropdowns under it (a phone has no room for all of them); in a row of its
             # own, where expand fills the width (straight in the column it took half the sheet's height as empty
@@ -870,23 +962,22 @@ class ChecklistEditor(FullScreenEditor):
         if filters:
             self.no_match = ft.Text("No matches", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT, visible=False, key=f"{self.key_prefix}-none-found")
-            controls.append(self.no_match)
-        for name in self.options:
-            box = ft.Checkbox(label=self.box_text(name), value=self.checked.get(name, False),
-                              key=f"{self.key_prefix}-{name}")
-            self.boxes[name] = box
-            controls.append(box)
+            header.append(self.no_match)
+        self.boxes = {name: CheckRow(name, self.checked.get(name, False), f"{self.key_prefix}-{name}", self.box_text)
+                      for name in self.options}
+        self.rows = WindowedList(
+            build_row=lambda name, _index: self.boxes[name].build(), key_of=lambda name: self.boxes[name].key,
+            window_rows=max(1, len(self.options)), step=self.ROWS, scroll_keys=False, show_more=True, quiet_scroll=True,
+            list_view=ft.ListView(expand=True, spacing=2, scroll_interval=80), key=f"{self.key_prefix}-rows")
+        self.list_view = self.rows.list_view
+        self.rows.set_items(self.options)
+        below: list = []
         if not self.options and self.empty_text:
-            controls.append(ft.Text(self.empty_text, theme_style=ft.TextThemeStyle.BODY_SMALL))
+            header.append(ft.Text(self.empty_text, theme_style=ft.TextThemeStyle.BODY_SMALL))
         if self.note:
-            controls.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                    color=ft.Colors.ON_SURFACE_VARIANT))
-        if not filters:
-            self.list_view = ft.ListView(controls=header + controls, expand=True, spacing=2)
-            return self.list_view
+            below.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT))
         # the search and type dropdown stay put while the list scrolls
-        self.list_view = ft.ListView(controls=controls, expand=True, spacing=2)
-        return ft.Column([*header, self.list_view], expand=True, spacing=4)
+        return ft.Column([*header, self.rows.control, *below], expand=True, spacing=4)
 
     def box_text(self, name: str) -> str:
         """A box's text: its label, " (group)" when it has one, " · badge" when it has one."""
@@ -903,20 +994,21 @@ class ChecklistEditor(FullScreenEditor):
         listed = set(order)
         return order + [name for name in self.options if name not in listed]
 
+    def shown_options(self) -> list:
+        """The options the filters show, in the list's order."""
+        return [name for name in self.current_order() if self.boxes[name].visible]
+
     def apply_order(self) -> None:
-        """Move the boxes into the chosen sort's order (their ticks are the boxes' own: kept)."""
-        if self.list_view is None or not self.boxes:
+        """List the shown options in the chosen sort's order from its top (the ticks are the options' own: kept)."""
+        if self.rows is None:
             return
-        controls = list(self.list_view.controls)
-        box_ids = {id(box) for box in self.boxes.values()}
-        places = [i for i, control in enumerate(controls) if id(control) in box_ids]
-        wanted = [self.boxes[name] for name in self.current_order()]
-        if [controls[i] for i in places] == wanted:
+        shown = self.shown_options()
+        if shown == self.rows.items:
             return
-        for place, box in zip(places, wanted):
-            controls[place] = box
-        self.list_view.controls = controls
-        self.ctx.push(self.list_view)
+        for name in self.rows.items:
+            self.boxes[name].box = None
+        self.rows.set_items(shown)
+        self.ctx.push(self.rows.control)
 
     def set_order(self, index: int, names: Sequence[str]) -> None:
         """The order of sort ``index``; the list moves at once when that sort is chosen."""
@@ -927,10 +1019,11 @@ class ChecklistEditor(FullScreenEditor):
     def set_badges(self, badges: dict) -> None:
         """" · text" after each box's label (``{option: text}``; an option without one shows none)."""
         self.badges = dict(badges or {})
-        for name, box in self.boxes.items():
-            box.label = self.box_text(name)
-        if self.boxes:
-            self.ctx.push(*self.boxes.values())
+        for row in self.boxes.values():
+            if row.box is not None:
+                row.box.label = row.label
+        if self.rows is not None:
+            self.ctx.push(self.rows.control)
 
     def set_sort_note(self, text: str) -> None:
         """The grey note after the sort dropdown ('' hides it)."""
@@ -938,7 +1031,10 @@ class ChecklistEditor(FullScreenEditor):
             return
         self.sort_note.value = text or ""
         self.sort_note.visible = bool(text)
-        self.ctx.push(self.sort_note)
+        # the mascot turns beside the note while something is still being worked out
+        self.sort_busy.content = HalgakosLoader(text="", size=20) if text else None
+        self.sort_busy.visible = bool(text)
+        self.ctx.push(self.sort_busy, self.sort_note)
 
     def apply_filter(self) -> None:
         """Show only the boxes that match the search text (a box's own text or tooltip, not its group), the chosen
@@ -955,21 +1051,21 @@ class ChecklistEditor(FullScreenEditor):
                            and (not query or query in self.label(name).casefold()
                                 or query in str(box.tooltip or "").casefold()))
             shown += bool(box.visible)
-        changed = list(self.boxes.values())
         if self.no_match is not None:
             self.no_match.visible = bool(self.boxes) and not shown
-            changed.append(self.no_match)
-        self.ctx.push(*changed)
+            self.ctx.push(self.no_match)
+        self.apply_order()
 
     def set_all(self, value: bool) -> None:
         """Select all / Select none (with a search or type chosen, only the boxes shown)."""
-        shown = [box for box in self.boxes.values() if box.visible is not False]
-        for box in shown:
-            box.value = value
-        self.ctx.push(*shown)
+        for row in self.boxes.values():
+            if row.visible:
+                row.value = value
+        if self.rows is not None:
+            self.ctx.push(self.rows.control)
 
     def collect(self) -> Any:
-        return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]
+        return [name for name in self.options if self.boxes[name].value]
 
 
 class EntryTypePickerEditor(ChecklistEditor):

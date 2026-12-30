@@ -18,7 +18,7 @@ pytest.importorskip("PySide6")
 
 import interactive_images_core as core  # noqa: E402
 from test_interactive_images_characters import CONFIG, PROFILE_REPLY, Fleet, book  # noqa: E402,F401
-from test_interactive_images_characters_gui import (  # noqa: E402,F401
+from test_interactive_images_characters_gui import (say_yes,   # noqa: E402,F401
     _app, _editor, _owner, _wait, delete_widgets_after_test)
 
 
@@ -85,6 +85,7 @@ def test_the_skip_checkbox_is_on_both_pages_defaults_on_and_the_two_follow_each_
     dialog.deleteLater()
 
 
+@pytest.mark.usefixtures('say_yes')
 def test_generate_all_missing_includes_the_characters_added_by_hand(book):
     owner, editor = _editor(book)
     fleet = Fleet()
