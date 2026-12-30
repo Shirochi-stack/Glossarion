@@ -536,6 +536,46 @@ fn mark_temp_rejected(model: &str) {
     }
 }
 
+/// (provider, model) pairs that refused `service_tier: flex`, for this session.
+static FLEX_REFUSED_MODELS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn flex_refused_cache() -> &'static Mutex<HashSet<(String, String)>> {
+    FLEX_REFUSED_MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn asks_for_flex(req: &CompletionRequest) -> bool {
+    req.extra_params
+        .as_ref()
+        .and_then(|m| m.get("service_tier"))
+        .and_then(Value::as_str)
+        == Some("flex")
+}
+
+/// Send a model that refused flex before at the normal tier (Python `_skip_refused_flex`).
+fn skip_refused_flex(provider: &str, req: &mut CompletionRequest) {
+    let key = (provider.to_string(), req.model.to_ascii_lowercase());
+    if !asks_for_flex(req) || !flex_refused_cache().lock().map(|s| s.contains(&key)).unwrap_or(false) {
+        return;
+    }
+    if let Some(extra) = req.extra_params.as_mut() {
+        if matches!(provider, "openai" | "nanogpt" | "openrouter") {
+            // Leaving it out would use the project's own tier.
+            extra.insert("service_tier".into(), json!("default"));
+        } else {
+            extra.remove("service_tier");
+        }
+    }
+}
+
+/// The server refused flex for this model. "No flex capacity right now" (HTTP 429) is not a refusal.
+fn is_flex_refusal(error: &str) -> bool {
+    static NAMES_FLEX: OnceLock<regex::Regex> = OnceLock::new();
+    error.starts_with("HTTP 400")
+        && NAMES_FLEX
+            .get_or_init(|| regex::Regex::new(r"(?i)service_?tier|\bflex\b").expect("valid regex"))
+            .is_match(error)
+}
+
 fn claude_uses_adaptive_thinking(model: &str) -> bool {
     let lc = model.to_ascii_lowercase();
     lc.contains("opus-4-7")
@@ -854,6 +894,74 @@ impl OpenAiCompatibleAdapter {
         body["reasoning"] = json!({ "effort": deepseek_responses_effort(req.reasoning_effort.as_deref()) });
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
+    }
+
+    /// One request on the route its settings pick, with the sampling-control repair.
+    async fn complete_request(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let mut req = req;
+        // DeepSeek "Use Responses API": /responses, not chat.
+        if deepseek_uses_responses(&self.manifest, &req) {
+            return self.send_responses(&req, on_delta.as_ref()).await;
+        }
+        // NanoGPT in the Image / Video output mode, or with an image / video model: its image and
+        // video APIs instead of chat (PySide6 `_send_nanogpt`).
+        if self.manifest.id == "nanogpt" || self.manifest.id == "authnan" {
+            let model = self.manifest.wire_model(&req.model);
+            let model = match model.get(..4) {
+                Some(p) if p.eq_ignore_ascii_case("nan/") => model[4..].to_string(),
+                _ => model,
+            };
+            if let Some(kind) = crate::media_output::requested_media(&req, &model) {
+                let authnan = self.manifest.id == "authnan";
+                let host = if authnan {
+                    "https://nano-gpt.com".to_string()
+                } else {
+                    crate::media_output::nanogpt_host(&self.manifest.effective_base_url())
+                };
+                return match kind {
+                    crate::media_output::MediaKind::Video => {
+                        crate::media_output::send_video(&self.client, &host, &req, &model, on_delta.as_ref()).await
+                    }
+                    crate::media_output::MediaKind::Image => {
+                        crate::media_output::send_image(&self.client, &host, &req, &model, authnan, on_delta.as_ref())
+                            .await
+                    }
+                };
+            }
+        }
+        // NanoGPT-style providers drop a long non-streaming request: always stream those.
+        if self.manifest.force_stream {
+            req.stream = true;
+        }
+        let want_stream = req.stream;
+        match self
+            .send_once(&req, want_stream, true, on_delta.as_ref())
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("http 400")
+                    && (msg.contains("temperature") || msg.contains("top_p"))
+                {
+                    mark_temp_rejected(&req.model);
+                    if let Some(cb) = on_delta.as_ref() {
+                        cb(StreamDelta::Status(format!(
+                            "⚠️ Provider rejected temperature/top_p for {}; caching and retrying without sampling controls",
+                            req.model
+                        )));
+                    }
+                    return self
+                        .send_once(&req, want_stream, false, on_delta.as_ref())
+                        .await;
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn send_responses(
@@ -1319,64 +1427,27 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         let mut req = req;
-        // DeepSeek "Use Responses API": /responses, not chat.
-        if deepseek_uses_responses(&self.manifest, &req) {
-            return self.send_responses(&req, on_delta.as_ref()).await;
+        let provider = self.manifest.id.as_str();
+        skip_refused_flex(provider, &mut req);
+        if !asks_for_flex(&req) {
+            return self.complete_request(req, on_delta).await;
         }
-        // NanoGPT in the Image / Video output mode, or with an image / video model: its image and
-        // video APIs instead of chat (PySide6 `_send_nanogpt`).
-        if self.manifest.id == "nanogpt" || self.manifest.id == "authnan" {
-            let model = self.manifest.wire_model(&req.model);
-            let model = match model.get(..4) {
-                Some(p) if p.eq_ignore_ascii_case("nan/") => model[4..].to_string(),
-                _ => model,
-            };
-            if let Some(kind) = crate::media_output::requested_media(&req, &model) {
-                let authnan = self.manifest.id == "authnan";
-                let host = if authnan {
-                    "https://nano-gpt.com".to_string()
-                } else {
-                    crate::media_output::nanogpt_host(&self.manifest.effective_base_url())
-                };
-                return match kind {
-                    crate::media_output::MediaKind::Video => {
-                        crate::media_output::send_video(&self.client, &host, &req, &model, on_delta.as_ref()).await
-                    }
-                    crate::media_output::MediaKind::Image => {
-                        crate::media_output::send_image(&self.client, &host, &req, &model, authnan, on_delta.as_ref())
-                            .await
-                    }
-                };
-            }
-        }
-        // NanoGPT-style providers drop a long non-streaming request: always stream those.
-        if self.manifest.force_stream {
-            req.stream = true;
-        }
-        let want_stream = req.stream;
-        match self
-            .send_once(&req, want_stream, true, on_delta.as_ref())
-            .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                let msg = e.to_string().to_ascii_lowercase();
-                if msg.contains("http 400")
-                    && (msg.contains("temperature") || msg.contains("top_p"))
-                {
-                    mark_temp_rejected(&req.model);
-                    if let Some(cb) = on_delta.as_ref() {
-                        cb(StreamDelta::Status(format!(
-                            "⚠️ Provider rejected temperature/top_p for {}; caching and retrying without sampling controls",
-                            req.model
-                        )));
-                    }
-                    return self
-                        .send_once(&req, want_stream, false, on_delta.as_ref())
-                        .await;
+        match self.complete_request(req.clone(), on_delta.clone()).await {
+            Err(e) if is_flex_refusal(&e.to_string()) => {
+                let first = flex_refused_cache()
+                    .lock()
+                    .map(|mut s| s.insert((provider.to_string(), req.model.to_ascii_lowercase())))
+                    .unwrap_or(false);
+                if let Some(cb) = on_delta.as_ref().filter(|_| first) {
+                    cb(StreamDelta::Status(format!(
+                        "💲 [{provider}] {} does not support the flex tier. Sending it at the normal tier (normal price) for this session.",
+                        req.model
+                    )));
                 }
-                Err(e)
+                skip_refused_flex(provider, &mut req);
+                self.complete_request(req, on_delta).await
             }
+            other => other,
         }
     }
 
@@ -2572,5 +2643,103 @@ mod sent_thinking_tests {
         }
         assert_eq!(effort_change_note("deep", "high"), ", instead of deep");
         assert_eq!(effort_change_note("off", "none"), "");
+    }
+}
+
+#[cfg(test)]
+mod flex_refusal_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An OpenAI-style server whose model refuses flex, as api.openai.com does for GPT-6.3 Astra.
+    /// Returns its address and the tiers it was sent.
+    async fn server(status: &'static str, message: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let tiers = Arc::new(Mutex::new(Vec::new()));
+        let seen = tiers.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 8192]);
+                let body: Value = loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(v) = text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()) {
+                        break v;
+                    }
+                    assert!(n > 0, "the request ended early");
+                };
+                let tier = body.get("service_tier").cloned().unwrap_or(Value::Null);
+                let (head, reply) = if tier == "flex" {
+                    (status, json!({ "error": { "message": message, "param": "service_tier" } }))
+                } else {
+                    ("200 OK", json!({ "choices": [{ "message": { "content": "OK" }, "finish_reason": "stop" }] }))
+                };
+                seen.lock().unwrap().push(tier);
+                let reply = reply.to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {head}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, tiers)
+    }
+
+    fn openai() -> Box<dyn ModelProvider> {
+        build_adapter(crate::manifest::builtin_manifests().into_iter().find(|m| m.id == "openai").unwrap())
+    }
+
+    fn request(base: &str, model: &str, stream: bool) -> CompletionRequest {
+        CompletionRequest {
+            model: model.into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "Text".into() }],
+            api_key: "test-key".into(),
+            base_url_override: Some(base.into()),
+            stream,
+            extra_params: Some(Map::from_iter([("service_tier".to_string(), json!("flex"))])),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_refuses_flex_is_sent_at_the_normal_tier() {
+        let (base, tiers) = server(
+            "400 Bad Request",
+            "This model does not support service_tier=flex. Use background=true with background_options.completion_window instead.",
+        )
+        .await;
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        for stream in [false, true] {
+            let log = notes.clone();
+            let cb: StreamCallback = Arc::new(move |d| {
+                if let StreamDelta::Status(s) = d {
+                    log.lock().unwrap().push(s);
+                }
+            });
+            let out = openai().complete_stream(request(&base, "gpt-6.3-astra", stream), Some(cb)).await.unwrap();
+            assert_eq!(out.text, "OK");
+        }
+        // refused once, repeated at the normal tier, and the next request does not ask for flex again
+        assert_eq!(*tiers.lock().unwrap(), vec![json!("flex"), json!("default"), json!("default")]);
+        let notes = notes.lock().unwrap();
+        assert_eq!(notes.iter().filter(|n| n.contains("does not support the flex tier")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn flex_without_capacity_is_not_a_refusal() {
+        let (base, tiers) = server("429 Too Many Requests", "Flex is unavailable.").await;
+        assert!(openai().complete(request(&base, "gpt-busy-flex", false)).await.is_err());
+        assert_eq!(*tiers.lock().unwrap(), vec![json!("flex")]);
+        assert!(!is_flex_refusal("HTTP 400 Bad Request: Invalid image"));
+        assert!(is_flex_refusal("HTTP 400 Bad Request: Flex is not available for this model."));
     }
 }

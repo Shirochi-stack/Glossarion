@@ -20028,6 +20028,14 @@ class UnifiedClient:
                     provider_name=provider_name, use_session=use_session,
                     _reasoning_retried=_reasoning_retried,
                 )
+            if self._repair_refused_flex(json, provider, status, resp.text):
+                resp.close()
+                return self._http_request_with_retries(
+                    method, url, headers=headers, json=json,
+                    expected_status=expected_status, max_retries=max_retries - attempt,
+                    provider_name=provider_name, use_session=use_session,
+                    _reasoning_retried=_reasoning_retried,
+                )
             supported = supported_reasoning_efforts(status, resp.text) if reasoning_endpoint else None
             if supported is not None:
                 resp.close()
@@ -20995,6 +21003,42 @@ class UnifiedClient:
         if provider == 'openrouter':
             return {'standard': 'default', 'fast': 'priority'}.get(choice, choice)
         return None
+
+    # (provider, model) pairs that refused service_tier=flex, for this session
+    _flex_refused_models = set()
+
+    @classmethod
+    def _skip_refused_flex(cls, payload, provider: str) -> bool:
+        """Send a model that refused flex before at the normal tier."""
+        if not isinstance(payload, dict) or payload.get('service_tier') != 'flex':
+            return False
+        name = str(provider or '').split(' ')[0].lower()
+        if (name, str(payload.get('model') or '').lower()) not in cls._flex_refused_models:
+            return False
+        if name in ('openai', 'nanogpt', 'openrouter'):
+            payload['service_tier'] = 'default'  # leaving it out would use the project's own tier
+        else:
+            payload.pop('service_tier')
+        return True
+
+    @classmethod
+    def _repair_refused_flex(cls, payload, provider: str, status, error) -> bool:
+        """True when the server refused flex and ``payload`` now has the normal tier.
+
+        "No flex capacity right now" (HTTP 429, flex_unavailable) is not a refusal.
+        """
+        if status != 400 or not isinstance(payload, dict) or payload.get('service_tier') != 'flex':
+            return False
+        if not re.search(r'service_?tier|\bflex\b', str(error), re.I):
+            return False
+        model = str(payload.get('model') or '')
+        key = (str(provider or '').split(' ')[0].lower(), model.lower())
+        first = key not in cls._flex_refused_models
+        cls._flex_refused_models.add(key)
+        if first:
+            print(f"💲 [{key[0]}] {model} does not support the flex tier. "
+                  "Sending it at the normal tier (normal price) for this session.")
+        return cls._skip_refused_flex(payload, provider)
 
     @staticmethod
     def _is_openai_or_gemini_service_tier_model(model: str) -> bool:
@@ -23254,7 +23298,19 @@ class UnifiedClient:
         def check_cancel():
             if self._is_stop_requested():
                 raise UnifiedClientError("Operation cancelled", error_type="cancelled")
-        return call_with_reasoning_retry(lambda payload: create(**payload), call_kwargs, print, check_cancel)
+        def send(payload):
+            self._skip_refused_flex(payload, provider)
+            try:
+                return create(**payload)
+            except Exception as exc:
+                if not self._repair_refused_flex(
+                    payload, provider, self._extract_http_status_from_exception(exc),
+                    getattr(exc, 'body', None) or str(exc),
+                ):
+                    raise
+                check_cancel()
+                return create(**payload)
+        return call_with_reasoning_retry(send, call_kwargs, print, check_cancel)
 
     def _create_chat_completion_with_token_repair(self, create, call_kwargs: dict, provider: str):
         """Retry a rejected Chat Completions request once with the required token field."""
@@ -27512,6 +27568,7 @@ class UnifiedClient:
                     if extra_body:
                         call_kwargs["extra_body"] = extra_body
                     self._add_request_parameters_to_sdk_kwargs(call_kwargs, key_request_parameters)
+                    self._skip_refused_flex(call_kwargs, provider)
                     omit_claude_sampling_parameters(call_kwargs, effective_model)
                     if uses_gemini_thinking_level(effective_model):
                         omit_gemini_legacy_parameters(call_kwargs, effective_model)
@@ -28983,6 +29040,7 @@ class UnifiedClient:
                             if request_service_tier:
                                 body['service_tier'] = request_service_tier
                             body.update(key_request_parameters)
+                            self._skip_refused_flex(body, provider)
                             self._log_openrouter_chat_options(effective_model, body)
                             # Make HTTP request
                             endpoint = "/chat/completions"
@@ -29437,6 +29495,7 @@ class UnifiedClient:
             if provider == 'nanogpt' and endpoint == '/chat/completions':
                 data.update(self._nanogpt_chat_reasoning_fields(effective_model))
             data.update(key_request_parameters)
+            self._skip_refused_flex(data, provider)
             if provider == 'nanogpt' and endpoint == '/chat/completions':
                 self._log_nanogpt_chat_options(effective_model, data)
             elif provider == 'openrouter' and endpoint == '/chat/completions':
