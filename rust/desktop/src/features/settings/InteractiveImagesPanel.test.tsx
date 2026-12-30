@@ -1996,7 +1996,7 @@ describe("Expand Art style reference", () => {
     const button = (await screen.findByTestId("style-expand")) as HTMLButtonElement;
     await waitFor(() => expect(button.disabled).toBe(false));
     fireEvent.click(button);
-    expect(screen.getByRole("dialog", { name: "Expand Art style reference" }).textContent).toContain("This sends 1 image request to your image model.");
+    expect(screen.getByRole("dialog", { name: "Expand Art style reference" }).textContent).toContain("This sends 1 image request to your image model. The new picture is added to your expanded references, which take turns as the art style.");
     expect(api.interactiveExpandStyle).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Yes" }));
     await waitFor(() => expect(api.interactiveExpandStyle).toHaveBeenCalledWith("/books/a.epub"));

@@ -1,11 +1,11 @@
 /** The questions before Interactive Images' paid work (the texts of interactive_images_core.py, the same in every GUI). */
 export const EXPAND_STYLE_LABEL = "✨ Expand Art style reference";
 export const EXPAND_STYLE_TIP =
-  "Draw one picture with over 8 new characters in the art style of the selected picture and use it as the art style reference";
+  "Draw one picture with over 8 new characters in the art style of the selected picture and add it to your expanded references";
 export const EXPAND_STYLE_TITLE = "Expand Art style reference";
 export const EXPAND_STYLE_QUESTION =
   "Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-  + "This sends 1 image request to your image model. The new picture becomes the art style reference; the current one is kept and can be picked again.";
+  + "This sends 1 image request to your image model. The new picture is added to your expanded references, which take turns as the art style.";
 export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
 
 export const CREATE_SHEET_LABEL = "📋 Create Reference sheet";

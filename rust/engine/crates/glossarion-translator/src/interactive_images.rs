@@ -5727,7 +5727,9 @@ pub(crate) fn safe_stem(text: &str) -> String {
 }
 
 /// `[(name, relative path)]` for one picture: the first image of each scene character, then each
-/// one's second image, and so on up to `max_refs`; the remaining slots take the style references.
+/// one's second image, and so on up to `max_refs`; without any character picture the slots take the
+/// style references. A character's picture shows the art style already, and a style picture beside it
+/// could give the scene one of its own characters twice or not at all.
 ///
 /// A character's images are in its card's order ([`References::character_pictures`]: the order you
 /// set, else the user's own then the reference sheets Glossarion drew in their plan order), with at
@@ -5744,7 +5746,8 @@ pub fn select_references(
 }
 
 /// [`select_references`] with the `extra` pictures (`(name, path)`: the gallery pictures of objects,
-/// [`gallery_picture`]) in the slots left after the characters' pictures, before the art-style fill.
+/// [`gallery_picture`]) in the slots left after the characters' pictures, before the art-style fill
+/// (an object's gallery picture is no character picture: the art style stays beside it).
 pub fn select_references_with(
     refs: &References,
     scene: &[String],
@@ -5791,6 +5794,7 @@ pub fn select_references_with(
         }
         depth += 1;
     }
+    let styles: &[String] = if picked.is_empty() { &refs.style } else { &[] };
     for (name, path) in extra {
         if picked.len() >= max_refs {
             break;
@@ -5799,7 +5803,7 @@ pub fn select_references_with(
             picked.push((Some(name.clone()), path.clone()));
         }
     }
-    for p in &refs.style {
+    for p in styles {
         if picked.len() >= max_refs {
             break;
         }
@@ -6933,7 +6937,9 @@ pub fn image_record(output_dir: &Path, name: &str) -> (String, Value) {
 }
 
 /// `_fix_references`: the reference images the picture was drawn with (its record's `refs`) that
-/// still exist, named after the character whose images hold them (None = an art-style image).
+/// still exist, named after the character whose images hold them (None = an art-style image or an
+/// object's gallery picture). The book's art-style images are left out beside a character's picture
+/// ([`select_references`]), also for a picture drawn before that rule.
 pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(Option<String>, String)> {
     let refs = References::load(output_dir);
     let folder = interactive_dir(output_dir);
@@ -6944,10 +6950,14 @@ pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(O
         }
     }
     let mut picked = Vec::new();
-    for rel in record.get("refs").and_then(|r| r.as_array()).into_iter().flatten() {
-        let rel = py_str(rel);
+    let used: Vec<String> = record.get("refs").and_then(|r| r.as_array()).into_iter().flatten().map(py_str).collect();
+    let with_character = used.iter().any(|rel| owners.contains_key(rel) && folder.join(rel).is_file());
+    for rel in used {
         if picked.len() >= limit {
             break;
+        }
+        if with_character && refs.style.contains(&rel) {
+            continue;
         }
         if folder.join(&rel).is_file() {
             picked.push((owners.get(&rel).cloned(), rel));
@@ -11857,6 +11867,11 @@ mod tests {
                 (Some("mira".into()), "references/mira_2.png".into()),
             ]
         );
+        // slots are left, yet no art style beside a character's picture; without one it is sent
+        assert_eq!(select_references(&refs, &["Bob".into(), "mira".into()], 5, None), picked);
+        assert_eq!(select_references(&refs, &["Tomas".into()], 5, None), vec![(None, "references/style_1.png".to_string())]);
+        assert!(select_references(&refs, &[], 0, None).is_empty());
+        // a reference sheet's request keeps the art style beside the other characters' images
         let own = own_art_references(&refs, "Bob", 5, Some("/abs/style.jpg"));
         assert_eq!(own[0], (None, "references/style_1.png".to_string()));
         assert_eq!(own.len(), 3);
@@ -13581,15 +13596,49 @@ mod tests {
         let scene = vec!["Mira".to_string()];
         let picked = select_references_with(&refs, &scene, 5, None, &extra);
         let files: Vec<&str> = picked.iter().map(|(_, f)| f.as_str()).collect();
-        assert_eq!(files, vec!["references/mira_1.png", "references/mira_2.png", "Glossarion_ch003_1.png", "references/style_1.png"]);
+        assert_eq!(files, vec!["references/mira_1.png", "references/mira_2.png", "Glossarion_ch003_1.png"]);
         assert_eq!(picked[2].0.as_deref(), Some("Silver Key"));
-        // one slot after the characters' first pictures: the gallery picture comes before the art style
-        let picked = select_references_with(&refs, &scene, 3, Some(1), &extra);
-        assert_eq!(picked.len(), 3);
-        assert_eq!(picked[2].1, "Glossarion_ch003_1.png");
+        // an object's picture is no character: the art style stays, after it
+        let tomas = vec!["Tomas".to_string()];
+        let picked = select_references_with(&refs, &tomas, 5, None, &extra);
+        assert_eq!(
+            picked,
+            vec![
+                (Some("Silver Key".to_string()), "Glossarion_ch003_1.png".to_string()),
+                (None, "references/style_1.png".to_string())
+            ]
+        );
+        assert_eq!(select_references_with(&refs, &tomas, 1, None, &extra), picked[..1]);
         // no slot left: the gallery picture is dropped, never a character's
         assert_eq!(select_references_with(&refs, &scene, 2, None, &extra).len(), 2);
-        assert_eq!(select_references(&refs, &scene, 5, None).len(), 3);
+        assert_eq!(select_references(&refs, &scene, 5, None).len(), 2);
+    }
+
+    #[test]
+    fn a_picture_drawn_again_or_fixed_gets_the_art_style_only_without_a_character_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = interactive_dir(tmp.path());
+        std::fs::create_dir_all(folder.join(REFERENCES_SUBFOLDER)).unwrap();
+        let (mira, style, key) = ("references/mira_1.png", "references/style_1.png", "Glossarion_ch003_1.png");
+        for rel in [mira, style, key] {
+            std::fs::write(folder.join(rel), b"x").unwrap();
+        }
+        let mut refs = References::default();
+        refs.characters.push(("Mira".into(), vec![mira.into()]));
+        refs.style = vec![style.into()];
+        refs.save(tmp.path()).unwrap();
+        let mira_picked = (Some("Mira".to_string()), mira.to_string());
+        let (style_picked, key_picked) = ((None, style.to_string()), (None, key.to_string()));
+        // a record from before the rule holds both: the art style stays out, wherever it is listed
+        let old = json!({"refs": [style, mira, key]});
+        assert_eq!(fix_references(tmp.path(), &old, 5), vec![mira_picked.clone(), key_picked.clone()]);
+        assert_eq!(fix_references(tmp.path(), &old, 1), vec![mira_picked]);
+        // an object's gallery picture is no character
+        let object = json!({"refs": [key, style]});
+        assert_eq!(fix_references(tmp.path(), &object, 5), vec![key_picked.clone(), style_picked.clone()]);
+        // the character's picture is gone: the art style is sent again
+        std::fs::remove_file(folder.join(mira)).unwrap();
+        assert_eq!(fix_references(tmp.path(), &old, 5), vec![style_picked, key_picked]);
     }
 
     #[tokio::test]
