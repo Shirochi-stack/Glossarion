@@ -5172,7 +5172,7 @@ class ReferencesEditor(QWidget):
             if self._refusal():   # nothing to ask: _start says why
                 return self._start(names, True, steps)
             edited = core.edited_profile_names(self.refs, names) if 'profile' in steps else ()
-            if not _ask(self, *core.regenerate_selected_question(steps, names, edited)):
+            if not _ask(self, *core.regenerate_selected_question(steps, names, edited, versions)):
                 return False
         if 'profile' in steps:
             for name in names:

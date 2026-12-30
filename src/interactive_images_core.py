@@ -2990,15 +2990,17 @@ def generate_references_question(choice='both'):
     return _GENERATE_REFERENCES_ONE_STEP.get(choice, GENERATE_REFERENCES_QUESTION)
 
 
-def regenerate_selected_question(steps, names, edited=()):
+def regenerate_selected_question(steps, names, edited=(), versions=1):
     """``(title, question)`` for the ticked characters ``names``; ``steps``: 'profile' and / or 'art'; ``edited``:
-    those whose profile is your own text."""
+    those whose profile is your own text; ``versions``: new versions of the art of each."""
     count = len(names)
     who = f"the {count} selected characters" if count != 1 else "the selected character"
     profile, art = 'profile' in steps, 'art' in steps
     title = "Regenerate " + ' and '.join(w for w, on in (('profiles', profile), ('art', art)) if on)
     what = (f"Write new profiles and draw new art for {who}?" if profile and art else
             f"Write new profiles for {who}?" if profile else f"Draw new art for {who}?")
+    if art and versions > 1:
+        what = f"{what[:-1]}, {versions} versions each?"
     lines = [what, "This sends " + ' and '.join(w for w, on in (('text', profile), ('image', art)) if on)
              + " requests to your " + ("models." if profile and art else "text model." if profile else "image model.")]
     if profile and edited:

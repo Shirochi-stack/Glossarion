@@ -806,7 +806,7 @@ def test_select_all_takes_cards_not_built_yet_and_regenerates_them_in_one_job(tm
             assert await screen.regenerate_selected(("profile",)) is None and not jobs.specs
             _kind, title, body = ctx.extras["asked"][-1]
             assert title == "Regenerate profiles" and "60 selected characters" in body
-            assert "7 of these profiles are your own text (Person000, Person001" in body and "…" in body
+            assert "7 of these profiles are your own text and will be replaced: Person000, Person001" in body and "…" in body
             ctx.extras["answers"] = [True]
             asked = len(ctx.extras["asked"])
             job_id = await screen.regenerate_selected(("profile", "art"))
@@ -892,6 +892,43 @@ def test_a_second_tap_on_build_pending_does_not_ask_twice_and_expand_stops_only_
             screen._show_expanding("waiting")
             await screen.expand_style_reference()
             assert jobs.stops == ["waiting"] and running != "waiting"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_edits_wait_while_the_characters_job_runs(tmp_path):
+    folder = _long_book(tmp_path)
+
+    async def scenario():
+        screen, ctx, _store, jobs = _chars()._screen(tmp_path, folder)
+        try:
+            await _until(lambda: screen.cards and not screen.refs_loading)
+            ctx.extras["answers"] = [True]
+            screen.select_all()
+            job_id = await screen.regenerate_selected(("art",), 3)
+            assert "3 versions each?" in ctx.extras["asked"][-1][2]
+            # what the job saves meanwhile
+            refs = core.load_references(str(folder))
+            core.set_profile(refs, "Person001", "Written by the job.")
+            core.save_references(str(folder), refs)
+            screen.drafts["Person002"] = "Typed during the job."
+            assert not await screen.save_drafts()
+            screen.flush_profile("Person002")
+            await screen.set_narrator("Person003", True)
+            screen.name_field.value = "New One"
+            assert await screen.add_character() == 0 and screen.name_field.value == "New One"
+            await screen.remove_character("Person004")
+            stored = core.load_references(str(folder))
+            assert core.profile_text(stored, "Person001") == "Written by the job."
+            assert not core.is_narrator(stored, "Person003") and not core.profile_text(stored, "Person002")
+            jobs.finish(job_id, result={"references": {}})
+            await _until(lambda: not screen.drafts)
+            await _until(lambda: core.profile_text(core.load_references(str(folder)), "Person002"))
+            stored = core.load_references(str(folder))
+            assert core.profile_text(stored, "Person002") == "Typed during the job."
+            assert core.profile_text(stored, "Person001") == "Written by the job."
         finally:
             screen.dispose()
 

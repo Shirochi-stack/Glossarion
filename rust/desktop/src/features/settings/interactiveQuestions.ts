@@ -35,12 +35,13 @@ export function buildPendingQuestion(chapters: number): string {
   return `Make the pictures of ${chapters} pending chapter${chapters === 1 ? "" : "s"}?\n\nThis sends text and image requests to your models.`;
 }
 
-/** Title and question of the ticked characters' job; `edited`: those whose profile is your own text. */
-export function regenerateSelectedCharactersQuestion(step: string, count: number, edited: string[] = []): { title: string; message: string } {
+/** Title and question of the ticked characters' job; `edited`: those whose profile is your own text; `versions`: new versions of the art of each. */
+export function regenerateSelectedCharactersQuestion(step: string, count: number, edited: string[] = [], versions = 1): { title: string; message: string } {
   const [profile, art] = [step !== "art", step !== "profile"];
   const who = count === 1 ? "the selected character" : `the ${count} selected characters`;
+  const each = art && versions > 1 ? `, ${versions} versions each?` : "?";
   const lines = [
-    profile && art ? `Write new profiles and draw new art for ${who}?` : profile ? `Write new profiles for ${who}?` : `Draw new art for ${who}?`,
+    profile && art ? `Write new profiles and draw new art for ${who}${each}` : profile ? `Write new profiles for ${who}?` : `Draw new art for ${who}${each}`,
     `This sends ${[profile && "text", art && "image"].filter(Boolean).join(" and ")} requests to your ${profile && art ? "models" : profile ? "text model" : "image model"}.`,
   ];
   if (profile && edited.length) {

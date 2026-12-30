@@ -1627,7 +1627,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   /** Several ticked characters: one question (the number, and how many profiles are your own text), then one job. */
   const askRegenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
     const edited = step === "art" ? [] : editedProfileNames(refsRef.current?.characters ?? [], names);
-    setQuestion({ ...regenerateSelectedCharactersQuestion(step, names.length, edited), onYes: () => runGenerate(names, step, versions) });
+    setQuestion({ ...regenerateSelectedCharactersQuestion(step, names.length, edited, versions), onYes: () => runGenerate(names, step, versions) });
   }, [runGenerate]);
   const onGenerate = useCallback((name: string, step: GenerateStep, versions = 1) => {
     const names = generateNames(name);

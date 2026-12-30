@@ -146,7 +146,7 @@ def test_a_batch_asks_once_before_replacing_your_own_profiles(tmp_path, monkeypa
             count = len(jobs.specs)
             assert await screen.card_generate("Mira", "profile") is None
             assert len(asked) == 1 and len(jobs.specs) == count
-            assert "1 of these profiles is your own text (Mira)" in asked[0][2]
+            assert "1 of these profiles is your own text and will be replaced: Mira" in asked[0][2]
             monkeypatch.setattr(ix, "ask_yes_no", lambda *a, **k: _answer(True))
             assert await screen.card_generate("Mira", "profile")
             assert jobs.specs[-1].params["references"]["names"] == screen.selected_in_order()

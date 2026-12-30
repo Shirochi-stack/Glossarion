@@ -150,20 +150,6 @@ ART_TIP_AGAIN = ("Draw the reference sheets again (one per outfit and accessory 
 PICK_GENDER_TEXTS = ("All genders", "Unknown")   # the Pick characters gender dropdown (desktop PICK_GENDER_TEXTS)
 SELECT_TIP = ("Select this character for Regenerate profiles / Regenerate art above the cards (several requests at "
               "once, by your batch settings)")
-#: Generate references: the question for a choice of steps (``core.GENERATE_REFERENCES_QUESTION`` for both)
-GENERATE_QUESTIONS = {
-    "profile": ("Write the missing character profiles of this book?\n\nThis sends text requests to your text model. "
-                "Your own written profiles are kept, and you can edit the new ones before any picture is drawn."),
-    "art": ("Draw the missing reference pictures of this book?\n\nThis sends image requests to your image model. Your "
-            "own art is kept."),
-}
-#: Regenerate selected: steps -> (title, what is done to the N characters, what is sent)
-REGENERATE_SELECTED = {
-    ("profile",): ("Regenerate profiles", "Write new profiles for", "text requests to your text model"),
-    ("art",): ("Regenerate art", "Draw new reference art for", "image requests to your image model"),
-    ("profile", "art"): ("Regenerate profiles and art", "Write new profiles and draw new reference art for",
-                         "text and image requests to your models"),
-}
 CARD_OPEN_TIP = "Show the profile, the pictures and the other buttons"
 CARD_FOLD_TIP = "Fold this character"
 #: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
@@ -1600,7 +1586,7 @@ class InteractiveImagesScreen(Screen):
             self._render_book()
             return
         if self.folder:
-            self.ctx.spawn(self.load_references())   # the run wrote characters, profiles and pictures
+            self.ctx.spawn(self._load_after_job())   # the run wrote characters, profiles and pictures
         result = dict(getattr(snap, "result", None) or {})
         css = result.get("interactive_css")
         if isinstance(css, dict) and getattr(snap, "id", None) == self.last_css_job:
@@ -2553,6 +2539,8 @@ class InteractiveImagesScreen(Screen):
         """The sheet's Save: the ticked characters become this book's pick (references.json)."""
         if not self._need_book():
             return "The characters are still loading" if self.folder else "Choose a translated book first"
+        if self.watch.active() is not None:
+            return "Interactive Images is running"
         core = _core()
         core.set_picked_characters(self.refs, core.updated_pick(self.glossary_entries, self.character_settings(),
                                                                 self.refs, ticked))
@@ -2561,7 +2549,7 @@ class InteractiveImagesScreen(Screen):
 
     async def clear_pick(self) -> None:
         """↺ Use Max characters again: forget the pick."""
-        if not self._need_book():
+        if not self._need_idle_book():
             return
         _core().set_picked_characters(self.refs, None)
         await self._save_refs()
@@ -2793,20 +2781,11 @@ class InteractiveImagesScreen(Screen):
             if reason is not None:
                 self.ctx.say(reason)
             return None
-        folder, count = self.folder, len(names)
+        folder = self.folder
         await self.save_drafts()   # what is being typed is yours before anything is replaced
-        title, what, sent = REGENERATE_SELECTED[steps]
-        body = f"{what} {count} selected character{'' if count == 1 else 's'}"
-        if "art" in steps and versions > 1:
-            body += f", {versions} versions each"
-        body += f"?\n\nThis sends {sent}."
-        if "art" in steps:
-            body += " The pictures they have now are kept as versions, and your own art stays."
-        edited = _core().edited_profile_names(self.refs, names) if "profile" in steps else []
-        if edited:
-            listed = ", ".join(edited[:5]) + ("…" if len(edited) > 5 else "")
-            body += (f"\n\n{len(edited)} of these profiles {'is' if len(edited) == 1 else 'are'} your own text "
-                     f"({listed}) and will be replaced.")
+        core = _core()
+        edited = core.edited_profile_names(self.refs, names) if "profile" in steps else ()
+        title, body = core.regenerate_selected_question(steps, names, edited, versions)
         if not await ask_yes_no(self.ctx, title, body) or folder != self.folder:
             return None
         if "profile" in steps:
@@ -2978,6 +2957,8 @@ class InteractiveImagesScreen(Screen):
 
     async def save_drafts(self, names: Optional[Sequence[str]] = None) -> bool:
         """Save the pending profile texts of ``names`` (None: every one) now; True when references.json changed."""
+        if self.watch.active() is not None:
+            return False   # the job saves the characters too: the text stays here and is saved when it ends
         pending = self._take_drafts(names)
         if pending is not None:
             await self.ctx.io(_core().save_references, *pending)
@@ -2988,6 +2969,8 @@ class InteractiveImagesScreen(Screen):
     def flush_profiles(self, names: Optional[Sequence[str]] = None) -> None:
         """Save what is being typed without waiting for the pause (a card folds or leaves, the field loses the
         focus, the screen closes, another book is chosen): taken now, so it goes to the book it was typed for."""
+        if names is not None and self.watch.active() is not None:
+            return   # as in save_drafts
         pending = self._take_drafts(names)
         if pending is not None:
             self.ctx.spawn(self._write_refs(*pending))
@@ -3023,7 +3006,8 @@ class InteractiveImagesScreen(Screen):
 
     async def set_narrator(self, name: str, checked: bool) -> None:
         """A card's Narrator box: ``name`` becomes the book's narrator (the other boxes clear), or none."""
-        if not self._need_book():
+        if not self._need_idle_book():
+            self._render_refs()   # the box goes back to the stored value
             return
         if not checked and not _core().is_narrator(self.refs, name):
             return
@@ -3041,7 +3025,7 @@ class InteractiveImagesScreen(Screen):
 
     async def remove_character(self, name: str) -> None:
         """Remove: the character's images and profile (asked first, as the desktop does)."""
-        if not self._need_book():
+        if not self._need_idle_book():
             return
         answer = await ask(self.ctx, "Remove character", f"Remove {name}'s reference images and profile from this book?",
                            [("remove", "Remove", "destructive"), ("cancel", "Cancel", "text")], key="ix-ref-remove")
@@ -3065,7 +3049,7 @@ class InteractiveImagesScreen(Screen):
         folder, note = self.folder, core.own_art_note(self.refs, self.selected_names())
 
         def question(choice: str) -> str:
-            text = GENERATE_QUESTIONS.get(choice, core.GENERATE_REFERENCES_QUESTION)
+            text = core.generate_references_question(choice)
             return text + (f"\n\n{note}" if note and choice != "profile" else "")
 
         def chosen(_e: Any = None) -> None:
@@ -3226,7 +3210,13 @@ class InteractiveImagesScreen(Screen):
         if error and not result:
             self.ctx.say(str(error))
         if self.folder:
-            self.ctx.spawn(self.load_references())
+            self.ctx.spawn(self._load_after_job())
+
+    async def _load_after_job(self) -> None:
+        """What the job wrote, then (after the usual pause) the profiles typed while it ran."""
+        await self.load_references()
+        for name in self.drafts:
+            self.ctx.spawn(self._autosave_after_pause(name, self._next_autosave(name)))
 
     def _need_book(self, *, loaded: bool = True) -> bool:
         """A book is chosen (``loaded``: and its references are read, so a change can be saved)."""
@@ -3234,6 +3224,15 @@ class InteractiveImagesScreen(Screen):
             return True
         self.ctx.say("The characters are still loading" if self.folder else "Choose a translated book first")
         return False
+
+    def _need_idle_book(self) -> bool:
+        """:meth:`_need_book`, and no job of this screen runs: it saves the characters too and would undo the edit."""
+        if not self._need_book():
+            return False
+        if self.watch.active() is not None:
+            self.ctx.say("Interactive Images is running")
+            return False
+        return True
 
     async def _save_refs(self) -> None:
         if self.book_loading:
@@ -3245,7 +3244,7 @@ class InteractiveImagesScreen(Screen):
 
     async def add_character(self) -> int:
         name = " ".join(str(self.name_field.value or "").split())
-        if not name or not self._need_book():
+        if not name or not self._need_idle_book():
             return 0
         added = _core().add_reference_names(self.refs, [name])
         self.name_field.value = ""
@@ -3274,7 +3273,7 @@ class InteractiveImagesScreen(Screen):
         return [getattr(f, "path", None) for f in picked or () if getattr(f, "path", None)]
 
     async def add_images(self, name: Optional[str]) -> list:
-        if not self._need_book():
+        if not self._need_idle_book():
             return []
         return await self.add_image_paths(name, await self.pick_image_paths())
 
@@ -3376,6 +3375,8 @@ class InteractiveImagesScreen(Screen):
         await self._save_refs()
 
     async def remove_style(self, rel: str) -> None:
+        if not self._need_idle_book():
+            return
         self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(thumbs.moving_files, _core().remove_reference_image, self.folder, self.refs, rel)
         await self._save_refs()
@@ -3587,7 +3588,7 @@ class InteractiveImagesScreen(Screen):
     async def pick_generated_style_reference(self) -> Optional[str]:
         """**Generated image** › Choose picture…: one of the Gallery's pictures (the Replace art › From generated
         images… picker, one picture) becomes this book's art style reference (``references.json``)."""
-        if not self._need_book():
+        if not self._need_idle_book():
             return None
         core = _core()
         folder, refs = self.folder, copy.deepcopy(self.refs)
