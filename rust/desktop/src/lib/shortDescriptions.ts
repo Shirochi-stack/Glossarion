@@ -17,11 +17,11 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   async_wait_for_completion: "Waits for the Async Batch job and downloads its results.",
 
   // Models & Thinking: Model & Run
-  chapter_range: "Only these chapters, e.g. 1-50, 100. Empty: all pending chapters.",
+  chapter_range: "E.g. 1-50, 100. Empty: all pending chapters.",
   model_manager_hide_unpolled_models: "Lists only models a provider confirmed in the past 7 days.",
   max_output_tokens: "The longest answer the model may write. Too low cuts chapters off.",
   model: "The provider and model that translate, e.g. authgpt/gpt-5.4.",
-  output_language: "The language to translate into: {target_lang} in the system prompt.",
+  output_language: "The language to translate into.",
   delay: "Seconds to wait after one API call before the next one.",
   delay_max: "The longest wait when the delay is a range such as 5-7.",
   batch_size: "How many chapters are translated at once in Batch Translation.",
@@ -36,7 +36,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   // Models & Thinking: Multipass & Refinement
   partial_b2_entries_per_request: "Most text parts in one Partial B2 request. -1 = automatic.",
   multipass_mode: "Improves the finished translation in a second pass.",
-  multipass_refinement_mode: "What the second pass rewrites: whole chapters or only the flagged parts.",
+  multipass_refinement_mode: "Rewrites whole chapters or only the flagged parts.",
   refinement_full_with_raw_user_prompt: "Extra instructions in the user message. Empty: system prompt only.",
   refinement_full_with_raw_raw_footer: "The text right after the original source in the request.",
   refinement_full_with_raw_raw_header: "The text right before the original source in the request.",
@@ -48,7 +48,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   allow_authgpt_batch_stream_logs: "Shows live output of routes that always stream, in batch mode too.",
   allow_batch_stream_logs: "Shows live output in the log during batch translation too.",
   enable_streaming: "Receives the answer as it is written. Turn off if chapters end too early.",
-  enable_chunk_progress: "A retry continues a split chapter from the parts that are already done.",
+  enable_chunk_progress: "Continues a split chapter from its saved parts. Turning it off deletes them.",
 
   // Models & Thinking: Reasoning
   enable_gpt_thinking: "Lets OpenAI, OpenRouter, NVIDIA NIM and LiteRouter models reason first.",
@@ -74,7 +74,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   save_partial_results: "Saves chapters cut off by a stop and marks them as QA failed.",
   missing_finish_as_prohibited: "An answer without a finish reason is handled as blocked.",
   disable_empty_safety_heuristic: "An empty answer is no longer taken for a safety block.",
-  auto_redaction_words: "Words the AI never sees. They are put back in the reply.",
+  auto_redaction_words: "Hides words from the AI. Not in the glossary.",
 
   // Extraction & Parsing: Engine & Filtering
   glossary_name_check_autofix_level: "1 = surest spelling fixes only, 3 = every close spelling.",
@@ -85,12 +85,12 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   enhanced_single_line_break: "One line break instead of two, for html2text. Fewer empty lines.",
   html2text_escape_snob: "Escapes signs such as ( ) [ ] * so they are not read as formatting.",
   glossary_name_check: "After each chapter, finds glossary names the model spelled differently.",
-  glossary_name_check_mode: "Only list the findings, or fix the sure ones after each chapter.",
-  glossary_name_check_min_chars: "Shorter glossary names are not checked. 0 = every length.",
+  glossary_name_check_mode: "Only list the findings, or also fix the sure ones.",
+  glossary_name_check_min_chars: "Shorter names are not checked. 0 = every length.",
   glossary_name_check_match_numbers: "'Demon Kings' does not count as '72 Demon Kings'.",
   glossary_name_check_plural_exclusion: "A plural counts as the same name, e.g. Wolves for Wolf.",
   glossary_name_check_tense_exclusion: "Another verb form counts as the same name. Can hide real errors.",
-  never_consider_in_between_files_as_special: "Files between the first and last chapter always count as chapters.",
+  never_consider_in_between_files_as_special: "For glossaries: files between the first and last chapter count as chapters.",
   enhanced_preserve_structure: "Keeps headings, bold text and lists in html2text output.",
   remove_excessive_empty_tags_all_models: "Sends at most 2 line breaks in a row. Source files stay unchanged.",
   remove_excessive_empty_tags_on_device: "The on-device model gets at most 2 line breaks in a row.",
@@ -102,10 +102,10 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
 
   // Extraction & Parsing: Merging, Token Fixes, Images
   emergency_glossary_compliance: "Puts the glossary names into the source text before it is sent.",
-  emergency_glossary_compliance_min_chars: "Shorter glossary names are not replaced. 0 = every length.",
+  emergency_glossary_compliance_min_chars: "Shorter names are not replaced. 0 = every length.",
   script_ban_allow_kaomoji: "Emoticons such as (╯°□°）╯ get through the script block.",
   REMOVE_AI_ARTIFACTS: "Removes thinking text, role labels and AI remarks from answers.",
-  script_ban_whitelist_source: "Characters of the source text stay allowed, e.g. for original names.",
+  script_ban_whitelist_source: "Source characters stay allowed, for names. The model may also copy the source.",
   gtool_translate_plugin_code: "Also translates menu words in RPG Maker MV / MZ plugins.",
   output_mode: "What a run makes: text, images, video, audio or a refined text.",
   vision_ocr_batch_size: "Image requests at the same time. -1 or 0 = the normal batch size.",
@@ -116,7 +116,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   glossary_alias_aware_name_matching: "Knows that a given name and a full name are the same person.",
   append_glossary: "Sends the glossary with every request, so names stay the same.",
   glossary_auto_compression: "Sets the compression factor from the output token limit.",
-  glossary_max_backups: "The newest backups kept for each book.",
+  glossary_max_backups: "Backups kept for each book. Older ones are deleted.",
   enable_auto_glossary: "",
   glossary_gender_tracking_bias: "Which rare gender readings are kept instead of ignored.",
   glossary_bypass_min_p_allowlist: "Sends Min-P to every provider, not only to those known to take it.",
@@ -152,7 +152,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   compress_glossary_multipass_exclude_matching: "Leaves out entries whose translated name is already in the output.",
   compress_glossary_precise_matching: "Matches whole words and spelling variants, not any part of a word.",
   glossary_refinement_reopen_on_source_change: "A changed source entry makes its whole entry type refine again.",
-  glossary_description_tracker: "Keeps descriptions that were replaced, for refinement and profiles.",
+  glossary_description_tracker: "Keeps replaced descriptions for refinement and profiles. Uses more tokens.",
   glossary_description_tracker_mode: "The entry types whose earlier descriptions are kept.",
   glossary_description_tracker_max: "Earlier descriptions sent for each entry. -1 = all.",
   glossary_refinement_chunking_mode: "All entry types in one request, or split by type.",
@@ -171,7 +171,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   "qa_scanner_settings.ai_truncation_api_call_delay_max": "The longest wait of a range such as 5-7. -1 = global.",
   "qa_scanner_settings.auto_repair_image_links": "Repairs broken image and link tags before the scan. Edits your files.",
   "qa_scanner_settings.check_glossary_names": "Flags chapters where a glossary name is spelled differently.",
-  "qa_scanner_settings.check_link_targets": "Flags links that are missing, added or have a new address.",
+  "qa_scanner_settings.check_link_targets": "Flags lost, added or changed links. Needs Check source resources on.",
   "qa_scanner_settings.check_quotation_mismatch": "Compares the quotation marks and finds quotes that never close.",
   "qa_scanner_settings.check_missing_images": "Finds pictures, links, tables and graphics lost in translation.",
   "qa_scanner_settings.check_multiple_headers": "Flags a chapter with more headings than its source.",
@@ -205,7 +205,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   "manga_settings.compression.enabled": "Sends manga pages in this format and quality, not in their own.",
   "manga_settings.ocr.preserve_empty_blocks": "Keeps found areas even when no text was read in them.",
   "manga_settings.manual_edit.translate_prompt": "The request of Translate This Text. {language} = the target language.",
-  rapidocr_language: "The model that reads the text. Auto follows the OCR languages.",
+  rapidocr_language: "The reading model, downloaded if needed. Auto follows the OCR languages.",
   "manga_settings.ocr.rtdetr_onnx_variant": "The detector file to use. The INT8 ones are smaller and faster.",
   "manga_settings.ocr.skip_rtdetr_merging": "Areas that overlap stay separate, e.g. parts of a sound effect.",
   "manga_settings.manual_edit.translate_this_text_tokens": "-1 = the manga output token limit.",
@@ -294,7 +294,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   interactive_images_include_gender: "Sends a character's gender only when the glossary is sure of it.",
   interactive_images_reference_auto: "Every run first makes what the selected characters still lack.",
   interactive_images_auto_expand: "Makes a missing profile and sheet before a scene draws that character.",
-  interactive_images_reference_max_characters: "Most characters a run makes profiles and art for. 0 = no limit.",
+  interactive_images_reference_max_characters: "Each costs a text and an image request. 0 = no limit.",
   interactive_images_profile_max_passages: "Paragraphs about a character that its profile is written from.",
   interactive_images_reference_sheets: "One sheet for each outfit in the profile, up to this many.",
   interactive_images_reference_sheets_sent: "Most sheets of one character sent with a chapter picture.",
@@ -308,7 +308,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   video_subtitle_source: "Start from the video's subtitles or from its speech.",
   video_subtitle_source_language: "The language that is spoken, and which subtitle track to use.",
   video_subtitle_style: "Font, colours, outline and position of the subtitles.",
-  video_ocr_model: "The model that reads the picture subtitles.",
+  video_ocr_model: "Local models download on first use.",
   video_ocr_language: "For the Automatic model.",
   video_ocr_use_detector: "A small model (5 MB) finds the lines. Off: cut at empty rows.",
   video_ocr_flatten_to_white: "Easier to read for the OCR.",
@@ -319,25 +319,25 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   // Sampling & Anti-Dup
   bypass_min_p_allowlist: "Sends Min-P to every provider, not only to those known to take it.",
   candidate_count: "Answers asked from Gemini for each request. Keep it at 1.",
-  custom_stop_sequences: "The answer ends when one of these texts appears. Separate with commas.",
+  custom_stop_sequences: "Texts that end the answer, separated by commas.",
   disable_temperature: "Sends no temperature, so the model uses its own default.",
   min_p: "Drops words far less likely than the best one. 0 = off.",
   translation_temperature: "Low stays close to the source, high is freer. 0.2 to 0.4 is faithful.",
   top_k: "Picks only from the K most likely words. 0 = off.",
   top_p: "Picks only from the most likely words. 1.0 = off.",
-  duplicate_detection_mode: "How an answer is compared with recent chapters.",
+  duplicate_detection_mode: "How repeated answers are found.",
   enable_anti_duplicate: "Turns the settings below on, for models that repeat themselves.",
   frequency_penalty: "Avoids words more the more often they were used. 0 = off.",
   presence_penalty: "Avoids every word that was used once. 0 = off.",
   repetition_penalty: "Stops local models from repeating themselves. 1.0 = off.",
-  block_other_scripts: "Keeps Chinese, Korean and other foreign letters out of the answer.",
+  block_other_scripts: "Blocks scripts foreign to the target language. Can harm mixed-language books.",
   bias_common_words: "Makes these words a little less likely.",
   logit_bias_enabled: "Makes the words ticked below less likely. OpenAI models only.",
   bias_repetitive_phrases: "Makes these words a little less likely.",
   logit_bias_strength: "How strongly the ticked words are avoided. Negative = less likely.",
 
   // Network & Debug
-  api_key: "Used when the Translation Keys are off, or as the first fallback.",
+  api_key: "Used without Translation Keys, or as first fallback.",
   use_custom_openai_endpoint: "Sends requests to your own server, e.g. vLLM or LM Studio.",
   override_gemma_for_custom_endpoint: "Runs Gemma on your own server, not through the Gemini API.",
   force_native_anthropic: "For Claude endpoints that use Anthropic's own message format.",
@@ -354,7 +354,7 @@ export const SHORT_DESCRIPTIONS: Record<string, string> = {
   transcription_local_device: "The NVIDIA GPU is several times faster but a larger download.",
   authnd_token_concurrency_auto: "Sets the two AuthND limits below from your CPU cores.",
   connect_timeout: "The longest wait for a connection to the server.",
-  tor_proxy_enabled: "Sends search/opera and ocz/ requests through Tor.",
+  tor_proxy_enabled: "Sends search/opera and ocz/ requests through Tor. Installs Tor if needed.",
   ignore_retry_after: "Retries after its own short waits, not after the provider's.",
   indefinite_rate_limit_retry: "Keeps trying at a rate limit until you stop the job.",
   preserve_asterisk_separator_lines: "A line such as ***** stays text and does not become a rule.",
@@ -387,7 +387,7 @@ export const SHORT_HINTS = {
   key_pools: "Separate keys for each kind of job, with fallback and tests.",
   providers: "Add any OpenAI-compatible server without a new build.",
   context_mode: "What the model is told about the chapters before.",
-  auto_redaction: "The AI gets a placeholder for each of these words, never the word.",
+  auto_redaction: "Words sent to the AI as placeholders. The glossary is not redacted.",
   subtitles: "How videos and audio files are transcribed and translated.",
 } as const;
 
@@ -445,6 +445,9 @@ export const SHORT_PACKAGES: Record<string, string> = {
   torch: "Runs the YOLOv8 bubble detectors for manga.",
   pdfium: "Draws PDF pages as images, for scanned PDFs.",
 };
+
+/** The settings data keeps the entities of PySide6's rich-text tooltips. */
+export const plain = (text: string) => text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
 
 /** True when a description stands under its label as it is. */
 export const fitsOneLine = (text: string) => text.length <= SHORT_MAX && !text.includes("\n");

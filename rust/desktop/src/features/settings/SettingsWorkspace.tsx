@@ -7,7 +7,7 @@ import type { ConfigImportRequest, SettingMeta } from "../../lib/api";
 import { isMacTauri, isTauri, openFile, pickPaths, revealPath } from "../../lib/platform";
 import { describeImportResult, importRequestFor, withKeyFile } from "./configImport";
 import { filterSettings, groupSettings, relativeTime, type FlatSetting } from "../../lib/settings";
-import { SHORT_DESCRIPTIONS, SHORT_HINTS, shortLine } from "../../lib/shortDescriptions";
+import { SHORT_DESCRIPTIONS, SHORT_HINTS, plain, shortLine } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { CloudSharingPanel } from "../tools/CloudSharingPanel";
@@ -259,7 +259,7 @@ function SearchResults({ results }: { results: FlatSetting[] }) {
             <div className="px-5 py-1.5">
               <div className="text-[13px] font-medium tracking-[-0.01em] text-fg">{m.label}</div>
               <div className="mt-0.5 text-[11.5px] font-medium text-accent">{m.categoryTitle} › {m.subtab}</div>
-              {m.tooltip && <div className="mt-0.5 line-clamp-1 text-[12px] text-muted">{shortLine(m.tooltip, SHORT_DESCRIPTIONS[m.key])}</div>}
+              {m.tooltip && <div className="mt-0.5 line-clamp-1 text-[12px] text-muted">{shortLine(plain(m.tooltip), SHORT_DESCRIPTIONS[m.key])}</div>}
             </div>
           </button>
         ))}

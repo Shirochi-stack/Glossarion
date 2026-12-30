@@ -69,6 +69,28 @@ describe("HelpText", () => {
     expect(tip()).toBeNull();
   });
 
+  it("keyboard focus on another icon replaces a tooltip that a click kept open; hovering does not", () => {
+    render(<><HelpText label="Speed" full={FULL} short="How fast it goes." /><HelpText label="Size" full={`${FULL} (size)`} short="How big it is." /></>);
+    fireEvent.click(screen.getByRole("button", { name: "About Speed" }));
+    fireEvent.pointerEnter(screen.getByText("Size"));
+    wait(300);
+    expect(tip()!.textContent).toBe(TIP);
+    fireEvent.focus(screen.getByRole("button", { name: "About Size" }));
+    expect(screen.getAllByRole("tooltip").map((t) => t.textContent)).toEqual([`${TIP} (size)`]);
+  });
+
+  it("takes the larger side and scrolls when neither side of the label has room for all of it", () => {
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ left: 20, top: 400, bottom: 440, width: 100, height: 40 } as DOMRect);
+    render(<HelpText label="Speed" full={FULL} short="How fast it goes." />);
+    fireEvent.click(screen.getByRole("button"));
+    const { top, maxHeight } = tip()!.style;
+    // jsdom's window is 768 px high: more room above (386 px) than below
+    expect([parseFloat(top), parseFloat(maxHeight)]).toEqual([8, 386]);
+    height.mockRestore();
+    rect.mockRestore();
+  });
+
   it("Escape closes the tooltip first, not the dialog under it", () => {
     const onClose = vi.fn();
     render(<Form onClose={onClose} />);
