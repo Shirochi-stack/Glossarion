@@ -2081,6 +2081,15 @@ ART_STEP_DELETE = "Delete sheet"
 ART_STEP_REORDER = "Reorder pictures"
 ART_STEP_RENAME = "Rename sheet"
 ART_STEP_ADD_OWN = "Add own image"
+ART_STEP_CREATE_SHEET = "Create reference sheet"
+#: **Create reference sheet…** on a character's own picture (its menu, the viewer, and after Replace art)
+PICTURE_SHEET_LABEL = "📋 Create reference sheet…"
+PICTURE_SHEET_TIP = "Draw a reference sheet from this picture; it takes the picture's place (◀ Previous brings it back)"
+PICTURE_SHEET_TITLE = "Create reference sheet"
+#: the crop dialog's hint after the question was answered with Yes
+PICTURE_SHEET_CROP_HINT = "Crop the picture first, or keep all of it."
+#: the picture name of a sheet made this way
+PICTURE_SHEET_NAME = "Reference sheet"
 #: the longest picture name kept
 MAX_PICTURE_NAME = 120
 
@@ -2157,6 +2166,44 @@ def replace_picture(refs, name, old, new):
     names = refs.get(PICTURE_NAMES_KEY) or {}
     if old in names:
         names[new] = names.pop(old)
+
+
+def place_picture_sheets(output_dir, refs, name, sheets, now=None):
+    """**Create reference sheet** on pictures of ``name``: each drawn sheet (``sheets``: ``[(picture, data, ext)]``)
+    takes its picture's place on the card, all of them as one art version (◀ Previous brings the pictures back). A
+    sheet is the character's own picture, not one Glossarion redraws, and is named :data:`PICTURE_SHEET_NAME`. A
+    picture that is no longer on the card (removed, or another version was picked): its sheet is filed as a version at
+    the end, not the current one. Returns ``[(sheet's relative path, took the picture's place)]`` in order (``refs``
+    mutated; the caller saves)."""
+    key = _char_key(refs, name)
+    placed = {}
+
+    def place():
+        for rel, data, ext in sheets:
+            paths = (refs.get('characters') or {}).get(key) or []
+            if rel not in paths or rel in placed:
+                continue
+            shown = [p for p, _drawn in character_pictures(refs, key)]
+            index = paths.index(rel)
+            new = add_reference_image(output_dir, refs, None, key, data=data, ext='.' + str(ext).lstrip('.'))
+            paths.insert(index, paths.pop())
+            retire_picture(output_dir, refs, rel, key)
+            set_picture_order(refs, key, [new if p == rel else p for p in shown])
+            rename_picture(refs, new, PICTURE_SHEET_NAME)
+            placed[rel] = new
+    art_change(output_dir, refs, key, ART_STEP_CREATE_SHEET, place, now)
+    apart = {'characters': {}}
+    out = []
+    for rel, data, ext in sheets:
+        if rel in placed:
+            out.append((placed[rel], True))
+            continue
+        new = add_reference_image(output_dir, apart, None, key, data=data, ext='.' + str(ext).lstrip('.'))
+        rename_picture(apart, new, PICTURE_SHEET_NAME)
+        out.append((new, False))
+    if apart['characters']:
+        add_art_version(output_dir, refs, key, art_state(apart, key), ART_STEP_CREATE_SHEET, now)
+    return out
 
 
 def can_move_picture(refs, name, rel, delta):
@@ -2728,6 +2775,40 @@ def picture_state(refs, name, rel, busy=''):
             'choices': sheet_parent_choices(refs, name, rel) if drawn else [],
             'can_left': can_move_picture(refs, name, rel, -1), 'can_right': can_move_picture(refs, name, rel, 1),
             'label': picture_display_label(refs, rel), 'name': picture_name(refs, rel), 'busy': busy or ''}
+
+
+def picture_sheet_tooltip(state):
+    """The **Create reference sheet…** tooltip of a :func:`picture_state` (offered for your own pictures: not
+    ``state['drawn']``; off while ``state['busy']``)."""
+    return state['busy'] or PICTURE_SHEET_TIP
+
+
+def picture_sheet_question(name, count=1):
+    """The question before ``count`` of ``name``'s pictures become reference sheets (:data:`PICTURE_SHEET_TITLE`)."""
+    if count == 1:
+        return (f"Create a reference sheet from this picture of {name}?\n\nThis sends 1 image request to your image "
+                f"model. The sheet replaces the picture; {PREVIOUS_VERSION_LABEL} brings it back.")
+    return (f"Create a reference sheet from each of these {count} pictures of {name}?\n\nThis sends {count} image "
+            f"requests to your image model. The sheets replace the pictures; {PREVIOUS_VERSION_LABEL} brings them back.")
+
+
+def picture_sheet_note(images, failed=0, stopped=False, error='', as_version=0):
+    """The status line after the job (``interactive_images_runner.create_picture_sheets``; the numbers of its result,
+    ``error``: why nothing was drawn or the first failure)."""
+    parts = []
+    if images - as_version > 0:
+        parts.append(f"✅ {images - as_version} reference sheet(s) created; {PREVIOUS_VERSION_LABEL} brings the "
+                     "old art back.")
+    if as_version:
+        parts.append(f"{as_version} reference sheet(s) kept as another version: the picture is no longer on the card.")
+    if failed or (error and not stopped):
+        reason = f": {error.rstrip('.')}" if error else ''
+        parts.append(f"{failed} reference sheets were not created{reason}. Their pictures are unchanged." if failed > 1
+                     else f"The reference sheet was not created{reason}. The picture is unchanged.")
+    elif stopped:
+        parts.append("Stopped; the pictures without a sheet are unchanged." if images else
+                     "Stopped; the picture is unchanged.")
+    return ' '.join(parts)
 
 
 def picture_noun(state):
@@ -4153,12 +4234,15 @@ def upgrade_sheet_outfit_bare(text):
 #: 2026-12-20: the ``style_reference`` placeholder text's old default (draw in exactly this picture's style, which
 #: made the model copy the reference sheet's character) becomes the art-style-only one
 STYLE_REFERENCE_ART_ONLY_MIGRATION = 'style_reference_art_only'
+#: 2026-12-31: the art-style-only default ("like this picture's character only where the description matches") becomes
+#: the one that reuses none of the picture's characters
+STYLE_REFERENCE_NO_REUSE_MIGRATION = 'style_reference_no_reuse'
 
 
 def upgrade_style_reference_text(text):
-    """A stored ``style_reference`` text that is exactly the old default becomes the new default; an edited text
+    """A stored ``style_reference`` text that is exactly an old default becomes the new default; an edited text
     stays."""
-    return _STYLE_REFERENCE_TEXT if text == OLD_STYLE_REFERENCE_TEXT else text
+    return _STYLE_REFERENCE_TEXT if text in (OLD_STYLE_REFERENCE_TEXT, ART_ONLY_STYLE_REFERENCE_TEXT) else text
 
 
 #: 2026-12-31: the ``expand_style_reference`` default that said nothing about the layout (the model framed one character
@@ -4172,14 +4256,19 @@ def _placeholder_text_migrations():
              ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
             (SHEET_ATTACHED_PICTURES_MIGRATION, 'sheet_outfit_bare', ART_STYLE_SHEET_OUTFIT_BARE_TEXT,
              _SHEET_OUTFIT_BARE_TEXT),
-            (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT, _STYLE_REFERENCE_TEXT),
+            (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT,
+             ART_ONLY_STYLE_REFERENCE_TEXT),
+            (STYLE_REFERENCE_NO_REUSE_MIGRATION, 'style_reference', ART_ONLY_STYLE_REFERENCE_TEXT,
+             _STYLE_REFERENCE_TEXT),
             (EXPAND_STYLE_NO_CENTER_MIGRATION, 'expand_style_reference', OLD_EXPAND_STYLE_TEXT, _EXPAND_STYLE_TEXT)]
 
 
 def migrate_placeholder_texts(config):
     """The one-time placeholder text migrations (:data:`SHEET_ACCESSORIES_MIGRATION`,
     :data:`SHEET_ATTACHED_PICTURES_MIGRATION`, :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`,
-    :data:`EXPAND_STYLE_NO_CENTER_MIGRATION`): a stored text equal to the old default is replaced by the new default, then the migration is marked done (a later copy of the old text, typed by you, stays). Idempotent.
+    :data:`STYLE_REFERENCE_NO_REUSE_MIGRATION`, :data:`EXPAND_STYLE_NO_CENTER_MIGRATION`): a stored text equal to the
+    old default is replaced by the new default, then the migration is marked done (a later copy of the old text, typed
+    by you, stays). Idempotent.
     Returns True when a stored text changed."""
     if not isinstance(config, dict):
         return False
@@ -4444,11 +4533,13 @@ ART_STYLE_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this ch
                                     'art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.')
 #: the ``sheet_outfit_bare`` default before 2026-12-18 (:data:`SHEET_ACCESSORIES_MIGRATION` replaces a stored copy)
 OLD_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
-# owner-approved wording (2026-12-20): the art-style picture is for the style only; the character is drawn as
-# described and copies the picture's character only where the description matches it
-_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and colours), "
-                         "not its character: draw the character as described, like this picture's character only "
-                         "where the description matches")
+# owner-approved wording (2026-12-31): the art-style picture is for the style only; none of its characters is drawn again
+_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and colours). "
+                         "Do not reuse any of its characters: draw the character as described")
+#: the ``style_reference`` default before 2026-12-31 (:data:`STYLE_REFERENCE_NO_REUSE_MIGRATION` replaces a stored copy)
+ART_ONLY_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and "
+                                 "colours), not its character: draw the character as described, like this picture's "
+                                 "character only where the description matches")
 # owner-approved wording (2026-12-31)
 _EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same art style as the attached art style "
                       "reference, excluding the characters seen in the reference. Show all the characters at the same "

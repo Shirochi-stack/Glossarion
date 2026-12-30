@@ -54,7 +54,7 @@ def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     assert core.settings_from_config({'interactive_images_profile_prompt': old}).profile_prompt == \
         prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
-    assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
+    assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described"
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 749   # 722 + the "This sheet" line (27)
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith(
         'Appearance: {character_profile}\nThis sheet: {sheet_outfit}\n{reference_list}')
@@ -296,7 +296,7 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
     assert text == ("Art style: Anime illustration\nCharacter reference sheet of Mira: the same "
                     "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
-                    "Appearance: Tall.\nImage 1: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches\nImage 2: Hana")
+                    "Appearance: Tall.\nImage 1: art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
 
@@ -579,7 +579,7 @@ def test_the_reference_art_request_attaches_the_users_style_and_other_characters
     expected = core.reference_request_text(core.settings_from_config(CONFIG), 'Hana', 'Hana', '', [
         (None, 'x'), ('Mira', 'x'), ('Tomas', 'x')])
     assert hana[0]['text'] == expected
-    assert expected.endswith('Image 1: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture\'s character only where the description matches\nImage 2: Mira\nImage 3: Tomas')
+    assert expected.endswith('Image 1: art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described\nImage 2: Mira\nImage 3: Tomas')
     assert all(p['image_url']['url'].startswith('data:image/png;base64,') for p in hana[1:])
     import base64
     sent = [base64.b64decode(p['image_url']['url'].split(',', 1)[1]) for p in hana[1:]]
@@ -595,7 +595,7 @@ def test_the_reference_art_images_stop_at_the_reference_limit_and_none_means_the
     fleet = Fleet()
     _build(book, fleet, config=dict(CONFIG, interactive_images_max_references=2), names=['Hana'], steps=('art',))
     (content,) = _art_content(fleet)
-    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture\'s character only where the description matches\nImage 2: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture\'s character only where the description matches')
+    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described\nImage 2: art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described')
     # no user images at all: one text part, no reference lines (the request the old default sent)
     plain_book = book.parent / 'plain'
     plain_book.mkdir()

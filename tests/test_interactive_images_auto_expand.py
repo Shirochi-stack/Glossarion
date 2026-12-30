@@ -568,11 +568,14 @@ def test_the_first_passs_object_sheet_default_migrates_and_an_edited_text_stays(
     assert core.upgrade_old_object_reference_prompt(new) == new and core.upgrade_old_object_reference_prompt(old) == new
 
 
-def test_the_style_reference_text_is_for_the_art_style_only_and_the_old_default_migrates():
+def test_the_style_reference_text_reuses_no_character_and_the_old_defaults_migrate():
     new = core.placeholder_default('style_reference')
-    assert new == ("art style reference: use only its art style (line weight, eye style, shading and colours), not its "
-                   "character: draw the character as described, like this picture's character only where the "
-                   "description matches")
+    assert new == ("art style reference: use only its art style (line weight, eye style, shading and colours). Do not "
+                   "reuse any of its characters: draw the character as described")
+    art_only = core.ART_ONLY_STYLE_REFERENCE_TEXT
+    assert art_only == ("art style reference: use only its art style (line weight, eye style, shading and colours), not "
+                        "its character: draw the character as described, like this picture's character only where the "
+                        "description matches")
     old = core.OLD_STYLE_REFERENCE_TEXT
     assert old == ("art style reference: draw in exactly this picture's art style, with the same line weight, eye style, "
                    "shading and colours")
@@ -592,6 +595,15 @@ def test_the_style_reference_text_is_for_the_art_style_only_and_the_old_default_
                core.PLACEHOLDER_TEXTS_KEY: {'style_reference': old}}
     assert core.migrate_placeholder_texts(earlier) is True
     assert earlier[core.PLACEHOLDER_TEXTS_KEY]['style_reference'] == new
+    # the second old default: replaced once, also where the first migration was done long ago
+    later = {core.PROMPT_MIGRATIONS_KEY: [core.STYLE_REFERENCE_ART_ONLY_MIGRATION],
+             core.PLACEHOLDER_TEXTS_KEY: {'style_reference': art_only}}
+    assert core.placeholder_text(later, 'style_reference') == new
+    assert core.migrate_placeholder_texts(later) is True and core.placeholder_text(later, 'style_reference') == new
+    assert core.STYLE_REFERENCE_NO_REUSE_MIGRATION == 'style_reference_no_reuse' in later[core.PROMPT_MIGRATIONS_KEY]
+    later[core.PLACEHOLDER_TEXTS_KEY] = {'style_reference': art_only}
+    assert core.migrate_placeholder_texts(later) is False and core.placeholder_text(later, 'style_reference') == art_only
+    assert [core.upgrade_style_reference_text(t) for t in (old, art_only, new, 'mine')] == [new, new, new, 'mine']
 
 
 # ---------------------------------------------------------------------------------------------
