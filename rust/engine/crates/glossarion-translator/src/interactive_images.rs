@@ -391,7 +391,7 @@ pub fn upgrade_old_art_style(text: String) -> String {
 }
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
-const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 16] = [
     ("character_gender", "{name} ({gender})"),
     ("gender_male", "male"),
     ("gender_female", "female"),
@@ -405,6 +405,7 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
         "You may also pick scenery or establishing moments with no characters in them: leave the characters list empty for those.",
     ),
     ("style_reference", STYLE_REFERENCE_TEXT),
+    (EXPAND_STYLE_PLACEHOLDER, EXPAND_STYLE_TEXT),
     ("reference_line", DEFAULT_REFERENCE_LINE),
     ("glossary_entry_line", "{name}: {description}"),
     ("gender_line", "Gender: {gender}"),
@@ -417,6 +418,9 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 15] = [
     ("sheet_outfit_with", "{outfit}, wearing {accessories}."),
 ];
 
+/// The placeholder text that is the whole request of Expand Art style reference (PySide6 `_EXPAND_STYLE_TEXT`).
+pub const EXPAND_STYLE_PLACEHOLDER: &str = "expand_style_reference";
+pub const EXPAND_STYLE_TEXT: &str = "Create 1 image with over 8 unique characters in the same art style as the attached art style reference, excluding the characters seen in the reference.";
 /// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18 and 2026-12-21).
 pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
 /// The `sheet_outfit_bare` default of 2026-12-18 ([`SHEET_ATTACHED_PICTURES_MIGRATION`] replaces a stored copy).
@@ -471,6 +475,9 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
             "image_subjects_backgrounds" => "{image_subjects} in the planner prompt when Image subjects is Backgrounds.",
             "image_subjects_both" => "{image_subjects} in the planner prompt when Image subjects is Both.",
             "style_reference" => "{name} in a reference line for an art-style image (a character image uses the character's name).",
+            EXPAND_STYLE_PLACEHOLDER => {
+                "The whole request of Expand Art style reference, sent with the selected art style picture."
+            }
             "reference_line" => concat!(
                 "One line of {reference_list} in the image prompt per attached reference image. ",
                 "Tokens: {n} (1, 2, ...), {name}."
@@ -696,6 +703,10 @@ pub struct Settings {
     pub style_reference: String,
     /// The "Your own image" file.
     pub style_reference_path: String,
+    /// The picture Expand Art style reference drew ([`STYLE_REFERENCE_EXPANDED`]).
+    pub style_reference_expanded_path: String,
+    /// The ✂ Crop… of each art style picture ([`style_reference_crop`]).
+    pub style_reference_crops: Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -1167,6 +1178,8 @@ impl Settings {
             tts: boolean("interactive_images_tts", false),
             style_reference: coerce_style_reference(get("interactive_images_style_reference").map(py_str).as_deref().unwrap_or("")),
             style_reference_path: get("interactive_images_style_reference_path").map(py_str).unwrap_or_default().trim().to_string(),
+            style_reference_expanded_path: get(STYLE_REFERENCE_EXPANDED_PATH_KEY).map(py_str).unwrap_or_default().trim().to_string(),
+            style_reference_crops: get(STYLE_REFERENCE_CROPS_KEY).and_then(Value::as_object).cloned().unwrap_or_default(),
         }
     }
 
@@ -5091,13 +5104,29 @@ pub(crate) fn lookup<'a, T>(list: &'a [(String, T)], name: &str) -> Option<usize
     })
 }
 
+/// Held while references.json is read, changed and written: a job's result and an edit made on the page meanwhile
+/// both stay. Never held over an await.
+pub fn references_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl References {
     pub fn load(output_dir: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(references_path(output_dir)) else {
-            return Self::default();
-        };
+        Self::read(output_dir).unwrap_or_default()
+    }
+
+    /// Take over what the page stored since this copy was read (nothing when the file cannot be read).
+    fn reload(&mut self, output_dir: &Path) {
+        if let Some(stored) = Self::read(output_dir) {
+            *self = stored;
+        }
+    }
+
+    fn read(output_dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(references_path(output_dir)).ok()?;
         let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&text) else {
-            return Self::default();
+            return None;
         };
         let mut refs = Self::default();
         if let Some(Value::Object(chars)) = data.get("characters") {
@@ -5175,7 +5204,7 @@ impl References {
         }
         crate::interactive_images_art::load_picture_tools(&data, &mut refs);
         refs.extra = data.into_iter().filter(|(k, _)| !REFERENCES_KEYS.contains(&k.as_str())).collect();
-        refs
+        Some(refs)
     }
 
     /// The book's narrator (the character "I" is in a first-person novel), or None (PySide6
@@ -5845,11 +5874,14 @@ pub const STYLE_REFERENCE_CUSTOM: &str = "custom";
 pub const STYLE_REFERENCE_BOOK: &str = "book";
 /// "Generated image": one of the pictures Interactive Images made for the book (per book, `style_generated`).
 pub const STYLE_REFERENCE_GENERATED: &str = "generated";
+/// The picture Expand Art style reference drew ([`STYLE_REFERENCE_EXPANDED_PATH_KEY`]; listed once there is one).
+pub const STYLE_REFERENCE_EXPANDED: &str = "expanded";
+pub const STYLE_REFERENCE_EXPANDED_PATH_KEY: &str = "interactive_images_style_reference_expanded_path";
 /// The Generated image thumbnail's text when the book has none.
 pub const STYLE_GENERATED_NONE: &str = "This book has no generated images";
 pub const STYLE_REFERENCE_DEFAULT: &str = "halgakos_human";
 /// `(stored value, label)`: the dropdown of every app.
-pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 7] = [
+pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 8] = [
     (STYLE_REFERENCE_NONE, "None"),
     ("halgakos_human", "Halgakos (human)"),
     ("halgakos_features", "Halgakos (full features)"),
@@ -5857,7 +5889,25 @@ pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 7] = [
     (STYLE_REFERENCE_BOOK, "Book's own image"),
     (STYLE_REFERENCE_GENERATED, "Generated image"),
     (STYLE_REFERENCE_CUSTOM, "Your own image"),
+    (STYLE_REFERENCE_EXPANDED, "Expanded reference"),
 ];
+
+/// `style_reference_options`: the dropdown's rows, Expanded reference only once one was drawn.
+pub fn style_reference_options(s: &Settings) -> Vec<(&'static str, &'static str)> {
+    STYLE_REFERENCE_OPTIONS
+        .into_iter()
+        .filter(|(value, _)| *value != STYLE_REFERENCE_EXPANDED || !s.style_reference_expanded_path.is_empty())
+        .collect()
+}
+
+/// `set_expanded_style_reference`: the settings that make the picture at `path` the art style (the other choices keep
+/// theirs).
+pub fn expanded_style_settings(path: &str) -> Map<String, Value> {
+    let mut updates = Map::new();
+    updates.insert(STYLE_REFERENCE_EXPANDED_PATH_KEY.into(), json!(path));
+    updates.insert(STYLE_REFERENCE_KEY.into(), json!(STYLE_REFERENCE_EXPANDED));
+    updates
+}
 pub const STYLE_REFERENCE_HINT: &str = "Attached as the art style to every character reference-sheet request, so the drawn characters follow its look. A book's own art-style images (below) take its place; it counts against the image model's reference limit.";
 /// The output folder's subfolder where extraction saves the source book's pictures.
 pub const BOOK_IMAGES_SUBFOLDER: &str = "images";
@@ -5894,11 +5944,15 @@ pub fn builtin_style_reference(value: &str) -> Option<(&'static str, &'static [u
     STYLE_REFERENCE_BUILTINS.iter().find(|(s, _, _)| *s == v).map(|(_, f, b)| (*f, *b))
 }
 
+fn builtin_style_folder() -> PathBuf {
+    std::env::temp_dir().join("glossarion_art_style_refs")
+}
+
 /// `builtin_style_reference_path`: the built-in picture as a file (written once into the system
 /// temp folder: request code attaches pictures by path).
 pub fn builtin_style_reference_path(value: &str) -> Option<PathBuf> {
     let (file, bytes) = builtin_style_reference(value)?;
-    let folder = std::env::temp_dir().join("glossarion_art_style_refs");
+    let folder = builtin_style_folder();
     let path = folder.join(file);
     let current = std::fs::metadata(&path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
     if !current {
@@ -6049,9 +6103,194 @@ pub fn style_generated_rel(output_dir: &Path, path: &Path) -> String {
     path.strip_prefix(output_dir).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
-/// `style_reference_file`: the Art style reference picture to attach, or None (None chosen, or the
-/// file is missing / not an image: a moved own image is skipped, never an error).
+/// The crops of the Art style reference pictures: [`style_reference_crop_key`] -> `{"box": [l, t, r, b], "bytes": n}`.
+pub const STYLE_REFERENCE_CROPS_KEY: &str = "interactive_images_style_reference_crops";
+const MAX_STYLE_REFERENCE_CROPS: usize = 100;
+
+/// `(left, top, right, bottom)` as fractions of the upright picture.
+pub type CropBox = [f64; 4];
+
+/// The name a crop of `path` is stored under: a built-in picture's file name, else the absolute path with forward
+/// slashes.
+pub fn style_reference_crop_key(path: &Path) -> String {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if full.parent() == Some(builtin_style_folder().as_path()) {
+        return format!("builtin:{}", full.file_name().unwrap_or_default().to_string_lossy());
+    }
+    full.to_string_lossy().replace('\\', "/")
+}
+
+/// A crop box, or None when it is no crop (the whole picture, or not a usable box).
+pub fn coerce_crop_box(value: &Value) -> Option<CropBox> {
+    let numbers: Vec<f64> = value.as_array()?.iter().map(|v| v.as_f64().map(|f| f.clamp(0.0, 1.0))).collect::<Option<_>>()?;
+    let [left, top, right, bottom] = <[f64; 4]>::try_from(numbers).ok()?;
+    if !(right - left > 0.005 && bottom - top > 0.005) {
+        return None;
+    }
+    if left <= 0.001 && top <= 0.001 && right >= 0.999 && bottom >= 0.999 {
+        return None;
+    }
+    Some([left, top, right, bottom].map(|v| (v * 1e5).round() / 1e5))
+}
+
+/// The crop stored for the picture `path`; a replaced file (another size on disk) has none.
+pub fn style_reference_crop(crops: &Map<String, Value>, path: &Path) -> Option<CropBox> {
+    let entry = crops.get(&style_reference_crop_key(path))?;
+    if entry.get("bytes").and_then(Value::as_u64)? != std::fs::metadata(path).ok()?.len() {
+        return None;
+    }
+    coerce_crop_box(entry.get("box")?)
+}
+
+/// `crops` with `crop` stored for `path` (None or the whole picture: its crop is removed). Over the limit the crops of
+/// files that are gone or were replaced go first.
+pub fn with_style_reference_crop(crops: &Map<String, Value>, path: &Path, crop: Option<&Value>) -> Result<Map<String, Value>> {
+    let mut crops = crops.clone();
+    let key = style_reference_crop_key(path);
+    crops.remove(&key);
+    if let Some(found) = crop.and_then(coerce_crop_box) {
+        let bytes = std::fs::metadata(path)?.len();
+        let over = (crops.len() + 1).saturating_sub(MAX_STYLE_REFERENCE_CROPS);
+        if over > 0 {
+            let live = |k: &str| k.starts_with("builtin:") || style_reference_crop(&crops, Path::new(k)).is_some();
+            let mut old: Vec<(bool, String)> = crops.keys().map(|k| (live(k), k.clone())).collect();
+            old.sort();
+            for (_, k) in old.into_iter().take(over) {
+                crops.remove(&k);
+            }
+        }
+        crops.insert(key, json!({"box": found, "bytes": bytes}));
+    }
+    Ok(crops)
+}
+
+/// The width and height of a picture as it shows (its EXIF orientation applied), from its header.
+pub fn picture_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::{metadata::Orientation as O, ImageDecoder};
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH));
+    Some(if turned { (height, width) } else { (width, height) })
+}
+
+/// The picture at `path`, upright (its EXIF orientation applied).
+pub fn open_upright(path: &Path) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
+/// `path` cut to `crop`, upright.
+pub fn crop_picture(path: &Path, crop: CropBox) -> Result<image::DynamicImage> {
+    let picture = open_upright(path)?;
+    let (width, height) = (picture.width(), picture.height());
+    let at = |fraction: f64, size: u32| (fraction * f64::from(size)).round() as u32;
+    let (left, top) = (at(crop[0], width).min(width - 1), at(crop[1], height).min(height - 1));
+    let (right, bottom) = (at(crop[2], width).max(left + 1), at(crop[3], height).max(top + 1));
+    Ok(picture.crop_imm(left, top, right - left, bottom - top))
+}
+
+/// The file to send for the picture `path` cropped to `crop`: a PNG in the temporary folder (the picture itself is never
+/// changed); `path` itself when it cannot be made.
+pub fn cropped_style_reference(path: &Path, crop: CropBox) -> PathBuf {
+    let make = || -> Result<PathBuf> {
+        let digest = Sha256::digest(format!("{}|{}|{crop:?}", path.display(), file_stamp(path)).as_bytes());
+        let folder = std::env::temp_dir().join("glossarion_style_crops");
+        let target = folder.join(format!("{}.png", &format!("{digest:x}")[..32]));
+        if !target.is_file() {
+            std::fs::create_dir_all(&folder)?;
+            write_bytes_atomic(&target, &encode_picture(&crop_picture(path, crop)?, image::ImageFormat::Png)?)?;
+        }
+        Ok(target)
+    };
+    make().unwrap_or_else(|e| {
+        tracing::warn!("Interactive Images: the art style crop could not be made, the whole picture is used: {e}");
+        path.to_path_buf()
+    })
+}
+
+/// `<file size>-<change time>` of a file ('' when it cannot be read): one state of it.
+pub fn file_stamp(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{changed}", meta.len())
+}
+
+fn encode_picture(picture: &image::DynamicImage, format: image::ImageFormat) -> Result<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut out, format)?;
+    Ok(out.into_inner())
+}
+
+/// A copy of the picture `path` at most `edge` pixels on its long side (JPEG, PNG with transparency), kept in the
+/// temporary folder by path, size and change time; None when the picture is that small already or cannot be read.
+pub fn picture_thumbnail(path: &Path, edge: u32) -> Option<PathBuf> {
+    let digest = Sha256::digest(format!("{}|{}|{edge}", path.display(), file_stamp(path)).as_bytes());
+    let folder = std::env::temp_dir().join(THUMBNAILS_FOLDER);
+    let stem = format!("{digest:x}")[..32].to_string();
+    let named = |ext: &str| folder.join(format!("{stem}.{ext}"));
+    if let Some(done) = [named("jpg"), named("png")].into_iter().find(|p| p.is_file()) {
+        return Some(done);
+    }
+    let (width, height) = picture_dimensions(path)?; // by its content: a JPEG may be named .png
+    if width.max(height) <= edge {
+        return None;
+    }
+    let small = open_upright(path).ok()?.thumbnail(edge, edge);
+    let (target, data) = if small.color().has_alpha() && small.to_rgba8().pixels().any(|p| p[3] < 255) {
+        (named("png"), encode_picture(&small, image::ImageFormat::Png).ok()?)
+    } else {
+        let rgb = small.to_rgb8();
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86).encode_image(&rgb).ok()?;
+        (named("jpg"), out)
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    // two requests for one picture at once each write their own part file
+    let part = folder.join(format!("{stem}.{}.part", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&part, data).ok()?;
+    if std::fs::rename(&part, &target).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    target.is_file().then_some(target)
+}
+
+const THUMBNAILS_FOLDER: &str = "glossarion_picture_thumbnails";
+
+/// Removes the thumbnails not made again for 30 days (once per start).
+pub fn prune_thumbnails() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let old = std::time::Duration::from_secs(30 * 24 * 3600);
+        for entry in std::fs::read_dir(std::env::temp_dir().join(THUMBNAILS_FOLDER)).into_iter().flatten().flatten() {
+            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > old) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+/// `style_reference_file`: the Art style reference picture to attach (its cropped copy when it has a crop), or None
+/// (None chosen, or the file is missing / not an image: a moved own image is skipped, never an error).
 pub fn style_reference_file(
+    s: &Settings,
+    output_dir: Option<&Path>,
+    refs: &References,
+    source_epub: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = style_reference_original(s, output_dir, refs, source_epub)?;
+    match style_reference_crop(&s.style_reference_crops, &path) {
+        Some(crop) => Some(cropped_style_reference(&path, crop)),
+        None => Some(path),
+    }
+}
+
+/// The Art style reference picture itself, without its crop.
+pub fn style_reference_original(
     s: &Settings,
     output_dir: Option<&Path>,
     refs: &References,
@@ -6061,6 +6300,10 @@ pub fn style_reference_file(
         STYLE_REFERENCE_CUSTOM => {
             let own = s.style_reference_path.trim();
             (!own.is_empty()).then(|| PathBuf::from(own))
+        }
+        STYLE_REFERENCE_EXPANDED => {
+            let expanded = s.style_reference_expanded_path.as_str();
+            (!expanded.is_empty()).then(|| PathBuf::from(expanded))
         }
         STYLE_REFERENCE_BOOK => output_dir.and_then(|o| book_style_image(o, refs, source_epub)),
         STYLE_REFERENCE_GENERATED => output_dir.and_then(|o| generated_style_image(o, refs)),
@@ -6921,6 +7164,219 @@ pub async fn fix_picture(
     Ok(result)
 }
 
+/// The ratio of the expanded art style picture (over 8 characters side by side).
+pub const EXPANDED_STYLE_RATIO: &str = "16:9";
+
+/// **✨ Expand Art style reference** (PySide6 `expand_style_reference`): one request draws a new picture (the
+/// [`EXPAND_STYLE_PLACEHOLDER`] text) in the style of the selected art style picture (its crop included), kept as
+/// `references/art_style_expanded_<n>` of the book. Nothing is replaced and the settings are not changed: the caller
+/// stores [`expanded_style_settings`] of the result's `expanded`. A failure ends the job with its reason.
+pub async fn expand_style_reference(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let out_dir = std::path::absolute(&env.book.output_folder)?;
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let source = PathBuf::from(&env.book.source_path);
+    let picture = style_reference_file(&s, Some(&out_dir), &References::load(&out_dir), Some(&source));
+    let prompt = s.placeholder_text(EXPAND_STYLE_PLACEHOLDER).trim().to_string();
+    let text_model = text_model_for(&cfg_map, &s);
+    let model = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model).0;
+    let error = if picture.is_none() {
+        "the selected art style reference has no picture"
+    } else if prompt.is_empty() {
+        "the expand_style_reference placeholder text is empty"
+    } else if model.is_empty() {
+        "no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model"
+    } else {
+        ""
+    };
+    let Some(picture) = picture.filter(|_| error.is_empty()) else {
+        log("error", format!("❌ Interactive Images: {error}"));
+        return Err(anyhow!(error));
+    };
+    on_progress(0, 1, 0);
+    log("info", format!("✨ Interactive Images: expanding the art style reference {}", style_reference_label(&s.style_reference)));
+    let mut result = RunResult::default();
+    let folder = interactive_dir(&out_dir);
+    let draw = async {
+        let job = ImageJob {
+            prompt,
+            images: vec![(mime_for(&picture).to_string(), std::fs::read(&picture)?)],
+            aspect: EXPANDED_STYLE_RATIO.into(),
+        };
+        let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+        let pacing = PicturePacing {
+            delay: crate::dispatch::global_delay_range(env.config),
+            slots: None,
+            cancel: env.cancel,
+            bus: env.bus,
+            job_id: env.job_id,
+            book_id: &env.book.id,
+        };
+        let (data, ext) = pacing
+            .run(generate_image(
+                env.config, env.providers, KeyContext::Inpainter, &model, "", &job, &s.resolution, temperature, &folder,
+                env.cancel, None, "", EXPAND_STYLE_PLACEHOLDER,
+            ))
+            .await?;
+        let references = folder.join("references");
+        std::fs::create_dir_all(&references)?;
+        let used: HashSet<String> = std::fs::read_dir(&references)?
+            .flatten()
+            .filter_map(|f| f.path().file_stem().map(|n| n.to_string_lossy().to_lowercase()))
+            .collect();
+        let number = (1..).find(|n| !used.contains(&format!("art_style_expanded_{n}"))).unwrap_or(1);
+        let path = references.join(format!("art_style_expanded_{number}.{ext}"));
+        write_bytes_atomic(&path, &data)?;
+        Ok::<_, anyhow::Error>(path.to_string_lossy().into_owned())
+    };
+    match draw.await {
+        Ok(path) => {
+            log("info", format!("✅ Interactive Images: expanded art style reference saved as {path}"));
+            result.expanded = path;
+            result.images = 1;
+            on_progress(1, 1, 0);
+        }
+        // a request Stop cancelled is the stop, not a failure
+        Err(_) if env.cancel.is_cancelled() => {
+            log("info", "⏹ Interactive Images: Expand Art style reference was stopped".into());
+            result.stopped = true;
+        }
+        Err(e) => {
+            log("error", format!("❌ Interactive Images: the art style reference was not expanded: {e}"));
+            return Err(e);
+        }
+    }
+    Ok(result)
+}
+
+/// Pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more.
+pub const REDRAW_WORKERS: usize = 4;
+
+/// How one picture of [`redraw_pictures`] ended.
+enum Redrawn {
+    Done,
+    Failed(String),
+    Stopped,
+}
+
+/// Gallery › **🛠 Fix selected** (`prompt`: the text used for every picture) / **🔄 Regenerate selected** (None): several
+/// chapter pictures in one job, in parallel (PySide6 `redraw_images`). At once: the Parallel image requests setting,
+/// else the batch size, else [`REDRAW_WORKERS`]. `on_progress(finished, total, failed)` after each picture, as soon as
+/// it is written; a failed picture does not end the others. A graceful stop starts no further picture; a
+/// force stop also drops the requests under way.
+pub async fn redraw_pictures(
+    env: &RunEnv<'_>,
+    images: &[String],
+    prompt: Option<&str>,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let mut seen = HashSet::new();
+    let names: Vec<String> = images
+        .iter()
+        .map(|i| i.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string())
+        .filter(|n| !n.is_empty() && seen.insert(n.clone()))
+        .collect();
+    if names.is_empty() {
+        return Err(anyhow!("no picture is selected"));
+    }
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let text_model = text_model_for(&cfg_map, &s);
+    let Some((model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
+        if result.no_image_model.is_empty() {
+            return Err(anyhow!(result.errors.pop().unwrap_or_else(|| "no image model".into())));
+        }
+        return Ok(result);
+    };
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = if s.image_workers.is_some() || batch_on { image_workers(&s, batch_on, batch_size) } else { REDRAW_WORKERS };
+    let workers = workers.clamp(1, names.len());
+    let total = names.len();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let (icon, doing, verb) = if prompt.is_some() { ("🛠", "fixing", "fixed") } else { ("🔄", "regenerating", "regenerated") };
+    log("info", format!("{icon} Interactive Images: {doing} {total} picture(s), {workers} at a time"));
+    on_progress(0, total, 0);
+    let pacing = PicturePacing {
+        delay: crate::dispatch::global_delay_range(env.config),
+        slots: None,
+        cancel: env.cancel,
+        bus: env.bus,
+        job_id: env.job_id,
+        book_id: &env.book.id,
+    };
+    // collected first: a stream holding the closure is not Send for tokio::spawn
+    let requests: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let (log, pacing, out_dir, s, text_model, model, route) = (&log, &pacing, &out_dir, &s, &text_model, &model, &route);
+            async move {
+                if env.stopping() {
+                    return (name, Redrawn::Stopped);
+                }
+                let ended = match prompt {
+                    Some(text) => {
+                        let fixed = fix_image_paced(env.config, env.providers, out_dir, name, text, env.cancel, log, Some(pacing)).await;
+                        match (fixed.stopped, fixed.ok) {
+                            (true, _) => Redrawn::Stopped,
+                            (_, true) => Redrawn::Done,
+                            _ => Redrawn::Failed(fixed.error),
+                        }
+                    }
+                    None => {
+                        let refs = References::load(out_dir);
+                        let mut ctx = card_ctx(env, s.clone(), refs, text_model.clone(), model.clone(), Some(route.clone()), probe);
+                        match redraw_chapter_picture(&mut ctx, name, source, |_, _, _| {}).await {
+                            Ok(r) if r.stopped => Redrawn::Stopped,
+                            Ok(r) if !r.no_image_model.is_empty() => Redrawn::Failed(r.no_image_model),
+                            Ok(_) => Redrawn::Done,
+                            Err(e) => Redrawn::Failed(e.to_string()),
+                        }
+                    }
+                };
+                (name, ended)
+            }
+        })
+        .collect();
+    let mut running = futures::stream::iter(requests).buffer_unordered(workers);
+    let mut failed: Vec<(String, String)> = Vec::new();
+    while let Some((name, ended)) = running.next().await {
+        match ended {
+            Redrawn::Done => result.images += 1,
+            Redrawn::Failed(error) => failed.push((name.clone(), error)),
+            Redrawn::Stopped => result.stopped = true,
+        }
+        on_progress(result.images + failed.len(), total, failed.len());
+    }
+    drop(running);
+    result.failed = failed.len();
+    let mut parts = vec![format!("{} of {total} pictures {verb}", result.images)];
+    if !failed.is_empty() {
+        let list: Vec<String> = failed.iter().map(|(name, error)| format!("{name}: {error}")).collect();
+        parts.push(format!("{} failed ({})", failed.len(), list.join("; ")));
+    }
+    let left = total - result.images - failed.len();
+    if left > 0 {
+        parts.push(format!("{left} stopped (unchanged)"));
+    }
+    let summary = parts.join(", ");
+    let level = if failed.is_empty() { "info" } else { "warn" };
+    let mark = if result.stopped { "⏹" } else if failed.is_empty() { "✅" } else { "⚠️" };
+    log(level, format!("{mark} Interactive Images: {summary}"));
+    if !failed.is_empty() {
+        result.redraw_failed = summary;
+    }
+    result.recompile = result.images > 0 && s.recompile_after && !result.stopped && book_compiled(&out_dir);
+    Ok(result)
+}
+
 /// `data` (a picture of type `ext`) in the format of the file at `path` (PNG / JPEG / WebP; anything else as it is):
 /// a picture drawn again keeps its file name.
 fn picture_in_own_format(data: Vec<u8>, ext: &str, path: &Path) -> Result<Vec<u8>> {
@@ -7139,8 +7595,17 @@ pub struct RunEnv<'a> {
     pub book: &'a BookRecord,
     pub job_id: &'a str,
     pub cancel: &'a CancellationToken,
+    /// The graceful Stop: requests under way are finished and kept, no other is started.
+    pub soft_stop: &'a std::sync::atomic::AtomicBool,
     /// The app's data folder (GIF mode finds the downloaded ffmpeg there).
     pub data_dir: &'a Path,
+}
+
+impl RunEnv<'_> {
+    /// Stop was pressed (graceful or forced): nothing new is started.
+    fn stopping(&self) -> bool {
+        self.cancel.is_cancelled() || self.soft_stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -7156,12 +7621,16 @@ pub struct RunResult {
     pub no_image_model: String,
     pub changed_files: Vec<String>,
     pub errors: Vec<String>,
+    /// The picture Expand Art style reference drew (an absolute path; '' = none).
+    pub expanded: String,
     /// Enable TTS: chapters narrated / failed.
     pub tts_done: usize,
     pub tts_failed: usize,
     /// The book should be recompiled: something changed, `interactive_images_recompile_after` is
     /// on, the run was not stopped and the output folder has a compiled EPUB / PDF.
     pub recompile: bool,
+    /// Fix / Regenerate selected: the end line when pictures failed ("6 of 8 pictures fixed, 2 failed (…)").
+    pub redraw_failed: String,
 }
 
 /// A translated chapter of the book.
@@ -7225,7 +7694,7 @@ impl RefOptions {
 }
 
 /// What [`Ctx::build_references_with`] made.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RefOutcome {
     /// The entries whose profile was written.
     profiles: Vec<String>,
@@ -7321,9 +7790,19 @@ struct Ctx<'a> {
     /// art ▾): every request takes one, so all of them together stay within the image workers (Batch
     /// Translation off: one at a time; on: Batch Size). None: this context's own `workers` limit only.
     image_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// Called as each entry of a card job ends (true: it got what was asked), its result saved.
+    on_entry: Option<&'a (dyn Fn(bool) + Sync)>,
+    /// What the last profile step made (also when it was stopped).
+    profile_step: RefOutcome,
 }
 
 impl Ctx<'_> {
+    fn entry_ended(&self, ok: bool) {
+        if let Some(on_entry) = self.on_entry {
+            on_entry(ok);
+        }
+    }
+
     fn log(&self, level: &str, text: impl Into<String>) {
         self.env
             .bus
@@ -7498,7 +7977,7 @@ impl Ctx<'_> {
         let retries = self.env.config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32;
         let http = self.http.clone();
         for (turn, ch) in todo.into_iter().enumerate() {
-            if self.stopped() {
+            if self.env.stopping() {
                 self.result.stopped = true;
                 break;
             }
@@ -7707,17 +8186,34 @@ impl Ctx<'_> {
     /// The picture requests of `jobs`, at most `workers` at once. `Err` = the run stops (Stop, or
     /// the text model tried for pictures returned none on its first request).
     async fn draw(&mut self, jobs: &[ImageJob]) -> Result<Vec<Result<(Vec<u8>, &'static str)>>> {
+        let mut out: Vec<_> = jobs.iter().map(|_| Err(anyhow!("no image was returned"))).collect();
+        self.draw_each(jobs, false, &mut |_, i, r| out[i] = r).await?;
+        Ok(out)
+    }
+
+    /// [`Ctx::draw`] that hands over each picture as soon as it is there (`on_picture(self, index in jobs, picture)`),
+    /// so what is finished is kept whatever ends the rest. `graceful`: the graceful Stop starts no further request
+    /// (without it the pictures of a chapter are finished).
+    async fn draw_each(
+        &mut self,
+        jobs: &[ImageJob],
+        graceful: bool,
+        on_picture: &mut (dyn FnMut(&Self, usize, Result<(Vec<u8>, &'static str)>) + Send),
+    ) -> Result<()> {
         let Some(route) = self.route.clone() else {
-            return Ok(jobs.iter().map(|_| Err(anyhow!("no image model"))).collect());
+            for i in 0..jobs.len() {
+                on_picture(self, i, Err(anyhow!("no image model")));
+            }
+            return Ok(());
         };
-        let mut out = Vec::with_capacity(jobs.len());
-        let mut rest = jobs;
+        let env = self.env;
+        let mut first_done = 0;
         // every picture request keeps the API call delay range (the dispatcher's queue) and, drawn with
         // other contexts at once, takes one of their shared slots
         let delay = crate::dispatch::global_delay_range(self.env.config);
         let slots = self.image_slots.clone();
         let pacing = PicturePacing { delay, slots: slots.as_deref(), cancel: self.env.cancel, bus: self.env.bus, job_id: self.env.job_id, book_id: &self.env.book.id };
-        if self.probe_pending && !jobs.is_empty() {
+        if self.probe_pending && !jobs.is_empty() && !(graceful && env.stopping()) {
             let first = pacing
                 .run(request_image(&self.http, &route, &self.s.image_system_prompt, &jobs[0], &self.s.resolution, self.temperature))
                 .await;
@@ -7728,7 +8224,7 @@ impl Ctx<'_> {
                 Ok(v) => {
                     self.probe_pending = false;
                     self.log("info", format!("ℹ️ Interactive Images: {} returned a picture; it keeps drawing", self.image_model));
-                    out.push(Ok(v));
+                    on_picture(self, 0, Ok(v));
                 }
                 Err(e) => {
                     let message = format!(
@@ -7741,7 +8237,7 @@ impl Ctx<'_> {
                     return Err(anyhow!(STOPPED));
                 }
             }
-            rest = &jobs[1..];
+            first_done = 1;
         }
         let http = &self.http;
         let route = &route;
@@ -7750,19 +8246,26 @@ impl Ctx<'_> {
         let temperature = self.temperature;
         let pacing = &pacing;
         // the futures are collected first: a stream holding the closure is not Send for tokio::spawn
-        let requests: Vec<_> = rest
+        let requests: Vec<_> = jobs
             .iter()
-            .map(|job| async move { pacing.run(request_image(http, route, system, job, resolution, temperature)).await })
+            .enumerate()
+            .skip(first_done)
+            .map(|(i, job)| async move {
+                if graceful && env.stopping() {
+                    return (i, Err(anyhow!(STOPPED)));
+                }
+                (i, pacing.run(request_image(http, route, system, job, resolution, temperature)).await)
+            })
             .collect();
-        let results: Vec<Result<(Vec<u8>, &'static str)>> = futures::stream::iter(requests)
-        .buffered(self.workers.max(1))
-        .collect()
-        .await;
-        if self.stopped() {
+        let mut running = futures::stream::iter(requests).buffer_unordered(self.workers.max(1));
+        while let Some((i, picture)) = running.next().await {
+            on_picture(self, i, picture);
+        }
+        drop(running);
+        if self.stopped() || (graceful && env.stopping()) {
             return Err(anyhow!(STOPPED));
         }
-        out.extend(results);
-        Ok(out)
+        Ok(())
     }
 
     /// A chapter picture's request text: the image prompt (GIF mode: the GIF prompt) with the scene, its characters
@@ -7810,19 +8313,9 @@ impl Ctx<'_> {
         self.build_references_with(chapters, &RefOptions::run()).await.map(|_| ())
     }
 
-    /// [`Ctx::build_references`] for the names and steps of `o`: a run (the selected characters, what they lack),
-    /// a card's Generate profile / Generate art (named entries, made again), or Auto Expand Profiles (named
-    /// entries without a picture; every entry only its first sheet). A glossary entry that is not a character gets
-    /// the object profile prompt and the object sheet prompt; a profile reply of just "unspecified" marks it
-    /// "Not a visible thing" (no sheet), and a run that names no entries never asks a marked entry again.
-    async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
-        let mut outcome = RefOutcome::default();
-        // profiles saved before the "type" field get theirs (Character / Object / Other)
-        if migrate_profile_types(&mut self.refs, &self.entries, &self.s.entry_types) {
-            if let Err(e) = self.refs.save(&self.out_dir) {
-                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
-            }
-        }
+    /// What [`Ctx::build_references_with`] does for `o`: `(name, its profile, its art)`, and the entries a run draws no
+    /// picture of because their profile gives no appearance.
+    fn reference_plan(&self, o: &RefOptions) -> (Vec<(String, bool, bool)>, Vec<String>) {
         // a card's button names its entries and draws them whatever their profile says
         let named = o.names.is_some();
         let names: Vec<String> = match &o.names {
@@ -7833,6 +8326,7 @@ impl Ctx<'_> {
             }
         };
         let mut plan: Vec<(String, bool, bool)> = Vec::new();
+        let mut no_appearance = Vec::new();
         for name in names {
             let (user, drawn) = self.refs.character_images(&name);
             let mut need_profile = o.profile && (o.regenerate || self.refs.profile_text(&name).is_empty());
@@ -7848,11 +8342,35 @@ impl Ctx<'_> {
             // a run draws no picture of a character whose profile gives no appearance
             if need_art && !need_profile && !named && skips_unspecified_art(&self.s, &self.refs, &name) {
                 need_art = false;
-                self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+                no_appearance.push(name.clone());
             }
             if need_profile || need_art {
                 plan.push((name, need_profile, need_art));
             }
+        }
+        (plan, no_appearance)
+    }
+
+    /// [`Ctx::build_references`] for the names and steps of `o`: a run (the selected characters, what they lack),
+    /// a card's Generate profile / Generate art (named entries, made again), or Auto Expand Profiles (named
+    /// entries without a picture; every entry only its first sheet). A glossary entry that is not a character gets
+    /// the object profile prompt and the object sheet prompt; a profile reply of just "unspecified" marks it
+    /// "Not a visible thing" (no sheet), and a run that names no entries never asks a marked entry again.
+    async fn build_references_with(&mut self, chapters: &[BookChapter], o: &RefOptions) -> Result<RefOutcome> {
+        let mut outcome = RefOutcome::default();
+        // profiles saved before the "type" field get theirs (Character / Object / Other)
+        let guard = references_lock();
+        self.refs.reload(&self.out_dir);
+        if migrate_profile_types(&mut self.refs, &self.entries, &self.s.entry_types) {
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+        drop(guard);
+        let named = o.names.is_some();
+        let (plan, no_appearance) = self.reference_plan(o);
+        for name in no_appearance {
+            self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
         }
         if plan.is_empty() {
             return Ok(outcome);
@@ -7916,9 +8434,15 @@ impl Ctx<'_> {
                     (name.clone(), prompt, images)
                 })
                 .collect();
+            // each reply is saved as it arrives, so a Stop keeps the finished ones (`refs` is out of `self` meanwhile)
+            let mut refs = std::mem::take(&mut self.refs);
+            let known = refs.profiles.len();
             let this = &*self;
             let futures: Vec<_> = requests.into_iter().map(
                 |(name, prompt, images)| async move {
+                    if this.env.stopping() {
+                        return (name, Err(anyhow!(STOPPED)));
+                    }
                     let tag = format!("profile:{name}");
                     let reply = if images.is_empty() {
                         this.ask(&prompt, Vec::new(), &tag).await
@@ -7935,18 +8459,18 @@ impl Ctx<'_> {
                     (name, reply)
                 },
             ).collect();
-            let replies: Vec<(String, Result<String>)> = futures::stream::iter(futures)
-            .buffered(self.workers.max(1))
-            .collect()
-            .await;
-            if self.stopped() {
-                return Err(anyhow!(STOPPED));
-            }
-            for (name, reply) in replies {
-                let object = is_object_entry(&self.entries, &name, &self.s.entry_types);
+            let mut replies = futures::stream::iter(futures).buffer_unordered(self.workers.max(1));
+            while let Some((name, reply)) = replies.next().await {
+                if reply.as_ref().is_err_and(|e| this.stopped() || e.to_string() == STOPPED) {
+                    continue;
+                }
+                let guard = references_lock();
+                refs.reload(&this.out_dir);
+                let object = is_object_entry(&this.entries, &name, &this.s.entry_types);
                 // the profile's type: Character by the glossary type (the model is not asked), else the reply's
                 // Object or Other
                 let mut kind = TYPE_CHARACTER;
+                let mut ok = false;
                 if let Ok(r) = &reply {
                     let (k, comment) =
                         if object { parse_object_type_reply(r) } else { (TYPE_CHARACTER, String::new()) };
@@ -7954,30 +8478,54 @@ impl Ctx<'_> {
                     if kind == TYPE_OTHER {
                         // not something that can be seen (a surname, a title, a concept): no profile, no sheet,
                         // never asked again until the mark is cleared; its glossary line stays text, its comment kept
-                        self.refs.set_not_visible_with_comment(&name, &comment);
+                        refs.set_not_visible_with_comment(&name, &comment);
                         outcome.marked.push(name.clone());
                         let note = if comment.is_empty() { String::new() } else { format!(" ({comment})") };
-                        self.log("info", format!("👤 Interactive Images: {name} is not a visible thing: no profile and no reference image{note}"));
-                        continue;
+                        this.log("info", format!("👤 Interactive Images: {name} is not a visible thing: no profile and no reference image{note}"));
+                        ok = true;
                     }
                 }
-                match reply.map(|r| with_profile_type(&normalize_profile_reply(&r), kind)) {
-                    Ok(text) if !text.is_empty() => {
-                        self.refs.set_profile(&name, &text);
-                        if object {
-                            // it was asked again and is a thing after all
-                            self.refs.set_not_visible(&name, false);
+                if kind != TYPE_OTHER {
+                    match reply.map(|r| with_profile_type(&normalize_profile_reply(&r), kind)) {
+                        Ok(text) if !text.is_empty() => {
+                            refs.set_profile(&name, &text);
+                            if object {
+                                // it was asked again and is a thing after all
+                                refs.set_not_visible(&name, false);
+                            }
+                            outcome.profiles.push(name.clone());
+                            ok = true;
+                            let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
+                            this.log("info", format!("👤 Interactive Images: profile of {name} written ({n} passage(s))"));
                         }
-                        outcome.profiles.push(name.clone());
-                        let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
-                        self.log("info", format!("👤 Interactive Images: profile of {name} written ({n} passage(s))"));
+                        Ok(_) => this.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: the text model returned no profile")),
+                        Err(e) => this.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: {e}")),
                     }
-                    Ok(_) => self.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: the text model returned no profile")),
-                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: {e}")),
+                }
+                if let Err(e) = refs.save(&this.out_dir) {
+                    this.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+                }
+                drop(guard);
+                if kind == TYPE_OTHER || plan.iter().any(|(n, _, art)| *n == name && !*art) {
+                    this.entry_ended(ok);
                 }
             }
+            drop(replies);
+            // the new ones in the order asked for, not the order the replies came in
+            let place = |name: &String| wanted.iter().position(|w| fold(w) == fold(name));
+            let guard = references_lock();
+            refs.reload(&this.out_dir);
+            if refs.profiles.len() > known {
+                refs.profiles[known..].sort_by_key(|(n, _)| place(n));
+            }
+            self.refs = refs;
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+            drop(guard);
+            self.profile_step = outcome.clone();
+            if self.env.stopping() {
+                return Err(anyhow!(STOPPED));
             }
         }
 
@@ -7994,6 +8542,7 @@ impl Ctx<'_> {
             // a profile written just now may give no appearance either
             if *need_profile && !named && skips_unspecified_art(&self.s, &self.refs, name) {
                 self.log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
+                self.entry_ended(outcome.profiles.contains(name));
                 continue;
             }
             art.push(name.clone());
@@ -8053,17 +8602,39 @@ impl Ctx<'_> {
             }
             todo
         };
-        let outcome = self.draw_sheet_levels(&mut todo, limit, style_reference).await;
-        // what was drawn (also when stopped) is one step of each character's art undo / redo
-        let out = self.out_dir.clone();
-        let mut changed = false;
-        for item in todo.iter().filter(|_| self.persist) {
-            changed |= self.refs.push_art_step(&out, &item.name, &item.label, item.before.clone(), None);
-        }
-        if changed {
+        if self.persist && todo.iter().any(|item| item.parents_changed) {
+            let _guard = references_lock();
             if let Err(e) = self.refs.save(&self.out_dir) {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
+        }
+        let known = self.refs.characters.len();
+        let outcome = self.draw_sheet_levels(&mut todo, limit, style_reference).await;
+        let guard = self.persist.then(references_lock);
+        if guard.is_some() {
+            self.refs.reload(&self.out_dir);
+        }
+        // new cards in the order asked for, not the order their pictures came in
+        if self.refs.characters.len() > known {
+            self.refs.characters[known..].sort_by_key(|(n, _)| names.iter().position(|w| fold(w) == fold(n)));
+        }
+        // what was drawn (also when stopped) is one step of each character's art undo / redo
+        let out = self.out_dir.clone();
+        let mut changed = self.refs.characters.len() > known;
+        for item in todo.iter().filter(|item| !item.filed) {
+            let drawn = item.drew || item.parents_changed;
+            if self.persist && drawn {
+                changed |= self.refs.push_art_step(&out, &item.name, &item.label, item.before.clone(), None);
+            }
+        }
+        if changed && self.persist {
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+        drop(guard);
+        for item in todo.iter().filter(|item| !item.filed && (item.drew || !self.env.stopping())) {
+            self.entry_ended(item.drew);
         }
         outcome?;
         for item in &todo {
@@ -8108,6 +8679,9 @@ impl Ctx<'_> {
             targets: Vec::new(),
             label: label.to_string(),
             before: self.refs.art_state(name),
+            parents_changed: false,
+            drew: false,
+            filed: false,
         }
     }
 
@@ -8172,12 +8746,15 @@ impl Ctx<'_> {
             parents: self.refs.sheet_parents_of(name),
             targets: replaced,
             label,
+            parents_changed: before != self.refs.art_state(name),
             before,
+            drew: false,
+            filed: false,
         }
     }
 
     /// The drawing levels of [`Ctx::draw_sheets`]: every pending sheet whose parent is on hand, then
-    /// the next level, until nothing is left or ready.
+    /// the next level, until nothing is left or ready. Each picture is saved as it arrives.
     async fn draw_sheet_levels(&mut self, todo: &mut [SheetTodo], limit: usize, style_reference: Option<&str>) -> Result<()> {
         loop {
             // this level: every pending sheet whose parent is on hand
@@ -8219,8 +8796,14 @@ impl Ctx<'_> {
             if jobs.is_empty() {
                 return Ok(());
             }
-            let results = self.draw(&jobs).await?;
-            for ((t, i, parent), r) in level.into_iter().zip(results) {
+            let mut left = vec![0usize; todo.len()];
+            for (t, ..) in &level {
+                left[*t] += 1;
+            }
+            let mut refs = std::mem::take(&mut self.refs);
+            let run = self.draw_each(&jobs, true, &mut |this, at, r| {
+                let (t, i, parent) = level[at].clone();
+                left[t] -= 1;
                 let item = &mut todo[t];
                 let sheet = item.plan[i].clone();
                 let shown = if (item.plan.len() > 1 || !item.targets.is_empty()) && !sheet.label.is_empty() {
@@ -8228,15 +8811,22 @@ impl Ctx<'_> {
                 } else {
                     item.name.clone()
                 };
+                let guard = this.persist.then(references_lock);
+                if guard.is_some() {
+                    refs.reload(&this.out_dir);
+                    if !item.drew && !item.parents_changed {
+                        // an edit of this card since the job started is its own step
+                        item.before = refs.art_state(&item.name);
+                    }
+                }
                 let saved = r.and_then(|(data, ext)| {
                     // the picture this sheet had before (a redraw replaces it)
-                    let mut old: Vec<String> = self
-                        .refs
+                    let mut old: Vec<String> = refs
                         .character_images(&item.name)
                         .1
                         .into_iter()
                         .filter(|rel| {
-                            self.refs.sheet_info(rel).map(|s| s.id.clone()).unwrap_or_else(|| item.first_id.clone()) == sheet.id
+                            refs.sheet_info(rel).map(|s| s.id.clone()).unwrap_or_else(|| item.first_id.clone()) == sheet.id
                         })
                         .collect();
                     if let Some((_, target)) = item.targets.iter().find(|(id, _)| *id == sheet.id) {
@@ -8244,35 +8834,51 @@ impl Ctx<'_> {
                             old.insert(0, target.clone());
                         }
                     }
-                    let key = lookup(&self.refs.characters, &item.name)
-                        .map(|k| self.refs.characters[k].0.clone())
+                    let key = lookup(&refs.characters, &item.name)
+                        .map(|k| refs.characters[k].0.clone())
                         .unwrap_or_else(|| item.name.clone());
-                    let rel = self.refs.add_generated_image(&self.out_dir, &key, &data, ext)?;
+                    let rel = refs.add_generated_image(&this.out_dir, &key, &data, ext)?;
                     let order = item.order.get(&sheet.id).copied().unwrap_or(i);
-                    self.refs.record_sheet_from(&rel, &sheet, order, parent.clone());
+                    refs.record_sheet_from(&rel, &sheet, order, parent.clone());
                     if let Some(first) = old.first() {
                         // the new picture takes the old one's place and name
-                        self.refs.replace_picture(&key, first, &rel);
+                        refs.replace_picture(&key, first, &rel);
                     }
                     for other in old {
                         // kept in the art history (undo brings it back)
-                        self.refs.retire_picture(&self.out_dir, &other, Some(&key));
+                        refs.retire_picture(&this.out_dir, &other, Some(&key));
                     }
                     Ok(rel)
                 });
                 match saved {
                     Ok(rel) => {
                         item.files.push((sheet.id.clone(), rel.clone()));
-                        self.log("info", format!("🎨 Interactive Images: reference image of {shown} saved as {rel}"));
+                        item.drew = true;
+                        this.log("info", format!("🎨 Interactive Images: reference image of {shown} saved as {rel}"));
                     }
-                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {shown} failed: {e}")),
+                    Err(e) if e.to_string() == STOPPED => return,
+                    Err(e) => this.log("warn", format!("⚠️ Interactive Images: reference image of {shown} failed: {e}")),
                 }
-            }
-            if self.persist {
-                if let Err(e) = self.refs.save(&self.out_dir) {
-                    self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+                if !this.persist {
+                    return;
                 }
-            }
+                // its last picture: the card is done, whatever the others still wait for
+                let ended = left[t] == 0 && item.pending.is_empty();
+                if ended && (item.drew || item.parents_changed) {
+                    refs.push_art_step(&this.out_dir, &item.name, &item.label, item.before.clone(), None);
+                }
+                item.filed = ended;
+                if let Err(e) = refs.save(&this.out_dir) {
+                    this.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+                }
+                drop(guard);
+                if ended {
+                    this.entry_ended(item.drew);
+                }
+            })
+            .await;
+            self.refs = refs;
+            run?;
         }
     }
 
@@ -8764,6 +9370,12 @@ struct SheetTodo {
     /// the art undo step's label and the art before the drawing
     label: String,
     before: crate::interactive_images_art::ArtState,
+    /// Regenerate sheet from…: a chosen parent was stored
+    parents_changed: bool,
+    /// a picture was drawn
+    drew: bool,
+    /// its last picture is there: saved with its undo step
+    filed: bool,
 }
 
 impl SheetTodo {
@@ -8906,7 +9518,7 @@ async fn draw_additional_art(
     result.images = total.saturating_sub(left);
     match drawn {
         Ok(()) => {}
-        Err(_) if ctx.stopped() || !result.no_image_model.is_empty() => result.stopped = true,
+        Err(_) if ctx.env.stopping() || !result.no_image_model.is_empty() => result.stopped = true,
         Err(e) => return Err(e),
     }
     result.failed = if result.stopped { 0 } else { left };
@@ -8965,6 +9577,11 @@ fn card_image_route(
     }
 }
 
+/// The book's glossary rows, also in the No glossary mode ([`crate::glossary_files::interactive_images_glossary`]).
+fn book_glossary_entries(env: &RunEnv<'_>) -> Vec<GEntry> {
+    crate::glossary_files::interactive_images_glossary(env.config, env.glossary, env.book).0.iter().map(GEntry::from_term).collect()
+}
+
 /// The [`Ctx`] of a card's own job (Add additional art, Regenerate sheet, Generate profile / art): the book's
 /// glossary and references, the image route, no chapter work. `route` None = no image requests (profiles only).
 fn card_ctx<'a>(
@@ -8978,7 +9595,7 @@ fn card_ctx<'a>(
 ) -> Ctx<'a> {
     let cfg_map = env.config.get_all().unwrap_or_default();
     let out_dir = PathBuf::from(&env.book.output_folder);
-    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = book_glossary_entries(env);
     // the Description tracker's earlier descriptions go to Generate profile
     attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
@@ -9026,6 +9643,8 @@ fn card_ctx<'a>(
         s,
         persist: true,
         image_slots: None,
+        on_entry: None,
+        profile_step: RefOutcome::default(),
     }
 }
 
@@ -9036,6 +9655,8 @@ pub enum CardStep {
     Profile,
     /// Generate art: draw (or redraw) the reference sheets; the pictures Glossarion drew are replaced, yours stay.
     Art,
+    /// Both of them, the profile first.
+    Both,
     /// Add additional art: only the planned sheets not drawn yet.
     Additional,
 }
@@ -9045,6 +9666,7 @@ impl CardStep {
         match text.trim() {
             "profile" => Some(Self::Profile),
             "art" => Some(Self::Art),
+            "both" => Some(Self::Both),
             "additional" => Some(Self::Additional),
             _ => None,
         }
@@ -9054,6 +9676,7 @@ impl CardStep {
         match self {
             Self::Profile => "Generate profile",
             Self::Art => "Generate art",
+            Self::Both => "Generate profile and art",
             Self::Additional => ADDITIONAL_ART_LABEL,
         }
     }
@@ -9064,13 +9687,14 @@ impl CardStep {
 /// (the text model's requests too, `workers` at a time) -- batch mode decides how many at a time -- and each result
 /// saved as it arrives. A failure is that entry's: logged, the others go on. `on_progress(done, total, failed)`:
 /// entries (sheets for Add additional art). A glossary entry that is not a character gets the object profile prompt
-/// and is drawn with the object reference prompt, one sheet.
+/// and is drawn with the object reference prompt, one sheet. `names` None: **Generate references**, what the characters
+/// the settings select still lack (nothing is made again).
 pub async fn build_card_references(
     env: &RunEnv<'_>,
-    names: &[String],
+    names: Option<&[String]>,
     step: CardStep,
     versions: usize,
-    mut on_progress: impl FnMut(usize, usize, usize),
+    mut on_progress: impl FnMut(usize, usize, usize) + Send,
 ) -> Result<RunResult> {
     let cfg_map = env.config.get_all().unwrap_or_default();
     let s = Settings::from_map(&cfg_map);
@@ -9082,8 +9706,9 @@ pub async fn build_card_references(
     std::fs::create_dir_all(interactive_dir(&out_dir))?;
     let refs = References::load(&out_dir);
     let mut seen: HashSet<String> = HashSet::new();
-    let names: Vec<String> = names.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect();
-    if names.is_empty() {
+    let given: Option<Vec<String>> =
+        names.map(|list| list.iter().map(|n| norm_space(n)).filter(|n| !n.is_empty() && seen.insert(fold(n))).collect());
+    if given.as_ref().is_some_and(Vec::is_empty) {
         on_progress(0, 0, 0);
         return Ok(result);
     }
@@ -9094,47 +9719,68 @@ pub async fn build_card_references(
         let Some((model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
             return Ok(result);
         };
-        log(
-            "info",
-            format!("👤 Interactive Images: {} of {} entr(ies) at once, image model {model} ({source})", step.label(), names.len()),
-        );
+        log("info", format!("👤 Interactive Images: {}, image model {model} ({source})", step.label()));
         (model, Some(route), probe)
     };
     let count = versions.clamp(1, crate::interactive_images_art::MAX_REGENERATE_VERSIONS);
     let shadow_models = (text_model.clone(), image_model.clone(), route.clone());
+    let options = RefOptions {
+        names: given,
+        regenerate: names.is_some(),
+        profile: matches!(step, CardStep::Profile | CardStep::Both),
+        art: matches!(step, CardStep::Art | CardStep::Both),
+        expand: false,
+    };
+    // (done, total, failed, the caller's): moved on as each entry ends
+    let counts = Mutex::new((0usize, 0usize, 0usize, on_progress));
+    let on_entry = |ok: bool| {
+        let mut guard = counts.lock().unwrap();
+        let (done, total, failed, on_progress) = &mut *guard;
+        if ok { *done += 1 } else { *failed += 1 }
+        on_progress(*done, *total, *failed);
+    };
+    let start = |total: usize| {
+        let mut guard = counts.lock().unwrap();
+        guard.1 = total;
+        (guard.3)(0, total, 0);
+    };
     let mut ctx = card_ctx(env, s.clone(), refs, text_model, image_model, route, probe);
+    let plan = if step == CardStep::Additional { Vec::new() } else { ctx.reference_plan(&options).0 };
+    let names: Vec<String> = match &options.names {
+        Some(list) => list.clone(),
+        None => plan.iter().map(|p| p.0.clone()).collect(),
+    };
+    if names.is_empty() {
+        log("info", "👤 Interactive Images: no character is missing its profile or reference picture".into());
+        start(0);
+        return Ok(result);
+    }
     let chapters = ctx.chapters.clone();
     let (drawn, done, total): (Result<()>, usize, usize) = match step {
         CardStep::Art if count > 1 => {
             let total = names.len() * count;
-            on_progress(0, total, 0);
+            start(total);
             let (text_model, image_model, route) = shadow_models;
             let (run, done) = draw_art_versions(env, &s, &mut ctx, &names, count, (text_model, image_model, route)).await;
             (run, done, total)
         }
-        CardStep::Profile | CardStep::Art => {
-            let before_profiles: Vec<Option<Profile>> = names.iter().map(|n| ctx.refs.profile(n).cloned()).collect();
-            let before_art: Vec<_> = names.iter().map(|n| ctx.refs.art_state(n)).collect();
-            on_progress(0, names.len(), 0);
-            let options = RefOptions {
-                names: Some(names.clone()),
-                regenerate: true,
-                profile: step == CardStep::Profile,
-                art: step == CardStep::Art,
-                expand: false,
-            };
+        CardStep::Profile | CardStep::Art | CardStep::Both => {
+            let before: Vec<_> = plan.iter().map(|(n, ..)| ctx.refs.art_state(n)).collect();
+            start(plan.len());
+            ctx.on_entry = Some(&on_entry);
+            let run = ctx.build_references_with(&chapters, &options).await.map(|_| ());
             // an object whose profile reply said "unspecified" is marked "Not a visible thing": that is done too
-            let mut marked: Vec<String> = Vec::new();
-            let run = ctx.build_references_with(&chapters, &options).await.map(|outcome| marked = outcome.marked);
-            let done = names
+            let done = plan
                 .iter()
-                .enumerate()
-                .filter(|(i, n)| match step {
-                    CardStep::Profile => ctx.refs.profile(n).cloned() != before_profiles[*i] || marked.contains(n),
-                    _ => ctx.refs.art_state(n) != before_art[*i],
+                .zip(&before)
+                .filter(|((n, profile, art), old_art)| {
+                    let marked = ctx.profile_step.marked.contains(n);
+                    let no_art = options.names.is_none() && skips_unspecified_art(&s, &ctx.refs, n);
+                    (!*profile || marked || ctx.profile_step.profiles.contains(n))
+                        && (!*art || marked || no_art || ctx.refs.art_state(n) != **old_art)
                 })
                 .count();
-            (run, done, names.len())
+            (run, done, plan.len())
         }
         CardStep::Additional => {
             let cap = s.reference_sheets;
@@ -9150,10 +9796,10 @@ pub async fn build_card_references(
             let total: usize = targets.iter().map(|n| ctx.refs.additional_sheets(n, cap).len()).sum();
             if targets.is_empty() {
                 log("info", "👤 Interactive Images: no more reference sheets to draw for the selected entries".into());
-                on_progress(0, 0, 0);
+                start(0);
                 return Ok(result);
             }
-            on_progress(0, total, 0);
+            start(total);
             let source = PathBuf::from(&env.book.source_path);
             let style_reference = style_reference_file(&s, Some(&out_dir), &ctx.refs, Some(&source))
                 .map(|p| p.to_string_lossy().into_owned());
@@ -9173,12 +9819,12 @@ pub async fn build_card_references(
     let mut result = std::mem::take(&mut ctx.result);
     match drawn {
         Ok(()) => {}
-        Err(_) if ctx.stopped() || !result.no_image_model.is_empty() => result.stopped = true,
+        Err(_) if ctx.env.stopping() || !result.no_image_model.is_empty() => result.stopped = true,
         Err(e) => return Err(e),
     }
     result.images = done;
     result.failed = if result.stopped { 0 } else { total.saturating_sub(done) };
-    on_progress(done, total, result.failed);
+    (counts.lock().unwrap().3)(done, total, result.failed);
     ctx.log(
         "info",
         format!(
@@ -9251,6 +9897,7 @@ async fn draw_art_versions(
     .collect()
     .await;
     // file every version that drew anything (also when stopped); a card edit meanwhile is kept
+    let guard = references_lock();
     let mut live = References::load(&out_dir);
     let mut filed = 0;
     let mut outcome: Result<()> = Ok(());
@@ -9277,12 +9924,52 @@ async fn draw_art_versions(
             ctx.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
         }
     }
+    drop(guard);
     ctx.refs = live;
-    if outcome.is_err() && ctx.stopped() {
+    if outcome.is_err() && env.stopping() {
         ctx.log("info", "⏹ Interactive Images: drawing the versions was stopped".to_string());
     }
     (outcome, filed)
 }
+
+/// The translated chapters a run builds, those a skip range leaves out, and what the Media setting and the skip ranges
+/// give each chapter ("" = left out).
+#[allow(clippy::type_complexity)]
+fn pending_work(
+    chapters: &[BookChapter],
+    progress: &Value,
+    s: &Settings,
+    out_dir: &Path,
+) -> (Vec<BookChapter>, Vec<BookChapter>, HashMap<String, crate::interactive_gifs::ChapterMedia>) {
+    let keys: Vec<String> = chapters.iter().map(|c| c.key.clone()).collect();
+    let media_plan = crate::interactive_gifs::plan_media(
+        &keys,
+        &s.media,
+        s.image_skip_range,
+        s.gif_skip_range,
+        s.gif_range_set,
+        out_dir,
+    );
+    let candidates: Vec<BookChapter> = chapters
+        .iter()
+        .filter(|c| c.translation_completed())
+        .filter(|c| {
+            let html = std::fs::read_to_string(&c.path).unwrap_or_default();
+            needs_build(progress["chapters"].get(&c.key), &html)
+        })
+        .cloned()
+        .collect();
+    let (work, ranged): (Vec<BookChapter>, Vec<BookChapter>) = candidates
+        .into_iter()
+        .partition(|c| media_plan.get(&c.key) != Some(&crate::interactive_gifs::ChapterMedia::None));
+    (work, ranged, media_plan)
+}
+
+/// How many chapters **Build pending** would make pictures for (its question's number).
+pub fn pending_chapter_count(chapters: &[BookChapter], cfg: &Map<String, Value>, out_dir: &Path) -> usize {
+    pending_work(chapters, &read_progress(out_dir), &Settings::from_map(cfg), out_dir).0.len()
+}
+
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
 /// `on_progress(done, total, failed)` after each chapter.
 pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
@@ -9323,7 +10010,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
 
     let out_dir = PathBuf::from(&env.book.output_folder);
     std::fs::create_dir_all(interactive_dir(&out_dir))?;
-    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = book_glossary_entries(env);
     attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     // the Relations Tracker's same-character links: one character, one profile and reference sheet
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
@@ -9379,28 +10066,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     if let Err(e) = write_json_atomic(&progress_path(&out_dir), &progress) {
         log("warn", format!("⚠️ Interactive Images: could not save the progress file: {e}"));
     }
-    // the Media setting and the skip ranges: what each chapter gets ("" = left out by a skip range)
-    let keys: Vec<String> = chapters.iter().map(|c| c.key.clone()).collect();
-    let media_plan = crate::interactive_gifs::plan_media(
-        &keys,
-        &s.media,
-        s.image_skip_range,
-        s.gif_skip_range,
-        s.gif_range_set,
-        &out_dir,
-    );
-    let candidates: Vec<BookChapter> = chapters
-        .iter()
-        .filter(|c| c.translation_completed())
-        .filter(|c| {
-            let html = std::fs::read_to_string(&c.path).unwrap_or_default();
-            needs_build(progress["chapters"].get(&c.key), &html)
-        })
-        .cloned()
-        .collect();
-    let (work, ranged): (Vec<BookChapter>, Vec<BookChapter>) = candidates
-        .into_iter()
-        .partition(|c| media_plan.get(&c.key) != Some(&crate::interactive_gifs::ChapterMedia::None));
+    let (work, ranged, media_plan) = pending_work(&chapters, &progress, &s, &out_dir);
     let makes_gifs = crate::interactive_gifs::makes_gifs(&s.media);
     let gif_count = work
         .iter()
@@ -9528,20 +10194,22 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         chapters: chapters.clone(),
         persist: true,
         image_slots: None,
+        on_entry: None,
+        profile_step: RefOutcome::default(),
     };
 
     // the characters first, so this run's pictures already use their profiles and pictures
-    if wants_images && s.reference_auto && (!ctx.entries.is_empty() || !mention_names.is_empty()) && !ctx.stopped() {
+    if wants_images && s.reference_auto && (!ctx.entries.is_empty() || !mention_names.is_empty()) && !env.stopping() {
         match ctx.build_references(&chapters).await {
             Ok(()) => {}
-            Err(_) if ctx.stopped() || !ctx.result.no_image_model.is_empty() => ctx.result.stopped = true,
+            Err(_) if env.stopping() || !ctx.result.no_image_model.is_empty() => ctx.result.stopped = true,
             Err(e) => ctx.log("warn", format!("⚠️ Interactive Images: the character step failed: {e}")),
         }
     }
 
     let total = work.len();
     for (i, ch) in work.iter().enumerate() {
-        if ctx.result.stopped || ctx.stopped() {
+        if ctx.result.stopped || env.stopping() {
             ctx.result.stopped = true;
             break;
         }
@@ -9557,7 +10225,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
                 _ => ctx.result.failed += 1,
             },
             Err(e) => {
-                if ctx.stopped() || !ctx.result.no_image_model.is_empty() {
+                if ctx.stopped() || e.to_string() == STOPPED || !ctx.result.no_image_model.is_empty() {
                     ctx.set_status(&ch.key, "pending", "stopped");
                     ctx.result.stopped = true;
                     break;
@@ -9570,7 +10238,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         }
         on_progress(i + 1, total, ctx.result.failed);
     }
-    if s.tts && !ctx.result.stopped && !ctx.stopped() {
+    if s.tts && !ctx.result.stopped && !env.stopping() {
         // Enable TTS: after the image work, whatever it made of each chapter (a TTS failure never changes it)
         ctx.tts_pass(&chapters).await;
     }
@@ -9593,6 +10261,9 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No graceful Stop.
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn settings(pairs: Value) -> Settings {
         Settings::from_map(pairs.as_object().unwrap())
@@ -10580,7 +11251,7 @@ mod tests {
             names,
             [
                 "character_gender", "gender_male", "gender_female", "image_subjects_characters",
-                "image_subjects_backgrounds", "image_subjects_both", "style_reference", "reference_line",
+                "image_subjects_backgrounds", "image_subjects_both", "style_reference", "expand_style_reference", "reference_line",
                 "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line",
                 "priority_characters", "sheet_outfit_bare", "sheet_outfit_with"
             ]
@@ -10956,7 +11627,7 @@ mod tests {
 
     #[test]
     fn generated_image_style_uses_the_picked_generated_picture_else_the_first() {
-        let labels: Vec<&str> = STYLE_REFERENCE_OPTIONS.iter().map(|(_, l)| *l).collect();
+        let labels: Vec<&str> = style_reference_options(&Settings::default()).iter().map(|(_, l)| *l).collect();
         assert_eq!(
             labels,
             vec!["None", "Halgakos (human)", "Halgakos (full features)", "Lilith", "Book's own image", "Generated image", "Your own image"]
@@ -11744,6 +12415,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -11814,6 +12486,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -11867,6 +12540,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12187,6 +12861,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12256,6 +12931,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12290,6 +12966,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12313,6 +12990,7 @@ mod tests {
         assert!(!missing.iter().any(|(n, _)| n == "Silver Key"));
         let run = RefOptions { names: None, regenerate: false, profile: true, art: true, expand: false };
         ctx.refs.picked = Some(vec!["Silver Key".to_string()]);
+        ctx.refs.save(out).unwrap();
         let chapters = ctx.chapters.clone();
         ctx.build_references_with(&chapters, &run).await.unwrap();
         assert_eq!((text.seen.lock().unwrap().len(), server.seen.lock().unwrap().len()), (1, 1));
@@ -12490,6 +13168,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12572,6 +13251,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         // nothing listens here: every image request fails at once
@@ -12610,6 +13290,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12645,6 +13326,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12684,6 +13366,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12692,6 +13375,7 @@ mod tests {
         let plan = sheet_plan(&outfits_profile(), Some(1));
         let old = ctx.refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
         ctx.refs.record_sheet(&old, &plan[0], 0);
+        ctx.refs.save(out).unwrap();
         let names = vec!["Mira".to_string(), "Hana".to_string(), "Silver Key".to_string()];
         let options = RefOptions { names: Some(names.clone()), regenerate: true, profile: false, art: true, expand: false };
         let chapters = ctx.chapters.clone();
@@ -12728,6 +13412,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12783,6 +13468,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12873,6 +13559,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12936,6 +13623,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -12972,6 +13660,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };
@@ -13025,6 +13714,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let r = fix_picture(&env, name, "Fix the hands.", |_, _, _| {}).await.unwrap();
@@ -13048,6 +13738,350 @@ mod tests {
         assert!(fix_picture(&env, "ch1_img2.gif", "x", |_, _, _| {}).await.is_err());
     }
 
+    /// Fix selected / Regenerate selected: in parallel, one failed picture does not end the rest, the progress moves
+    /// with every picture.
+    #[tokio::test]
+    async fn selected_pictures_are_redrawn_in_parallel_and_a_failed_one_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        chapter_picture_book(out);
+        let folder = interactive_dir(out);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 40).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let names: Vec<String> = (1..=5).map(|i| format!("ch1_img{i}.png")).collect();
+        let records: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"file": n, "status": "completed", "prompt": "Mira waits.", "scene": ["Mira"], "refs": [], "aspect_ratio": "3:4"}))
+            .collect();
+        write_json_atomic(&progress_path(out), &json!({"chapters": {"ch1": {"chapter": 1, "status": "completed", "images": records}}})).unwrap();
+        let reset = || {
+            for n in &names[..4] {
+                std::fs::write(folder.join(n), png.get_ref()).unwrap();
+            }
+        };
+        reset(); // the fifth picture's file is missing
+        let server = fake_images(Some(std::time::Duration::from_millis(120))).await;
+        let st = stores(out);
+        let patch = |v: Value| st.config.patch(v.as_object().unwrap()).unwrap();
+        patch(json!({"delay": 0, "batch_translation": false, "interactive_images_image_model": "fake-image", "use_inpainter_keys": true,
+            "inpainter_keys": [{"provider": "openai", "model": "fake-image", "api_key": "k", "custom_endpoint": server.base}]}));
+        let cancel = CancellationToken::new();
+        let soft = std::sync::atomic::AtomicBool::new(false);
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            soft_stop: &soft,
+            data_dir: out,
+        };
+        let mut steps = Vec::new();
+        let r = redraw_pictures(&env, &names, None, |d, t, f| steps.push((d, t, f))).await.unwrap();
+        assert_eq!((r.images, r.failed, r.stopped), (4, 1, false));
+        assert!(r.redraw_failed.starts_with("4 of 5 pictures regenerated, 1 failed (ch1_img5.png: the picture file is missing"), "{}", r.redraw_failed);
+        assert_eq!((steps.first(), steps.last(), steps.len()), (Some(&(0, 5, 0)), Some(&(5, 5, 1)), 6));
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) > 1, "Batch Translation off: still several at once");
+        for n in &names[..4] {
+            assert_eq!(picture_record(out, n)["versions"].as_array().unwrap().len(), 2, "every record keeps its versions");
+        }
+        // Fix selected: the one text for every picture, one at a time when the setting says so
+        reset();
+        patch(json!({"interactive_images_image_workers": 1}));
+        server.peak.store(0, std::sync::atomic::Ordering::SeqCst);
+        server.seen.lock().unwrap().clear();
+        let twice = [names[0].clone(), names[1].clone(), names[0].clone()];
+        let r = redraw_pictures(&env, &twice, Some("Fix the hands."), |_, _, _| {}).await.unwrap();
+        assert_eq!((r.images, r.redraw_failed.as_str(), r.recompile), (2, "", false));
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(server.seen.lock().unwrap().iter().all(|(text, images)| text == "Fix the hands." && images.len() == 1));
+        // a compiled book is compiled again after the job; Stop leaves the pictures as they are
+        std::fs::write(out.join("Book.epub"), "x").unwrap();
+        reset();
+        assert!(redraw_pictures(&env, &names[..1], Some("Fix."), |_, _, _| {}).await.unwrap().recompile);
+        reset();
+        // (a graceful stop: the picture under way, one at a time here, is finished and no other is started)
+        let r = redraw_pictures(&env, &names[..3], Some("Fix."), |_, _, _| soft.store(true, std::sync::atomic::Ordering::SeqCst)).await.unwrap();
+        assert!(r.stopped && !r.recompile && r.images == 0, "stopped before the first one");
+        soft.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = redraw_pictures(&env, &names[..3], Some("Fix."), |d, _, _| soft.store(d == 1, std::sync::atomic::Ordering::SeqCst)).await.unwrap();
+        assert!(r.stopped && r.images == 1);
+        reset();
+        soft.store(false, std::sync::atomic::Ordering::SeqCst);
+        cancel.cancel();
+        let r = redraw_pictures(&env, &names[..2], Some("Fix."), |_, _, _| {}).await.unwrap();
+        assert!(r.stopped && !r.recompile && r.images == 0);
+        assert_eq!(&std::fs::read(folder.join(&names[0])).unwrap(), png.get_ref());
+    }
+
+    /// The settings of a card job whose text and image requests go to the fake servers.
+    fn card_config(images: &FakeImages, text: &FakeText) -> Value {
+        let mut cfg = text_config(text);
+        for (k, v) in json!({"delay": 0, "interactive_images_reference_sheets": 1, "interactive_images_image_model": "fake-image",
+            "use_inpainter_keys": true, "interactive_images_style_reference": "none",
+            "inpainter_keys": [{"provider": "openai", "model": "fake-image", "api_key": "k", "custom_endpoint": images.base}]})
+        .as_object()
+        .unwrap()
+        {
+            cfg[k] = v.clone();
+        }
+        cfg
+    }
+
+    /// Regenerate profiles and art of the ticked cards: a finished card is saved (with its undo step) and told at once,
+    /// Stop (forced or graceful) keeps it and starts no other.
+    #[tokio::test]
+    async fn a_stopped_card_job_keeps_the_finished_cards() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for forced in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path();
+            let server = fake_images(Some(std::time::Duration::from_millis(60))).await;
+            let text = fake_text(vec!["{\"appearance\": {\"hair\": \"red\"}, \"outfits\": []}"]).await;
+            let st = stores(out);
+            let mut cfg = card_config(&server, &text);
+            cfg["batch_translation"] = json!(false);   // one request at a time
+            st.config.patch(cfg.as_object().unwrap()).unwrap();
+            let mut refs = References::default();
+            let old = refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+            refs.set_profile_from("Hana", "My own text.", "edited");
+            refs.save(out).unwrap();
+            let (cancel, soft) = (CancellationToken::new(), AtomicBool::new(false));
+            let env = RunEnv {
+                config: &st.config,
+                providers: &st.providers,
+                bus: &st.bus,
+                glossary: &st.glossary,
+                progress: &st.progress,
+                book: &st.book,
+                job_id: "job",
+                cancel: &cancel,
+                soft_stop: &soft,
+                data_dir: out,
+            };
+            let names: Vec<String> = ["Mira", "Hana", "Tomas"].map(String::from).to_vec();
+            let steps = Mutex::new(Vec::new());
+            let stop = |done: usize, total: usize, failed: usize| {
+                steps.lock().unwrap().push((done, total, failed));
+                if done == 1 {
+                    // what is told is already saved
+                    assert!(References::load(out).profile_text("Mira").contains("red") || !References::load(out).character_images("Mira").1.contains(&old));
+                    if forced { cancel.cancel() } else { soft.store(true, Ordering::SeqCst) }
+                }
+            };
+            // the profiles: Mira's is kept, Hana's own text stays
+            let r = build_card_references(&env, Some(&names), CardStep::Profile, 1, stop).await.unwrap();
+            assert!(r.stopped && r.images == 1, "forced {forced}: {} done", r.images);
+            assert_eq!(text.seen.lock().unwrap().len(), 1);
+            let saved = References::load(out);
+            assert!(saved.profile_text("Mira").contains("red"));
+            assert_eq!(saved.profile_text("Hana"), "My own text.");
+            assert_eq!(steps.lock().unwrap()[..2], [(0, 3, 0), (1, 3, 0)]);
+            if forced {
+                continue;
+            }
+            // the art: Mira's new sheet is a new version, the old one is kept
+            soft.store(false, Ordering::SeqCst);
+            let r = build_card_references(&env, Some(&names), CardStep::Art, 1, stop).await.unwrap();
+            assert!(r.stopped && r.images == 1);
+            assert_eq!(server.seen.lock().unwrap().len(), 1);
+            let saved = References::load(out);
+            assert_eq!(saved.art_versions("Mira").len(), 2);
+            assert!(saved.character_images("Hana").1.is_empty());
+            // both at once, not stopped: every card gets its profile, then its art
+            soft.store(false, Ordering::SeqCst);
+            st.config.patch(json!({"batch_translation": true, "batch_size": 5}).as_object().unwrap()).unwrap();
+            let r = build_card_references(&env, Some(&names), CardStep::Both, 1, |_, _, _| {}).await.unwrap();
+            assert_eq!((r.images, r.failed, r.stopped), (3, 0, false));
+            assert!(server.peak.load(Ordering::SeqCst) > 1, "in parallel with batch mode");
+            let saved = References::load(out);
+            assert_eq!(saved.art_versions("Mira").len(), 3);
+            assert!(saved.profile_text("Hana").contains("red") && !saved.character_images("Tomas").1.is_empty());
+            // Generate references: nothing is missing now, nothing is asked
+            let asked = (server.seen.lock().unwrap().len(), text.seen.lock().unwrap().len());
+            let r = build_card_references(&env, None, CardStep::Both, 1, |_, total, _| assert_eq!(total, 0)).await.unwrap();
+            assert_eq!((r.images, r.stopped), (0, false));
+            assert_eq!(asked, (server.seen.lock().unwrap().len(), text.seen.lock().unwrap().len()));
+        }
+    }
+
+    /// The page stays usable while a card job runs: what is edited meanwhile is not undone by the job's saves.
+    #[tokio::test]
+    async fn an_edit_made_while_a_card_job_runs_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let own = out.join("own.png");
+        image::DynamicImage::new_rgb8(10, 10).save(&own).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let text = fake_text(vec!["{\"appearance\": {\"hair\": \"red\"}, \"outfits\": []}"]).await;
+        let st = stores(out);
+        let mut cfg = card_config(&server, &text);
+        cfg["batch_translation"] = json!(false);
+        st.config.patch(cfg.as_object().unwrap()).unwrap();
+        let mut refs = References::default();
+        refs.add_generated_image(out, "Mira", b"\x89PNG-old", "png").unwrap();
+        refs.add_generated_image(out, "Hana", b"\x89PNG-old", "png").unwrap();
+        refs.save(out).unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            soft_stop: &RUNNING,
+            data_dir: out,
+        };
+        let names: Vec<String> = ["Mira", "Hana", "Tomas"].map(String::from).to_vec();
+        for step in [CardStep::Profile, CardStep::Art] {
+            // Mira is done, Hana and Tomas are still to come
+            let edit = |done: usize, total: usize, _: usize| {
+                if (done, total) != (1, 3) {
+                    return;
+                }
+                let _guard = references_lock();
+                let mut refs = References::load(out);
+                refs.set_character_priority("Tomas", 3);
+                refs.set_profile_from("Mira", "My own text.", "edited");
+                if step == CardStep::Art {
+                    refs.art_change(out, "Hana", crate::interactive_images_art::ART_STEP_ADD_OWN, |r| {
+                        r.add_reference_image(out, &own, Some("Hana")).unwrap()
+                    });
+                }
+                refs.save(out).unwrap();
+            };
+            let r = build_card_references(&env, Some(&names), step, 1, edit).await.unwrap();
+            assert_eq!((r.images, r.failed), (3, 0), "{step:?}");
+            let saved = References::load(out);
+            assert_eq!(saved.priority, [("Tomas".to_string(), 3)], "{step:?}");
+            assert_eq!(saved.profile_text("Mira"), "My own text.");
+            assert!(saved.profile_text("Hana").contains("red"));
+        }
+        let saved = References::load(out);
+        let (own_pictures, drawn) = saved.character_images("Hana");
+        assert_eq!((own_pictures.len(), drawn.len()), (1, 1));
+        // the old sheet, that with the own picture, the new sheet
+        assert_eq!(saved.art_versions("Hana").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn expand_draws_one_new_picture_from_the_cropped_reference_and_it_can_be_selected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let own = out.join("own.png");
+        image::DynamicImage::new_rgb8(100, 50).save(&own).unwrap();
+        let server = fake_images(Some(std::time::Duration::from_millis(20))).await;
+        let text = fake_text(vec!["{}"]).await;
+        let st = stores(out);
+        let mut cfg = card_config(&server, &text);
+        cfg["interactive_images_style_reference"] = json!("custom");
+        cfg["interactive_images_style_reference_path"] = json!(own.to_string_lossy());
+        cfg[STYLE_REFERENCE_CROPS_KEY] = Value::Object(with_style_reference_crop(&Map::new(), &own, Some(&json!([0.5, 0, 1, 1]))).unwrap());
+        st.config.patch(cfg.as_object().unwrap()).unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            soft_stop: &RUNNING,
+            data_dir: out,
+        };
+        let first = expand_style_reference(&env, |_, _, _| {}).await.unwrap().expanded;
+        let second = expand_style_reference(&env, |_, _, _| {}).await.unwrap().expanded;
+        assert!(first.ends_with("art_style_expanded_1.png") && second.ends_with("art_style_expanded_2.png"), "none replaced");
+        assert!(Path::new(&second).is_absolute());
+        let sent = server.seen.lock().unwrap()[0].clone();
+        assert_eq!(sent.0, EXPAND_STYLE_TEXT);
+        assert_eq!(sent.1.len(), 1);
+        let crop = image::load_from_memory(&sent.1[0]).unwrap();
+        assert_eq!((crop.width(), crop.height()), (50, 50));
+        // stored: listed and used, the crop of the other picture and its path stay
+        let read = || Settings::from_map(&st.config.get_all().unwrap());
+        assert!(!style_reference_options(&read()).iter().any(|o| o.0 == STYLE_REFERENCE_EXPANDED));
+        std::fs::copy(&own, &second).unwrap();
+        st.config.patch(&expanded_style_settings(&second)).unwrap();
+        let s = read();
+        assert_eq!(style_reference_options(&s).last(), Some(&(STYLE_REFERENCE_EXPANDED, "Expanded reference")));
+        assert_eq!(style_reference_file(&s, Some(out), &References::default(), None), Some(PathBuf::from(&second)));
+        assert_eq!(s.style_reference_path, own.to_string_lossy());
+        // no picture: the reason, and no request
+        st.config.patch(json!({"interactive_images_style_reference": "none"}).as_object().unwrap()).unwrap();
+        let error = expand_style_reference(&env, |_, _, _| {}).await.unwrap_err();
+        assert_eq!(error.to_string(), "the selected art style reference has no picture");
+        assert_eq!(server.seen.lock().unwrap().len(), 2);
+        // Stop drops the request: no file, no error
+        st.config.patch(json!({"interactive_images_style_reference": "expanded"}).as_object().unwrap()).unwrap();
+        cancel.cancel();
+        let r = expand_style_reference(&env, |_, _, _| {}).await.unwrap();
+        assert!(r.stopped && r.expanded.is_empty());
+        assert!(!Path::new(&second).with_file_name("art_style_expanded_3.png").exists());
+    }
+
+    #[test]
+    fn the_art_style_picture_is_cropped_in_a_copy() {
+        assert_eq!(coerce_crop_box(&json!([0, 0, 1, 1])), None);
+        assert_eq!(coerce_crop_box(&json!([0.5, 0, 0.502, 1])), None);
+        assert_eq!(coerce_crop_box(&json!([0.1, 0.2, 0.3])), None);
+        assert_eq!(coerce_crop_box(&json!([-1, 0.123456, 0.5, 2])), Some([0.0, 0.12346, 0.5, 1.0]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("style.png");
+        image::DynamicImage::new_rgb8(100, 200).save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let crops = with_style_reference_crop(&Map::new(), &path, Some(&json!([0.1, 0.25, 0.6, 0.75]))).unwrap();
+        let key = path.to_string_lossy().replace('\\', "/");
+        assert_eq!(crops[&key], json!({"box": [0.1, 0.25, 0.6, 0.75], "bytes": before.len()}));
+        let s = settings(json!({"interactive_images_style_reference": "custom", "interactive_images_style_reference_path": path.to_string_lossy(),
+            STYLE_REFERENCE_CROPS_KEY: crops}));
+        let sent = style_reference_file(&s, None, &References::default(), None).unwrap();
+        assert_ne!(sent, path);
+        assert_eq!(image::image_dimensions(&sent).unwrap(), (50, 100));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the picture itself is never changed");
+        // another file under the same name has no crop; Reset removes it
+        image::DynamicImage::new_rgb8(300, 200).save(&path).unwrap();
+        assert_eq!(style_reference_file(&s, None, &References::default(), None).unwrap(), path);
+        assert!(with_style_reference_crop(&crops, &path, None).unwrap().is_empty());
+        // a built-in picture is stored by its name; the list keeps at most 100 (gone files leave first)
+        let builtin = builtin_style_reference_path("lilith").unwrap();
+        assert_eq!(style_reference_crop_key(&builtin), "builtin:lilith.jpg");
+        let many: Map<String, Value> = (0..100).map(|i| (format!("C:/gone/{i}.png"), json!({"box": [0, 0, 0.5, 0.5], "bytes": 1}))).collect();
+        let kept = with_style_reference_crop(&many, &builtin, Some(&json!([0, 0, 0.5, 0.5]))).unwrap();
+        assert!(kept.len() == 100 && kept.contains_key("builtin:lilith.jpg"));
+    }
+
+    #[test]
+    fn thumbnails_are_small_copies_made_once_per_state_of_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("p.png");
+        image::DynamicImage::new_rgb8(600, 800).save(&path).unwrap();
+        let small = picture_thumbnail(&path, 200).unwrap();
+        assert_eq!(image::image_dimensions(&small).unwrap(), (150, 200));
+        assert_eq!(picture_thumbnail(&path, 200).unwrap(), small);
+        assert!(picture_thumbnail(&path, 900).is_none(), "already small: the picture itself is sent");
+        // a JPEG named .png (some image models answer with one)
+        let named = tmp.path().join("jpeg.png");
+        image::DynamicImage::new_rgb8(400, 300).save_with_format(&named, image::ImageFormat::Jpeg).unwrap();
+        let third = picture_thumbnail(&named, 200).unwrap();
+        assert_eq!(image::image_dimensions(&third).unwrap(), (200, 150));
+        // drawn again under the same name: another thumbnail
+        image::DynamicImage::new_rgb8(800, 601).save(&path).unwrap();
+        let again = picture_thumbnail(&path, 200).unwrap();
+        assert_ne!(again, small);
+        for f in [small, again, third] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
     #[tokio::test]
     async fn stop_ends_every_version_being_drawn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -13065,6 +14099,7 @@ mod tests {
             book: &st.book,
             job_id: "job",
             cancel: &cancel,
+            soft_stop: &RUNNING,
             data_dir: out,
         };
         let route = ImageRoute::OpenAiChat { base: server.base.clone(), api_key: String::new(), model: "fake-image".into() };

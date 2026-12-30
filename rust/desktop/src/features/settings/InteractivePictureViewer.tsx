@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
 
 /**
@@ -7,10 +7,10 @@ import { Modal } from "../../components/Modal";
  * gallery's "Open full size". It opens fitted to the window; Ctrl+wheel or + / − zoom (the wheel alone zooms
  * while the picture fits; zoomed, it scrolls), drag pans, 0 or a double-click fits, 1 shows 100 %. ← / → go
  * through the set, ↑ / ↓ to the previous / next character (from a card), Esc closes; every new picture starts
- * fitted.
+ * fitted. The window takes the picture's shape, up to the size of the screen.
  */
 
-/** The hint under the picture (PySide6 VIEWER_HINT, verbatim). */
+/** The ⓘ tooltip (PySide6 VIEWER_HINT, verbatim). */
 export const VIEWER_HINT =
   "Ctrl+wheel or + / − zoom (the wheel alone zooms while the picture fits) · drag to pan · 0 or double-click fits · " +
   "1 = 100% · ← / → pictures · ↑ / ↓ characters · Esc closes";
@@ -38,6 +38,10 @@ export interface ViewerItem {
   src: string;
   /** "<character> — <sheet label> (n / m)", or a chapter picture's caption. */
   title: string;
+  /** The picture's size when it is known (the window opens in its shape), and a small copy shown until it is loaded. */
+  width?: number;
+  height?: number;
+  thumb?: string;
 }
 
 /** A viewer button (or a card picture menu item); `items` makes it a submenu (Regenerate sheet from…). */
@@ -53,7 +57,12 @@ export interface PictureAction {
 }
 
 const BTN =
-  "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
+  "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2 py-1 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
+/** The window around the picture: its padding, border and gaps, and across also ◀ / ▶. */
+const CHROME_W = 88;
+const CHROME_H = 40;
+/** ◀ / ▶ beside the picture. */
+const SIDE_BTN = "flex w-7 shrink-0 items-center justify-center self-stretch rounded-[7px] text-[13px] text-muted hover:bg-card-hover hover:text-fg disabled:opacity-25";
 
 /** A button that opens a small menu of choices above itself (the viewer's Regenerate sheet from…). */
 function SubmenuButton({ action }: { action: PictureAction }) {
@@ -97,21 +106,34 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
 }) {
   const item = items[Math.min(Math.max(index, 0), items.length - 1)];
   const box = useRef<HTMLDivElement>(null);
+  const tools = useRef<HTMLDivElement>(null);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
-  const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  // the most room the picture can take: the screen without the window's own title and buttons
+  const [room, setRoom] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   // null = fitted (a new picture starts fitted)
   const [zoom, setZoom] = useState<number | null>(null);
   useEffect(() => { setZoom(null); setNatural(null); }, [item?.id, item?.src]);
   useLayoutEffect(() => {
     const el = box.current;
-    if (!el) return;
-    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const panel = el?.closest<HTMLElement>(".modal-panel");
+    const overlay = panel?.parentElement;
+    if (!el || !panel || !overlay) return;
+    const measure = () => {
+      const pad = getComputedStyle(overlay);
+      const w = overlay.clientWidth - parseFloat(pad.paddingLeft || "0") * 2 - CHROME_W;
+      const h = overlay.clientHeight - parseFloat(pad.paddingTop || "0") * 2 - CHROME_H
+        - ((panel.firstElementChild as HTMLElement | null)?.offsetHeight ?? 0) - (tools.current?.offsetHeight ?? 0);
+      setRoom((r) => (Math.abs(r.w - w) < 1 && Math.abs(r.h - h) < 1 ? r : { w, h }));
+    };
     measure();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(el);
+    observer?.observe(overlay);
+    if (tools.current) observer?.observe(tools.current);
     return () => observer?.disconnect();
   }, []);
-  const fit = fitScale(natural?.w ?? 0, natural?.h ?? 0, size.w, size.h);
+  const known = natural ?? (item?.width && item.height ? { w: item.width, h: item.height } : null);
+  // a small picture is not blown up
+  const fit = Math.min(1, fitScale(known?.w ?? 0, known?.h ?? 0, room.w, room.h));
   const scale = zoom ?? fit;
   const zoomBy = useCallback((dir: 1 | -1) => setZoom((z) => stepZoom(z ?? fit, fit, dir)), [fit]);
   const go = useCallback((delta: number) => {
@@ -188,44 +210,52 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
   }, []);
 
   if (!item) return null;
-  const width = natural ? Math.max(1, Math.round(natural.w * scale)) : undefined;
-  const height = natural ? Math.max(1, Math.round(natural.h * scale)) : undefined;
+  const width = known ? Math.max(1, Math.round(known.w * scale)) : undefined;
+  const height = known ? Math.max(1, Math.round(known.h * scale)) : undefined;
+  // the box is the picture's size (it grows with the zoom until the screen is full, then scrolls)
+  const boxStyle = known && room.w > 0 && room.h > 0
+    ? { width: Math.min(room.w, Math.round(known.w * Math.max(scale, fit))), height: Math.min(room.h, Math.round(known.h * Math.max(scale, fit))) }
+    : { width: 320, height: 320 };
   return (
-    <Modal onClose={onClose} label={item.title} maxWidth={1600} maxHeight={1200} fill
-      className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-3 shadow-[var(--shadow)]">
-      <div className="flex items-center gap-2">
-        <h3 className="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-fg" data-testid="viewer-title">{item.title}</h3>
-        <button type="button" className={BTN} aria-label="Close the viewer" title="Close (Esc)" onClick={onClose}><X size={13} /></button>
-      </div>
-      <div ref={box} data-testid="viewer-box"
-        className={`mt-2 min-h-0 flex-1 rounded-[8px] bg-black/30 ${fitted ? "flex items-center justify-center overflow-hidden" : "overflow-auto cursor-grab"}`}
-        onMouseDown={onMouseDown} onDoubleClick={() => setZoom(null)}>
-        <img key={item.src} src={item.src} alt={item.title} draggable={false} data-testid="viewer-picture"
-          className={fitted ? "" : "m-auto block"} style={{ width, height, maxWidth: "none" }}
-          onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />
-      </div>
-      <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        <button type="button" className={BTN} disabled={index <= 0} title="Previous picture (←)" aria-label="Previous picture" onClick={() => go(-1)}>◀</button>
-        <button type="button" className={BTN} disabled={index >= items.length - 1} title="Next picture (→)" aria-label="Next picture" onClick={() => go(1)}>▶</button>
-        <span className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+    <Modal onClose={onClose} label={item.title} maxWidth={4000}
+      className="w-fit! max-h-full! max-w-full! rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-2.5 shadow-[var(--shadow)]">
+      <div className="flex items-center gap-1">
+        <h3 className="w-0 flex-1 truncate text-[12.5px] font-semibold text-fg" data-testid="viewer-title" title={item.title}>{item.title}</h3>
         <button type="button" className={BTN} title="Zoom out (−)" aria-label="Zoom out" onClick={() => zoomBy(-1)}>−</button>
-        <span className="w-12 text-center text-[12px] text-muted" data-testid="viewer-zoom">{Math.round(scale * 100)}%</span>
+        <span className="w-10 text-center text-[11.5px] text-muted tabular-nums" data-testid="viewer-zoom">{Math.round(scale * 100)}%</span>
         <button type="button" className={BTN} title="Zoom in (+)" aria-label="Zoom in" onClick={() => zoomBy(1)}>+</button>
         <button type="button" className={BTN} title="Fit the window (0 or double-click)" onClick={() => setZoom(null)}>Fit</button>
         <button type="button" className={BTN} title="Actual size (1)" onClick={() => setZoom(1)}>100%</button>
-        {actions.length > 0 && <span className="mx-1 h-4 w-px bg-[var(--hairline)]" />}
+        <span className="cursor-help px-1 text-[12.5px] text-muted" title={VIEWER_HINT} aria-label={VIEWER_HINT} role="note" data-testid="viewer-hint">ⓘ</span>
+        <button type="button" className={BTN} aria-label="Close the viewer" title="Close (Esc)" onClick={onClose}><X size={13} /></button>
+      </div>
+      <div className="mt-2 flex justify-center gap-1">
+        <button type="button" className={SIDE_BTN} disabled={index <= 0} title="Previous picture (←)" aria-label="Previous picture" onClick={() => go(-1)}><ChevronLeft size={18} /></button>
+        <div className="flex min-w-0 flex-1 justify-center">
+          <div ref={box} data-testid="viewer-box" style={boxStyle}
+            className={`shrink-0 rounded-[6px] ${fitted ? "flex items-center justify-center overflow-hidden" : "overflow-auto cursor-grab"}`}
+            onMouseDown={onMouseDown} onDoubleClick={() => setZoom(null)}>
+            <img key={item.src} src={item.src} alt={item.title} draggable={false} data-testid="viewer-picture" decoding="async"
+              className={fitted ? "" : "m-auto block"}
+              style={{ width, height, maxWidth: "none", ...(!natural && item.thumb ? { background: `url("${item.thumb}") center / 100% 100%` } : {}) }}
+              onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />
+          </div>
+        </div>
+        <button type="button" className={SIDE_BTN} disabled={index >= items.length - 1} title="Next picture (→)" aria-label="Next picture" onClick={() => go(1)}><ChevronRight size={18} /></button>
+      </div>
+      <div ref={tools} className="mt-2 flex flex-wrap items-center gap-1" data-testid="viewer-actions">
         {actions.map((a) => a.text
-          ? <span key={a.label} className="px-1 text-[12px] text-muted" title={a.title} data-testid="viewer-action-text">{a.label}</span>
+          ? <span key={a.label} className="px-0.5 text-[11.5px] text-muted tabular-nums" title={a.title} data-testid="viewer-action-text">{a.label}</span>
           : a.items
           ? <SubmenuButton key={a.label} action={a} />
           : (
-            <button key={a.label} type="button" className={`${BTN}${a.danger ? " text-danger" : ""}`} disabled={a.disabled} title={a.title}
+            <button key={a.label} type="button" className={`${BTN}${a.danger ? " text-danger" : ""}${/[◀▶]/.test(a.label) ? " [font-variant-emoji:text]" : ""}`} disabled={a.disabled} title={a.title}
               onClick={a.onClick}>
               {a.label}
             </button>
           ))}
         {status && (
-          <span className="ml-1 flex items-center gap-1.5 text-[12px] font-medium text-accent" role="status" data-testid="viewer-status">
+          <span className="ml-1 flex items-center gap-1.5 text-[11.5px] font-medium whitespace-nowrap text-accent" role="status" data-testid="viewer-status">
             <span className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden />
             {status}
           </span>
@@ -233,7 +263,6 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
         {/* PySide6's viewer ends its buttons with Close */}
         <button type="button" className={`${BTN} ml-auto`} title="Close (Esc)" onClick={onClose}>Close</button>
       </div>
-      <div className="mt-1.5 text-[11px] text-muted" data-testid="viewer-hint">{VIEWER_HINT}</div>
     </Modal>
   );
 }
