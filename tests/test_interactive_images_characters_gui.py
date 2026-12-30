@@ -132,6 +132,7 @@ def test_the_menu_lists_the_glossary_characters_with_their_glossary_line_and_the
         'interactive_images_skip_unspecified_art': True, 'interactive_images_auto_expand': True,
         'interactive_images_auto_expand_mode': 'characters', 'interactive_images_auto_expand_custom_types': [],
         'interactive_images_style_reference': 'none', 'interactive_images_style_reference_path': '',
+        'interactive_images_style_reference_expanded': [],
         'interactive_images_style_reference_expanded_path': '', 'interactive_images_style_reference_crops': {}}
     # minimum letters (the compliance slider): Tomas has 5 letters, Mira and Hana 4
     assert editor.min_slider.maximum() == 10 and editor.min_slider.objectName() == 'interactive_images_reference_min_chars'
