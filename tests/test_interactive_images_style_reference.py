@@ -64,7 +64,7 @@ def test_the_choices_their_labels_and_the_default():
     assert core.STYLE_REFERENCE_OPTIONS == (
         ('none', 'None'), ('halgakos_human', 'Halgakos (human)'), ('halgakos_features', 'Halgakos (full features)'),
         ('lilith', 'Lilith'), ('book', "Book's own image"), ('generated', 'Generated image'),
-        ('custom', 'Your own image'))
+        ('custom', 'Your own image'), ('expanded', 'Expanded reference'))
     # the owner's choice: Halgakos (human) unless changed
     assert core.DEFAULTS[core.STYLE_REFERENCE_KEY] == core.STYLE_REFERENCE_DEFAULT == 'halgakos_human'
     assert core.DEFAULTS[core.STYLE_REFERENCE_PATH_KEY] == ''
