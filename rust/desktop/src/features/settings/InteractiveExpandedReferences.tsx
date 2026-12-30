@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { Modal } from "../../components/Modal";
+import { Modal, useEscape } from "../../components/Modal";
 import type { InteractiveExpandedReference } from "../../lib/api";
 import { CROP_LABEL, CROP_TIP } from "./InteractiveCropImage";
 
@@ -15,6 +15,7 @@ export const ADD_PICTURES_LABEL = "📁 Add pictures…";
 
 /** "3 pictures, 2 in rotation". */
 export function expandedCountText(items: InteractiveExpandedReference[]): string {
+  if (!items.length) return "No pictures";
   return `${items.length} picture${items.length === 1 ? "" : "s"}, ${items.filter((i) => i.on).length} in rotation`;
 }
 
@@ -39,7 +40,7 @@ export function ExpandedReferencesModal({ items, src, note, onOpen, onTick, onCr
   onAdd: () => void;
   onClose: () => void;
 }) {
-  const all = items.length > 0 && items.every((i) => i.on);
+  useEscape(EXPANDED_GALLERY_TITLE, onClose);
   return (
     <Modal onClose={onClose} label={EXPANDED_GALLERY_TITLE} maxWidth={980} maxHeight={820}
       className="max-h-full! rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-4 shadow-[var(--shadow)]">
@@ -47,7 +48,8 @@ export function ExpandedReferencesModal({ items, src, note, onOpen, onTick, onCr
         <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{EXPANDED_GALLERY_TITLE}</h3>
         <span className="flex-1 text-[12px] whitespace-nowrap text-muted" data-testid="expanded-count">{expandedCountText(items)}</span>
         <button type="button" className={BTN} title="Add picture files of your own to the rotation" onClick={onAdd}>{ADD_PICTURES_LABEL}</button>
-        <button type="button" className={BTN} disabled={items.length === 0} onClick={() => onTick(items, !all)}>{all ? "Select none" : "Select all"}</button>
+        <button type="button" className={BTN} disabled={items.every((i) => i.on)} onClick={() => onTick(items, true)}>Select all</button>
+        <button type="button" className={BTN} disabled={!items.some((i) => i.on)} onClick={() => onTick(items, false)}>Select none</button>
         <button type="button" className={BTN} aria-label="Close the expanded references" onClick={onClose}><X size={13} /></button>
       </div>
       <p className="mt-1 text-[12px] text-muted">{EXPANDED_GALLERY_HINT}</p>

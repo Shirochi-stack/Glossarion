@@ -19,6 +19,8 @@ export const CREATE_SHEET_WORKING = "📋 Drawing the reference sheet…";
 export const createSheetDone = (alone: boolean): string =>
   `The reference sheet is in your expanded references${alone ? ", in rotation." : ". Tick it there to use it in the rotation."}`;
 
+export const EXPAND_STYLE_DONE = "The new picture is in your expanded references, in rotation.";
+
 export const GENERATE_REFERENCES_TITLE = "Generate references";
 export type ReferenceChoice = "profile" | "art" | "both";
 /** The ▾ of Generate all missing. */

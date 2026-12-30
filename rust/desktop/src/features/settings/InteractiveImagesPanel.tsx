@@ -22,7 +22,7 @@ import {
 } from "./InteractiveGallery";
 import {
   CREATE_SHEET_LABEL, CREATE_SHEET_TIP, CREATE_SHEET_TITLE, CREATE_SHEET_WORKING, createSheetDone, createSheetQuestion,
-  EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
+  EXPAND_STYLE_DONE, EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
   generateReferencesQuestion, type ReferenceChoice, REFERENCE_CHOICES, regenerateSelectedCharactersQuestion,
 } from "./interactiveQuestions";
 import { PictureViewer, type PictureAction, savePicture, type ViewerItem } from "./InteractivePictureViewer";
@@ -1494,6 +1494,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const [question, setQuestion] = useState<Question | null>(null);
   // Expand Art style reference / Create Reference sheet: why it was not done, or where the sheet is ('' = nothing to say)
   const [styleNote, setStyleNote] = useState("");
+  // the note is about a new picture: it links to the gallery
+  const [styleDrawn, setStyleDrawn] = useState(false);
   // the Expanded references: the pictures, their gallery and what its last change did
   const [expandedItems, setExpandedItems] = useState<InteractiveExpandedReference[]>([]);
   const [expandedOpen, setExpandedOpen] = useState(false);
@@ -1789,10 +1791,13 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       }
       if (mine.style) {
         const sheet = mine.style === CREATE_SHEET_JOB;
-        if (job.state === "done") {
-          void adoptExpandedPicture(api, mine.style).then((items) => { if (sheet) setStyleNote(createSheetDone(items.length === 1)); }).catch((e) => setStyleNote(String(e)));
-        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped: no reference sheet was made." : "Stopped: the art style reference is unchanged.");
-        else setStyleNote(job.error || "failed (see the log)");
+        // (a Stop that came after its picture: "stopped", with the picture)
+        if (job.outputs?.length) {
+          void adoptExpandedPicture(api, mine.style)
+            .then((items) => { setStyleDrawn(true); setStyleNote(sheet ? createSheetDone(items.length === 1) : EXPAND_STYLE_DONE); })
+            .catch((e) => { setStyleDrawn(false); setStyleNote(e instanceof Error ? e.message : String(e)); });
+        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped: no reference sheet was created." : "Stopped: the art style reference is unchanged.");
+        else setStyleNote(`${sheet ? "The reference sheet was not created" : "The art style reference was not expanded"}: ${job.error || "failed (see the log)"}`);
       } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
       readRefs();
     };
@@ -1916,10 +1921,13 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const styleOptions = [...(refs?.style_reference_options ?? [])];
   if ((hasExpanded || choice === STYLE_EXPANDED) && !styleOptions.some((o) => o.value === STYLE_EXPANDED)) styleOptions.push({ value: STYLE_EXPANDED, label: "Expanded reference" });
   const styleLabel = styleOptions.find((o) => o.value === choice)?.label ?? choice;
+  /** The note was about the picture before. */
+  const startStyleNote = () => { setStyleNote(""); setStyleDrawn(false); };
+  const openGallery = () => { setExpandedNote(""); setExpandedOpen(true); };
   const askExpand = () => setQuestion({
     title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION,
     onYes: () => {
-      setStyleNote("");
+      startStyleNote();
       void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, EXPAND_STYLE_JOB).then(setStyleNote);
     },
   });
@@ -1933,7 +1941,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     setQuestion({
       title: CREATE_SHEET_TITLE, message: createSheetQuestion(path.split(/[\\/]/).pop() ?? path),
       onYes: () => {
-        setStyleNote("");
+        startStyleNote();
         void startCardJob([], () => api.interactiveCreateSheet(bookRef, path), undefined, false, CREATE_SHEET_JOB).then(setStyleNote);
       },
     });
@@ -2210,7 +2218,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       <Section title="Art style" hint={refs.style_reference_hint}>
         <div className="flex flex-wrap items-center gap-3">
           <SelectDropdown label="Art style reference" value={choice} className="w-64"
-            options={styleOptions} onChange={(v) => setValue("interactive_images_style_reference", v)} />
+            options={styleOptions} onChange={(v) => { startStyleNote(); setValue("interactive_images_style_reference", v); }} />
           {!["none", "book", "generated", "custom", STYLE_EXPANDED].includes(choice) && (
             <Thumb shaped src={styleSrc(api.builtinStylePictureUrl(choice), STRIP_THUMB)} label={styleLabel}
               tip={`${styleLabel}\n${CLICK_TO_OPEN}`}
@@ -2285,7 +2293,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         )}
         {(hasExpanded || choice === STYLE_EXPANDED) && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <button type="button" className={BTN} data-testid="expanded-open" onClick={() => { setExpandedNote(""); setExpandedOpen(true); }}
+            <button type="button" className={BTN} data-testid="expanded-open" onClick={openGallery}
               title="The pictures that take turns as the art style">
               {EXPANDED_GALLERY_LABEL}
             </button>
@@ -2311,7 +2319,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           )}
           {cardJob?.style
             ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : EXPAND_STYLE_WORKING}</span>
-            : styleNote && <span className={`text-[12px] ${/^(The reference sheet is|Stopped:)/.test(styleNote) ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">{styleNote}</span>}
+            : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped:") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
+              {styleNote}
+              {styleDrawn && <> <button type="button" className="text-accent hover:underline" onClick={openGallery}>Open the gallery</button></>}
+            </span>}
         </div>
         <div>
           <div className="mb-1 text-[12.5px] font-medium text-fg">Your art-style pictures</div>

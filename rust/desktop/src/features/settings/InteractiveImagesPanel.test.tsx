@@ -1807,8 +1807,32 @@ describe("Expand Art style reference", () => {
     api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("done", { kind: "interactive_images_create_sheet", outputs: ["/out/reference_sheet_1.png"] })] });
     await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toContain("Tick it there to use it in the rotation"), { timeout: 3000 });
     expect(useSettings.getState().config.interactive_images_style_reference).toBe("halgakos_human");
-    // the gallery is reached from any choice
+    // the gallery is reached from any choice, and from the note; Escape closes it
     expect((await screen.findByTestId("expanded-summary")).textContent).toBe("2 pictures, 1 in rotation");
+    fireEvent.click(screen.getByRole("button", { name: "Open the gallery" }));
+    expect(screen.getByRole("dialog", { name: "Expanded references" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Expanded references" })).toBeNull();
+  });
+
+  it("a Stop that came after the picture still shows it, and a failure says what was not done", async () => {
+    const api = setup();
+    const button = (await screen.findByTestId("style-expand")) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await screen.findByTestId("style-expand-stop");
+    api.stored = [{ path: "/out/art_style_expanded_1.png", on: true, kind: "expanded" }];
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("stopped", { outputs: ["/out/art_style_expanded_1.png"] })] });
+    await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toContain("in your expanded references"), { timeout: 3000 });
+    expect(useSettings.getState().config).toMatchObject({ interactive_images_style_reference: "expanded", interactive_images_style_reference_expanded: api.stored });
+    api.interactiveExpandStyle.mockResolvedValueOnce(job("running", { id: "second" }));
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("failed", { id: "second", error: "no model" })] });
+    await waitFor(() => expect((screen.getByTestId("style-expand") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("style-expand"));
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toBe("The art style reference was not expanded: no model"), { timeout: 3000 });
+    expect(screen.queryByRole("button", { name: "Open the gallery" })).toBeNull();
   });
 
   it("the gallery ticks, adds, crops, removes and opens the pictures; the viewer saves the original", async () => {
@@ -1822,6 +1846,7 @@ describe("Expand Art style reference", () => {
     const tile = (name: string) => within(gallery).getByTestId(`expanded-tile-${name}`);
     fireEvent.click(within(tile("s.png")).getByRole("checkbox", { name: "Use in rotation" }));
     await waitFor(() => expect(within(gallery).getByTestId("expanded-count").textContent).toBe("2 pictures, 2 in rotation"));
+    expect((within(gallery).getByRole("button", { name: "Select all" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(gallery).getByRole("button", { name: "Select none" }));
     await waitFor(() => expect(api.interactiveExpandedReferences).toHaveBeenCalledWith({ action: "set_on", paths: ["/out/a.png", "/out/s.png"], on: false }));
     vi.mocked(pickPaths).mockResolvedValueOnce(["/mine/x.png"]);
@@ -1861,7 +1886,7 @@ describe("Expand Art style reference", () => {
     expect(api.stopJob).toHaveBeenCalledWith("x1", true);
     api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("failed", { error: "no image-capable model found" })] });
     act(() => useWorkspace.setState({ currentJob: null }));
-    await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toBe("no image-capable model found"), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByTestId("style-expand-note").textContent).toBe("The art style reference was not expanded: no image-capable model found"), { timeout: 3000 });
     expect(useSettings.getState().config.interactive_images_style_reference).toBe("halgakos_human");
   });
 });

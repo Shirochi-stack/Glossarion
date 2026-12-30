@@ -643,13 +643,7 @@ fn change_expanded_references(cfg: &glossarion_core::config::ConfigStore, body: 
         "" => Ok(Vec::new()),
         "add" => {
             refused = bad;
-            ii::update_expanded_references(cfg, false, |list| {
-                for path in good {
-                    if !list.iter().any(|e| e.is(path)) {
-                        list.push(ii::ExpandedReference::new(path, true, ii::EXPANDED_KIND_OWN));
-                    }
-                }
-            })
+            ii::add_own_pictures(cfg, &good)
         }
         "set_on" => ii::update_expanded_references(cfg, false, |list| {
             list.iter_mut().filter(|e| picked(e)).for_each(|e| e.on = on);
@@ -2208,6 +2202,9 @@ mod tests {
         let v = change_expanded_references(&cfg, &json!({"action": "set_on", "paths": [a], "on": false})).unwrap();
         assert_eq!(v["settings"]["interactive_images_style_reference_expanded_path"], json!(b), "the first in the rotation");
         assert_eq!(cfg.get_all().unwrap()["interactive_images_style_reference_expanded"], v["settings"]["interactive_images_style_reference_expanded"]);
+        // a listed picture added again is ticked again, and stays what and where it is
+        let v = change_expanded_references(&cfg, &json!({"action": "add", "paths": [a]})).unwrap();
+        assert_eq!((v["items"].as_array().unwrap().len(), &v["items"][0]["on"], &v["items"][0]["kind"]), (2, &json!(true), &json!("expanded")));
         // removed from the list only; the emptied gallery is not the art style any more
         cfg.patch(json!({"interactive_images_style_reference": "expanded"}).as_object().unwrap()).unwrap();
         let v = change_expanded_references(&cfg, &json!({"action": "remove", "paths": [a, b]})).unwrap();
