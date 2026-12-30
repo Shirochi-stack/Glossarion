@@ -460,7 +460,7 @@ def confirm_existing_images(owner, parent, sources, question='', title=''):
     if not text and not question:
         return True
     asked = '\n\n'.join((question, text.removesuffix(" Continue?"))).strip() if question else text
-    if not _ask(parent, title or core.EXISTING_IMAGES_TITLE, asked):
+    if not _ask(parent, question and title or core.EXISTING_IMAGES_TITLE, asked):
         return False
     if text:
         core.confirm_existing_images(sources)
@@ -2937,8 +2937,8 @@ class CharacterCard(QFrame):
         column.addWidget(self.head_row)
         column.addWidget(self.buttons_row)
         if editor.card_button_widths is None:   # one width whatever the label says: the buttons line up card to card
-            self.profile_btn.setText("Regenerate profile (9)")
-            self.art_btn.setText("Regenerate art (9)")
+            self.profile_btn.setText("Regenerate profile (99)")
+            self.art_btn.setText("Regenerate art (99)")
             editor.card_button_widths = self.profile_btn.sizeHint().width(), self.art_btn.sizeHint().width()
         for button, width in zip((self.profile_btn, self.art_btn), editor.card_button_widths):
             button.setMinimumWidth(width)
@@ -3914,6 +3914,9 @@ class ReferencesEditor(QWidget):
         self.expand_note.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         self.expand_note.hide()
         style_layout.addWidget(self.expand_note)
+        # the last expansion's outcome says nothing about another picture or another book
+        self.style_ref_combo.currentIndexChanged.connect(self._clear_expand_note)
+        self.book_combo.currentIndexChanged.connect(self._clear_expand_note)
         style_layout.addWidget(QLabel("This book's art-style images:"))
         style_row = QHBoxLayout()
         self.style_list = QListWidget()
@@ -4034,6 +4037,10 @@ class ReferencesEditor(QWidget):
         self.expand_note.setText(text)
         self.expand_note.setVisible(bool(text))
 
+    def _clear_expand_note(self, *_args):
+        if (self._running or {}).get('kind') != 'expand':
+            self._expand_note("")
+
     def _expand_clicked(self):
         if self.expand_stop.running:
             self.request_stop()
@@ -4054,11 +4061,14 @@ class ReferencesEditor(QWidget):
         owner_bridge, factory = run_bridge(self.owner), self.client_factory
 
         def prepare(config, output_dir, stop, log, batch):
+            # Your own image not saved yet: stored too, so it can be picked again
+            own = self.style_ref_path if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM else ''
+
             def work():
                 result = expand_style_reference(config, output_dir, stop_event=stop, log=log, client_factory=factory,
                                                 batch=batch)
                 if result.ok:   # kept by the app, not by this page: its window may be closed by now
-                    owner_bridge.style_expanded.emit(result.path)
+                    owner_bridge.style_expanded.emit(result.path, own)
                 return result
             return work
         if not self._launch(prepare, 'expand'):
@@ -7569,7 +7579,7 @@ class _RunBridge(QObject):
     fix_finished = Signal(str, object)     # output_dir, FixResult / RedrawResult or exception (Fix this image)
     picture_ready = Signal(str, object)    # output_dir, FixResult: one picture of a Fix / Regenerate selected
     state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
-    style_expanded = Signal(str)       # Expand Art style reference drew this picture
+    style_expanded = Signal(str, str)  # Expand Art style reference: the new picture, Your own image it was made from
     characters_ended = Signal(str)     # the Characters page's job ended (its window may be gone): its output_dir
 
 
@@ -7583,14 +7593,16 @@ def run_bridge(owner):
         # the same for the Characters page's job: told here, not by the page, which closing the window deletes
         # (owner 2026-12-18: "character step stopped" and Stop Translation stayed red)
         bridge.characters_ended.connect(lambda output_dir: _characters_job_ended(owner, output_dir))
-        bridge.style_expanded.connect(lambda path: _style_expanded(owner, path))
+        bridge.style_expanded.connect(lambda path, own: _style_expanded(owner, path, own))
     return bridge
 
 
-def _style_expanded(owner, path):
+def _style_expanded(owner, path, own=''):
     """The expanded art style picture is there: it becomes the art style and is saved at once (whether or not the
     Characters page is still open, and without its Save); an open page shows it."""
     core.set_expanded_style_reference(_config(owner), path)
+    if own:
+        _config(owner)[core.STYLE_REFERENCE_PATH_KEY] = own
     _persist(owner)
     for editor in list(_EDITORS):
         try:

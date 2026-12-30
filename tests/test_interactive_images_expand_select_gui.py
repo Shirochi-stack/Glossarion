@@ -19,7 +19,7 @@ pytest.importorskip("PySide6")
 
 import interactive_images_core as core  # noqa: E402
 import interactive_images_runner as runner  # noqa: E402
-from test_interactive_images_characters import _png, book  # noqa: E402,F401
+from test_interactive_images_characters import Fleet, _png, book  # noqa: E402,F401
 from test_interactive_images_characters_gui import (_app, _editor, _names, _owner, _wait, _wait_run,  # noqa: E402,F401
                                                     delete_widgets_after_test)
 from test_interactive_images_fix import Painter, _picture  # noqa: E402
@@ -142,6 +142,29 @@ def test_the_new_picture_is_kept_when_the_page_closed_meanwhile(book, asked, mon
     assert again.style_reference_value() == 'expanded' and again._style_ref_source == path
 
 
+def test_your_own_image_not_saved_yet_is_kept_and_the_note_goes_with_another_choice(book, asked, tmp_path):
+    from PySide6.QtCore import QThread
+    import interactive_images_gui as ixg
+
+    own = tmp_path / 'mine.png'
+    own.write_bytes(_png((9, 9, 9)))
+    owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'lilith'})
+    threads = []
+    owner.save_config = lambda show_message=False: threads.append(QThread.currentThread()) or True
+    editor.client_factory = Painter(reply=_picture()).factory
+    editor.style_ref_path = str(own)                                           # picked, no Save
+    editor.style_ref_combo.setCurrentIndex(editor.style_ref_combo.findData('custom'))
+    editor.expand_btn.click()
+    _wait(editor)
+    assert threads and set(threads) == {_app().thread()}
+    assert editor.expand_note.text().startswith('✅')
+    again = ixg.ReferencesEditor(owner, output_dir=str(book))                  # the page closed without Save
+    again.style_ref_combo.setCurrentIndex(again.style_ref_combo.findData('custom'))
+    assert again._style_ref_source == str(own)
+    editor.style_ref_combo.setCurrentIndex(editor.style_ref_combo.findData('lilith'))
+    assert editor.expand_note.text() == ''
+
+
 def test_the_expand_text_is_edited_with_the_other_placeholder_texts(book):
     import interactive_images_gui as ixg
 
@@ -202,6 +225,17 @@ def test_build_pending_asks_with_the_number_once_together_with_the_existing_imag
     assert len(asked) == 3 and calls == [1, 1]
 
 
+def test_building_chosen_chapters_keeps_the_title_of_the_existing_images_question(book, asked, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    panel = ixg.ImagesFilePanel(_owner(book), None, str(book))
+    monkeypatch.setattr(core, 'existing_images_warning', lambda _s: "It has pictures. Continue?")
+    asked.answer = False
+    panel._build([panel._rows[0].key])
+    assert asked == [(core.EXISTING_IMAGES_TITLE, "It has pictures. Continue?")]
+
+
 # ---- the ticked cards ------------------------------------------------------------------------------------------
 
 def test_the_box_of_a_card_and_the_bar_regenerate_the_ticked_characters_in_one_job(book, asked, monkeypatch):
@@ -230,6 +264,29 @@ def test_the_box_of_a_card_and_the_bar_regenerate_the_ticked_characters_in_one_j
     assert len(asked) == 4 and 'own text' not in asked[2][1]
     card.select_cb.click()
     assert editor.selected_names() == [names[0]] and not card.select_cb.isChecked()
+
+
+def test_the_bar_draws_the_ticked_characters_again_and_keeps_their_old_art(book, asked):
+    _owner_, editor = _editor(book)
+    fleet = Fleet()
+    editor.client_factory = fleet.factory
+    names = _names(editor)
+    editor._start([names[0]], True, ('profile', 'art'))
+    _wait(editor)
+    before = core.art_versions(editor.refs, names[0])
+    del fleet.sent[:]
+    for name in names[:2]:                                                     # the second has no art yet
+        editor._cards[name].select_cb.click()
+    editor.regenerate_both_btn.click()
+    assert not editor.regenerate_both_btn.isEnabled() and editor.select_none_btn.isEnabled()
+    _wait(editor)
+    assert len(asked) == 1 and len(fleet.of('text', runner.PROFILE_CONTEXT)) == 2 and fleet.of('image')
+    assert len(core.art_versions(editor.refs, names[0])) == len(before) + 1
+    for name in names[:2]:
+        for rel in core.character_images(editor.refs, name)[1]:
+            assert os.path.isfile(os.path.join(core.interactive_dir(str(book)), rel))
+    assert core.character_images(editor.refs, names[1])[1] and not core.character_images(editor.refs, names[2])[1]
+    assert editor.selected_names() == names[:2] and editor.regenerate_both_btn.isEnabled()
 
 
 def test_the_ticks_survive_a_filter_a_refresh_and_cards_not_made_yet(book, monkeypatch):
