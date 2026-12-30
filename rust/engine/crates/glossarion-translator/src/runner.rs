@@ -507,6 +507,8 @@ enum CardWork {
     Picture { file: String },
     /// 🛠 Fix this image… of one chapter picture with the Fix window's text.
     Fix { file: String, prompt: String },
+    /// 🛠 Fix selected (`prompt`) / 🔄 Regenerate selected of several chapter pictures, in parallel.
+    Redraw { files: Vec<String>, prompt: Option<String> },
 }
 
 /// Where the answer to the question of a waiting run goes ([`JobEngine::ask_question`]).
@@ -1682,19 +1684,8 @@ impl JobEngine {
             );
         })
         .await?;
-        if result.recompile && !cancel.is_cancelled() {
-            self.update_job_phase(job_id, "Compiling Output");
-            self.bus.log_stage(
-                job_id,
-                &book.id,
-                "interactive_images",
-                "info",
-                "interactive_images",
-                "📦 Interactive Images: recompiling the book",
-                None,
-            );
-            let path = self.compile_book_output_inline(job_id, book, cancel, false).await?;
-            self.push_job_output(job_id, path.to_string_lossy().into_owned());
+        if result.recompile {
+            self.recompile_interactive_images(job_id, book, cancel).await?;
         }
         if !result.no_image_model.is_empty() {
             return Err(anyhow!(result.no_image_model.clone()));
@@ -1706,6 +1697,26 @@ impl JobEngine {
             return Err(anyhow!("Interactive Images: {e}"));
         }
         Ok(result)
+    }
+
+    /// Compile the book again after its pictures changed (`interactive_images_recompile_after`); not when stopped.
+    async fn recompile_interactive_images(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        self.update_job_phase(job_id, "Compiling Output");
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "interactive_images",
+            "info",
+            "interactive_images",
+            "📦 Interactive Images: recompiling the book",
+            None,
+        );
+        let path = self.compile_book_output_inline(job_id, book, cancel, false).await?;
+        self.push_job_output(job_id, path.to_string_lossy().into_owned());
+        Ok(())
     }
 
     /// Run Interactive Images on one book as its own job (Tools > Interactive Images > Run).
@@ -1781,6 +1792,12 @@ impl JobEngine {
         self.submit_card_art_job(book_id_or_path, CardWork::Fix { file, prompt })
     }
 
+    /// The gallery's **🛠 Fix selected** (`prompt`: the text used for every picture) / **🔄 Regenerate selected**: several
+    /// chapter pictures as one job, in parallel (progress: pictures; a failed one does not end the rest).
+    pub fn submit_redraw_images_job(&self, book_id_or_path: String, files: Vec<String>, prompt: Option<String>) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::Redraw { files, prompt })
+    }
+
     /// A card's art job: Add additional art, Regenerate sheet, or Generate profile / art of the selected cards.
     fn submit_card_art_job(&self, book_id_or_path: String, work: CardWork) -> Result<JobInfo> {
         let book = self
@@ -1799,6 +1816,8 @@ impl JobEngine {
                 CardWork::References { .. } => "interactive_images_references",
                 CardWork::Picture { .. } => "interactive_images_regenerate_image",
                 CardWork::Fix { .. } => "interactive_images_fix_image",
+                CardWork::Redraw { prompt: Some(_), .. } => "interactive_images_fix_images",
+                CardWork::Redraw { prompt: None, .. } => "interactive_images_regenerate_images",
             }
             .into(),
             state: "running".into(),
@@ -1813,6 +1832,8 @@ impl JobEngine {
                 CardWork::References { names, step, .. } => format!("{}: {} entries", step.label(), names.len()),
                 CardWork::Picture { file } => format!("{}: {file}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE),
                 CardWork::Fix { file, .. } => format!("Fix this image: {file}"),
+                CardWork::Redraw { files, prompt: Some(_) } => format!("Fix selected: {} pictures", files.len()),
+                CardWork::Redraw { files, prompt: None } => format!("Regenerate selected: {} pictures", files.len()),
             },
             inputs: vec![book.output_folder.clone()],
             progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
@@ -1853,8 +1874,24 @@ impl JobEngine {
                 }
                 CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
                 CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,
-            }
-            .and_then(|r| if r.no_image_model.is_empty() { Ok(()) } else { Err(anyhow!(r.no_image_model)) });
+                CardWork::Redraw { files, prompt } => {
+                    crate::interactive_images::redraw_pictures(&env, &files, prompt.as_deref(), progress).await
+                }
+            };
+            // several pictures: the book is compiled again once, at the end
+            let recompiled = match &res {
+                Ok(r) if r.recompile => engine.recompile_interactive_images(&jid, &book, &cancel).await,
+                _ => Ok(()),
+            };
+            let res = res.and_then(|r| {
+                if !r.no_image_model.is_empty() {
+                    return Err(anyhow!(r.no_image_model));
+                }
+                if !r.redraw_failed.is_empty() {
+                    return Err(anyhow!(r.redraw_failed));
+                }
+                recompiled
+            });
             engine.finish_job(&job_id, res);
         });
         Ok(info)
@@ -4214,10 +4251,8 @@ impl JobEngine {
         let max_tokens = max_tokens.max(1000);
         let cfg_map = self.config.get_all().unwrap_or_default();
         let ii_settings = crate::interactive_images::Settings::from_map(&cfg_map);
-        let entries: Vec<crate::interactive_images::GEntry> = self
-            .glossary
-            .list(&book.id)
-            .unwrap_or_default()
+        let entries: Vec<crate::interactive_images::GEntry> = crate::glossary_files::interactive_images_glossary(&self.config, &self.glossary, book)
+            .0
             .iter()
             .map(crate::interactive_images::GEntry::from_term)
             .collect();

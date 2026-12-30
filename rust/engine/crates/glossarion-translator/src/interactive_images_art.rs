@@ -24,7 +24,7 @@ pub const SHEET_PARENTS_KEY: &str = "sheet_parents";
 /// `{character: {"undo": [step], "redo": [step]}}`; a step is `{label, time, state[, made, made_time]}`.
 /// Read as the character's art **versions** ([`References::art_versions`]): the `undo` states (oldest
 /// first), the art on the card (the current version), then the `redo` states (nearest first);
-/// ◀ Previous version / Next version ▶ walk them, a new change is added at the end.
+/// ◀ Previous / Next ▶ walk them, a new change is added at the end.
 pub const ART_HISTORY_KEY: &str = "art_history";
 /// No limit: every version is kept, and the files of every version (owner 2026-12-21: "ensure the
 /// logic preserves the versions").
@@ -32,8 +32,8 @@ pub const ART_HISTORY_LIMIT: Option<usize> = None;
 /// The art changes that edit the current version instead of making a new one.
 pub const ART_IN_PLACE_STEPS: [&str; 2] = ["Rename sheet", "Reorder pictures"];
 /// The card's version buttons (every GUI).
-pub const PREVIOUS_VERSION_LABEL: &str = "◀ Previous version";
-pub const NEXT_VERSION_LABEL: &str = "Next version ▶";
+pub const PREVIOUS_VERSION_LABEL: &str = "◀ Previous";
+pub const NEXT_VERSION_LABEL: &str = "Next ▶";
 pub const VIEW_VERSIONS_LABEL: &str = "🖼 View versions";
 pub const VIEW_VERSIONS_TIP: &str = "Open the Gallery on this character's art versions; pick one there with Use this version";
 pub const USE_VERSION_LABEL: &str = "✔ Use this version";
@@ -370,10 +370,10 @@ fn art_step_tooltip(verb: &str, step: &ArtStep, today: chrono::NaiveDate) -> Str
 /// viewer and the gallery; PySide6 `picture_delete_confirmation`).
 pub fn picture_delete_confirmation(pictures: &[(String, String)]) -> String {
     if let [(name, label)] = pictures {
-        return format!("Delete {name}'s picture \"{label}\"?\n◀ Previous version on {name}'s card brings it back.");
+        return format!("Delete {name}'s picture \"{label}\"?\n◀ Previous on {name}'s card brings it back.");
     }
     format!(
-        "Delete {} character pictures?\n◀ Previous version on each character's card brings them back.",
+        "Delete {} character pictures?\n◀ Previous on each character's card brings them back.",
         pictures.len()
     )
 }
@@ -904,7 +904,7 @@ impl References {
         format!("v{} / {count}", index + 1)
     }
 
-    /// ◀ Previous version (`delta` -1) / Next version ▶ (+1): which version it shows ("Show v1
+    /// ◀ Previous (`delta` -1) / Next ▶ (+1): which version it shows ("Show v1
     /// (Generate art, 4 sheets from 21:15)"), or why there is none.
     pub fn art_version_tooltip(&self, name: &str, delta: i64, today: Option<chrono::NaiveDate>) -> String {
         let today = today.unwrap_or_else(|| chrono::Local::now().date_naive());
@@ -943,13 +943,13 @@ impl References {
         current == index
     }
 
-    /// **◀ Previous version**. Returns true when it changed.
+    /// **◀ Previous**. Returns true when it changed.
     pub fn previous_art_version(&mut self, output_dir: &Path, name: &str) -> bool {
         let (index, _) = self.art_version_position(name);
         index > 0 && self.switch_art_version(output_dir, name, index - 1)
     }
 
-    /// **Next version ▶**. Returns true when it changed.
+    /// **Next ▶**. Returns true when it changed.
     pub fn next_art_version(&mut self, output_dir: &Path, name: &str) -> bool {
         let (index, _) = self.art_version_position(name);
         self.switch_art_version(output_dir, name, index + 1)
@@ -1319,7 +1319,7 @@ pub fn add_picture_version(output_dir: &Path, name: &str, data: &[u8]) -> anyhow
     })
 }
 
-/// ◀ Previous version / Next version ▶ of a chapter picture: version `index` is copied over the chapter's picture and
+/// ◀ Previous / Next ▶ of a chapter picture: version `index` is copied over the chapter's picture and
 /// becomes the current one.
 pub fn switch_picture_version(output_dir: &Path, name: &str, index: usize) -> anyhow::Result<()> {
     let folder = interactive_dir(output_dir);
@@ -1764,11 +1764,11 @@ mod tests {
         // the confirmation texts
         assert_eq!(
             picture_delete_confirmation(&[("Mira".into(), "Battle gear".into())]),
-            "Delete Mira's picture \"Battle gear\"?\n◀ Previous version on Mira's card brings it back."
+            "Delete Mira's picture \"Battle gear\"?\n◀ Previous on Mira's card brings it back."
         );
         assert_eq!(
             picture_delete_confirmation(&[("Mira".into(), "a".into()), ("Tomas".into(), "b".into())]),
-            "Delete 2 character pictures?\n◀ Previous version on each character's card brings them back."
+            "Delete 2 character pictures?\n◀ Previous on each character's card brings them back."
         );
     }
 

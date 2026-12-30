@@ -696,6 +696,8 @@ pub struct Settings {
     pub style_reference: String,
     /// The "Your own image" file.
     pub style_reference_path: String,
+    /// The ✂ Crop… of each art style picture ([`style_reference_crop`]).
+    pub style_reference_crops: Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -1167,6 +1169,7 @@ impl Settings {
             tts: boolean("interactive_images_tts", false),
             style_reference: coerce_style_reference(get("interactive_images_style_reference").map(py_str).as_deref().unwrap_or("")),
             style_reference_path: get("interactive_images_style_reference_path").map(py_str).unwrap_or_default().trim().to_string(),
+            style_reference_crops: get(STYLE_REFERENCE_CROPS_KEY).and_then(Value::as_object).cloned().unwrap_or_default(),
         }
     }
 
@@ -5894,11 +5897,15 @@ pub fn builtin_style_reference(value: &str) -> Option<(&'static str, &'static [u
     STYLE_REFERENCE_BUILTINS.iter().find(|(s, _, _)| *s == v).map(|(_, f, b)| (*f, *b))
 }
 
+fn builtin_style_folder() -> PathBuf {
+    std::env::temp_dir().join("glossarion_art_style_refs")
+}
+
 /// `builtin_style_reference_path`: the built-in picture as a file (written once into the system
 /// temp folder: request code attaches pictures by path).
 pub fn builtin_style_reference_path(value: &str) -> Option<PathBuf> {
     let (file, bytes) = builtin_style_reference(value)?;
-    let folder = std::env::temp_dir().join("glossarion_art_style_refs");
+    let folder = builtin_style_folder();
     let path = folder.join(file);
     let current = std::fs::metadata(&path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
     if !current {
@@ -6049,9 +6056,194 @@ pub fn style_generated_rel(output_dir: &Path, path: &Path) -> String {
     path.strip_prefix(output_dir).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
-/// `style_reference_file`: the Art style reference picture to attach, or None (None chosen, or the
-/// file is missing / not an image: a moved own image is skipped, never an error).
+/// The crops of the Art style reference pictures: [`style_reference_crop_key`] -> `{"box": [l, t, r, b], "bytes": n}`.
+pub const STYLE_REFERENCE_CROPS_KEY: &str = "interactive_images_style_reference_crops";
+const MAX_STYLE_REFERENCE_CROPS: usize = 100;
+
+/// `(left, top, right, bottom)` as fractions of the upright picture.
+pub type CropBox = [f64; 4];
+
+/// The name a crop of `path` is stored under: a built-in picture's file name, else the absolute path with forward
+/// slashes.
+pub fn style_reference_crop_key(path: &Path) -> String {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if full.parent() == Some(builtin_style_folder().as_path()) {
+        return format!("builtin:{}", full.file_name().unwrap_or_default().to_string_lossy());
+    }
+    full.to_string_lossy().replace('\\', "/")
+}
+
+/// A crop box, or None when it is no crop (the whole picture, or not a usable box).
+pub fn coerce_crop_box(value: &Value) -> Option<CropBox> {
+    let numbers: Vec<f64> = value.as_array()?.iter().map(|v| v.as_f64().map(|f| f.clamp(0.0, 1.0))).collect::<Option<_>>()?;
+    let [left, top, right, bottom] = <[f64; 4]>::try_from(numbers).ok()?;
+    if !(right - left > 0.005 && bottom - top > 0.005) {
+        return None;
+    }
+    if left <= 0.001 && top <= 0.001 && right >= 0.999 && bottom >= 0.999 {
+        return None;
+    }
+    Some([left, top, right, bottom].map(|v| (v * 1e5).round() / 1e5))
+}
+
+/// The crop stored for the picture `path`; a replaced file (another size on disk) has none.
+pub fn style_reference_crop(crops: &Map<String, Value>, path: &Path) -> Option<CropBox> {
+    let entry = crops.get(&style_reference_crop_key(path))?;
+    if entry.get("bytes").and_then(Value::as_u64)? != std::fs::metadata(path).ok()?.len() {
+        return None;
+    }
+    coerce_crop_box(entry.get("box")?)
+}
+
+/// `crops` with `crop` stored for `path` (None or the whole picture: its crop is removed). Over the limit the crops of
+/// files that are gone or were replaced go first.
+pub fn with_style_reference_crop(crops: &Map<String, Value>, path: &Path, crop: Option<&Value>) -> Result<Map<String, Value>> {
+    let mut crops = crops.clone();
+    let key = style_reference_crop_key(path);
+    crops.remove(&key);
+    if let Some(found) = crop.and_then(coerce_crop_box) {
+        let bytes = std::fs::metadata(path)?.len();
+        let over = (crops.len() + 1).saturating_sub(MAX_STYLE_REFERENCE_CROPS);
+        if over > 0 {
+            let live = |k: &str| k.starts_with("builtin:") || style_reference_crop(&crops, Path::new(k)).is_some();
+            let mut old: Vec<(bool, String)> = crops.keys().map(|k| (live(k), k.clone())).collect();
+            old.sort();
+            for (_, k) in old.into_iter().take(over) {
+                crops.remove(&k);
+            }
+        }
+        crops.insert(key, json!({"box": found, "bytes": bytes}));
+    }
+    Ok(crops)
+}
+
+/// The width and height of a picture as it shows (its EXIF orientation applied), from its header.
+pub fn picture_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::{metadata::Orientation as O, ImageDecoder};
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH));
+    Some(if turned { (height, width) } else { (width, height) })
+}
+
+/// The picture at `path`, upright (its EXIF orientation applied).
+pub fn open_upright(path: &Path) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
+/// `path` cut to `crop`, upright.
+pub fn crop_picture(path: &Path, crop: CropBox) -> Result<image::DynamicImage> {
+    let picture = open_upright(path)?;
+    let (width, height) = (picture.width(), picture.height());
+    let at = |fraction: f64, size: u32| (fraction * f64::from(size)).round() as u32;
+    let (left, top) = (at(crop[0], width).min(width - 1), at(crop[1], height).min(height - 1));
+    let (right, bottom) = (at(crop[2], width).max(left + 1), at(crop[3], height).max(top + 1));
+    Ok(picture.crop_imm(left, top, right - left, bottom - top))
+}
+
+/// The file to send for the picture `path` cropped to `crop`: a PNG in the temporary folder (the picture itself is never
+/// changed); `path` itself when it cannot be made.
+pub fn cropped_style_reference(path: &Path, crop: CropBox) -> PathBuf {
+    let make = || -> Result<PathBuf> {
+        let digest = Sha256::digest(format!("{}|{}|{crop:?}", path.display(), file_stamp(path)).as_bytes());
+        let folder = std::env::temp_dir().join("glossarion_style_crops");
+        let target = folder.join(format!("{}.png", &format!("{digest:x}")[..32]));
+        if !target.is_file() {
+            std::fs::create_dir_all(&folder)?;
+            write_bytes_atomic(&target, &encode_picture(&crop_picture(path, crop)?, image::ImageFormat::Png)?)?;
+        }
+        Ok(target)
+    };
+    make().unwrap_or_else(|e| {
+        tracing::warn!("Interactive Images: the art style crop could not be made, the whole picture is used: {e}");
+        path.to_path_buf()
+    })
+}
+
+/// `<file size>-<change time>` of a file ('' when it cannot be read): one state of it.
+pub fn file_stamp(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{changed}", meta.len())
+}
+
+fn encode_picture(picture: &image::DynamicImage, format: image::ImageFormat) -> Result<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut out, format)?;
+    Ok(out.into_inner())
+}
+
+/// A copy of the picture `path` at most `edge` pixels on its long side (JPEG, PNG with transparency), kept in the
+/// temporary folder by path, size and change time; None when the picture is that small already or cannot be read.
+pub fn picture_thumbnail(path: &Path, edge: u32) -> Option<PathBuf> {
+    let digest = Sha256::digest(format!("{}|{}|{edge}", path.display(), file_stamp(path)).as_bytes());
+    let folder = std::env::temp_dir().join(THUMBNAILS_FOLDER);
+    let stem = format!("{digest:x}")[..32].to_string();
+    let named = |ext: &str| folder.join(format!("{stem}.{ext}"));
+    if let Some(done) = [named("jpg"), named("png")].into_iter().find(|p| p.is_file()) {
+        return Some(done);
+    }
+    let (width, height) = image::image_dimensions(path).ok()?;
+    if width.max(height) <= edge {
+        return None;
+    }
+    let small = open_upright(path).ok()?.thumbnail(edge, edge);
+    let (target, data) = if small.color().has_alpha() && small.to_rgba8().pixels().any(|p| p[3] < 255) {
+        (named("png"), encode_picture(&small, image::ImageFormat::Png).ok()?)
+    } else {
+        let rgb = small.to_rgb8();
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86).encode_image(&rgb).ok()?;
+        (named("jpg"), out)
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    // two requests for one picture at once each write their own part file
+    let part = folder.join(format!("{stem}.{}.part", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&part, data).ok()?;
+    if std::fs::rename(&part, &target).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    target.is_file().then_some(target)
+}
+
+const THUMBNAILS_FOLDER: &str = "glossarion_picture_thumbnails";
+
+/// Removes the thumbnails not made again for 30 days (once per start).
+pub fn prune_thumbnails() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let old = std::time::Duration::from_secs(30 * 24 * 3600);
+        for entry in std::fs::read_dir(std::env::temp_dir().join(THUMBNAILS_FOLDER)).into_iter().flatten().flatten() {
+            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > old) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+/// `style_reference_file`: the Art style reference picture to attach (its cropped copy when it has a crop), or None
+/// (None chosen, or the file is missing / not an image: a moved own image is skipped, never an error).
 pub fn style_reference_file(
+    s: &Settings,
+    output_dir: Option<&Path>,
+    refs: &References,
+    source_epub: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = style_reference_original(s, output_dir, refs, source_epub)?;
+    match style_reference_crop(&s.style_reference_crops, &path) {
+        Some(crop) => Some(cropped_style_reference(&path, crop)),
+        None => Some(path),
+    }
+}
+
+/// The Art style reference picture itself, without its crop.
+pub fn style_reference_original(
     s: &Settings,
     output_dir: Option<&Path>,
     refs: &References,
@@ -6921,6 +7113,130 @@ pub async fn fix_picture(
     Ok(result)
 }
 
+/// Pictures redrawn at once when neither Batch Translation nor Parallel image requests asks for more.
+pub const REDRAW_WORKERS: usize = 4;
+
+/// How one picture of [`redraw_pictures`] ended.
+enum Redrawn {
+    Done,
+    Failed(String),
+    Stopped,
+}
+
+/// Gallery › **🛠 Fix selected** (`prompt`: the text used for every picture) / **🔄 Regenerate selected** (None): several
+/// chapter pictures in one job, in parallel (PySide6 `redraw_images`). At once: the Parallel image requests setting,
+/// else the batch size, else [`REDRAW_WORKERS`]. `on_progress(finished, total, failed)` after each picture, as soon as
+/// it is written; a failed picture does not end the others.
+pub async fn redraw_pictures(
+    env: &RunEnv<'_>,
+    images: &[String],
+    prompt: Option<&str>,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let mut seen = HashSet::new();
+    let names: Vec<String> = images
+        .iter()
+        .map(|i| i.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string())
+        .filter(|n| !n.is_empty() && seen.insert(n.clone()))
+        .collect();
+    if names.is_empty() {
+        return Err(anyhow!("no picture is selected"));
+    }
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    let text_model = text_model_for(&cfg_map, &s);
+    let Some((model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
+        if result.no_image_model.is_empty() {
+            return Err(anyhow!(result.errors.pop().unwrap_or_else(|| "no image model".into())));
+        }
+        return Ok(result);
+    };
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = if s.image_workers.is_some() || batch_on { image_workers(&s, batch_on, batch_size) } else { REDRAW_WORKERS };
+    let workers = workers.clamp(1, names.len());
+    let total = names.len();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let (icon, doing, verb) = if prompt.is_some() { ("🛠", "fixing", "fixed") } else { ("🔄", "regenerating", "regenerated") };
+    log("info", format!("{icon} Interactive Images: {doing} {total} picture(s), {workers} at a time"));
+    on_progress(0, total, 0);
+    let pacing = PicturePacing {
+        delay: crate::dispatch::global_delay_range(env.config),
+        slots: None,
+        cancel: env.cancel,
+        bus: env.bus,
+        job_id: env.job_id,
+        book_id: &env.book.id,
+    };
+    // collected first: a stream holding the closure is not Send for tokio::spawn
+    let requests: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let (log, pacing, out_dir, s, text_model, model, route) = (&log, &pacing, &out_dir, &s, &text_model, &model, &route);
+            async move {
+                if env.cancel.is_cancelled() {
+                    return (name, Redrawn::Stopped);
+                }
+                let ended = match prompt {
+                    Some(text) => {
+                        let fixed = fix_image_paced(env.config, env.providers, out_dir, name, text, env.cancel, log, Some(pacing)).await;
+                        match (fixed.stopped, fixed.ok) {
+                            (true, _) => Redrawn::Stopped,
+                            (_, true) => Redrawn::Done,
+                            _ => Redrawn::Failed(fixed.error),
+                        }
+                    }
+                    None => {
+                        let refs = References::load(out_dir);
+                        let mut ctx = card_ctx(env, s.clone(), refs, text_model.clone(), model.clone(), Some(route.clone()), probe);
+                        match redraw_chapter_picture(&mut ctx, name, source, |_, _, _| {}).await {
+                            Ok(r) if r.stopped => Redrawn::Stopped,
+                            Ok(r) if !r.no_image_model.is_empty() => Redrawn::Failed(r.no_image_model),
+                            Ok(_) => Redrawn::Done,
+                            Err(e) => Redrawn::Failed(e.to_string()),
+                        }
+                    }
+                };
+                (name, ended)
+            }
+        })
+        .collect();
+    let mut running = futures::stream::iter(requests).buffer_unordered(workers);
+    let mut failed: Vec<(String, String)> = Vec::new();
+    while let Some((name, ended)) = running.next().await {
+        match ended {
+            Redrawn::Done => result.images += 1,
+            Redrawn::Failed(error) => failed.push((name.clone(), error)),
+            Redrawn::Stopped => result.stopped = true,
+        }
+        on_progress(result.images + failed.len(), total, failed.len());
+    }
+    drop(running);
+    result.failed = failed.len();
+    let mut parts = vec![format!("{} of {total} pictures {verb}", result.images)];
+    if !failed.is_empty() {
+        let list: Vec<String> = failed.iter().map(|(name, error)| format!("{name}: {error}")).collect();
+        parts.push(format!("{} failed ({})", failed.len(), list.join("; ")));
+    }
+    let left = total - result.images - failed.len();
+    if left > 0 {
+        parts.push(format!("{left} stopped (unchanged)"));
+    }
+    let summary = parts.join(", ");
+    let level = if failed.is_empty() { "info" } else { "warn" };
+    let mark = if result.stopped { "⏹" } else if failed.is_empty() { "✅" } else { "⚠️" };
+    log(level, format!("{mark} Interactive Images: {summary}"));
+    if !failed.is_empty() {
+        result.redraw_failed = summary;
+    }
+    result.recompile = result.images > 0 && s.recompile_after && !result.stopped && book_compiled(&out_dir);
+    Ok(result)
+}
+
 /// `data` (a picture of type `ext`) in the format of the file at `path` (PNG / JPEG / WebP; anything else as it is):
 /// a picture drawn again keeps its file name.
 fn picture_in_own_format(data: Vec<u8>, ext: &str, path: &Path) -> Result<Vec<u8>> {
@@ -7162,6 +7478,8 @@ pub struct RunResult {
     /// The book should be recompiled: something changed, `interactive_images_recompile_after` is
     /// on, the run was not stopped and the output folder has a compiled EPUB / PDF.
     pub recompile: bool,
+    /// Fix / Regenerate selected: the end line when pictures failed ("6 of 8 pictures fixed, 2 failed (…)").
+    pub redraw_failed: String,
 }
 
 /// A translated chapter of the book.
@@ -8965,6 +9283,11 @@ fn card_image_route(
     }
 }
 
+/// The book's glossary rows, also in the No glossary mode ([`crate::glossary_files::interactive_images_glossary`]).
+fn book_glossary_entries(env: &RunEnv<'_>) -> Vec<GEntry> {
+    crate::glossary_files::interactive_images_glossary(env.config, env.glossary, env.book).0.iter().map(GEntry::from_term).collect()
+}
+
 /// The [`Ctx`] of a card's own job (Add additional art, Regenerate sheet, Generate profile / art): the book's
 /// glossary and references, the image route, no chapter work. `route` None = no image requests (profiles only).
 fn card_ctx<'a>(
@@ -8978,7 +9301,7 @@ fn card_ctx<'a>(
 ) -> Ctx<'a> {
     let cfg_map = env.config.get_all().unwrap_or_default();
     let out_dir = PathBuf::from(&env.book.output_folder);
-    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = book_glossary_entries(env);
     // the Description tracker's earlier descriptions go to Generate profile
     attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
@@ -9323,7 +9646,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
 
     let out_dir = PathBuf::from(&env.book.output_folder);
     std::fs::create_dir_all(interactive_dir(&out_dir))?;
-    let mut entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let mut entries: Vec<GEntry> = book_glossary_entries(env);
     attach_previous_descriptions(&mut entries, &cfg_map, &out_dir);
     // the Relations Tracker's same-character links: one character, one profile and reference sheet
     let entries = merge_linked_entries(entries, load_relations_tracker(&cfg_map, &out_dir).as_ref());
@@ -13046,6 +13369,124 @@ mod tests {
         // an empty text or a GIF ends the job with the reason
         assert_eq!(fix_picture(&env, name, " ", |_, _, _| {}).await.unwrap_err().to_string(), "the fix text is empty");
         assert!(fix_picture(&env, "ch1_img2.gif", "x", |_, _, _| {}).await.is_err());
+    }
+
+    /// Fix selected / Regenerate selected: in parallel, one failed picture does not end the rest, the progress moves
+    /// with every picture.
+    #[tokio::test]
+    async fn selected_pictures_are_redrawn_in_parallel_and_a_failed_one_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        chapter_picture_book(out);
+        let folder = interactive_dir(out);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 40).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let names: Vec<String> = (1..=5).map(|i| format!("ch1_img{i}.png")).collect();
+        let records: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"file": n, "status": "completed", "prompt": "Mira waits.", "scene": ["Mira"], "refs": [], "aspect_ratio": "3:4"}))
+            .collect();
+        write_json_atomic(&progress_path(out), &json!({"chapters": {"ch1": {"chapter": 1, "status": "completed", "images": records}}})).unwrap();
+        let reset = || {
+            for n in &names[..4] {
+                std::fs::write(folder.join(n), png.get_ref()).unwrap();
+            }
+        };
+        reset(); // the fifth picture's file is missing
+        let server = fake_images(Some(std::time::Duration::from_millis(120))).await;
+        let st = stores(out);
+        let patch = |v: Value| st.config.patch(v.as_object().unwrap()).unwrap();
+        patch(json!({"delay": 0, "batch_translation": false, "interactive_images_image_model": "fake-image", "use_inpainter_keys": true,
+            "inpainter_keys": [{"provider": "openai", "model": "fake-image", "api_key": "k", "custom_endpoint": server.base}]}));
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            data_dir: out,
+        };
+        let mut steps = Vec::new();
+        let r = redraw_pictures(&env, &names, None, |d, t, f| steps.push((d, t, f))).await.unwrap();
+        assert_eq!((r.images, r.failed, r.stopped), (4, 1, false));
+        assert!(r.redraw_failed.starts_with("4 of 5 pictures regenerated, 1 failed (ch1_img5.png: the picture file is missing"), "{}", r.redraw_failed);
+        assert_eq!((steps.first(), steps.last(), steps.len()), (Some(&(0, 5, 0)), Some(&(5, 5, 1)), 6));
+        assert!(server.peak.load(std::sync::atomic::Ordering::SeqCst) > 1, "Batch Translation off: still several at once");
+        for n in &names[..4] {
+            assert_eq!(picture_record(out, n)["versions"].as_array().unwrap().len(), 2, "every record keeps its versions");
+        }
+        // Fix selected: the one text for every picture, one at a time when the setting says so
+        reset();
+        patch(json!({"interactive_images_image_workers": 1}));
+        server.peak.store(0, std::sync::atomic::Ordering::SeqCst);
+        server.seen.lock().unwrap().clear();
+        let twice = [names[0].clone(), names[1].clone(), names[0].clone()];
+        let r = redraw_pictures(&env, &twice, Some("Fix the hands."), |_, _, _| {}).await.unwrap();
+        assert_eq!((r.images, r.redraw_failed.as_str(), r.recompile), (2, "", false));
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(server.seen.lock().unwrap().iter().all(|(text, images)| text == "Fix the hands." && images.len() == 1));
+        // a compiled book is compiled again after the job; Stop leaves the pictures as they are
+        std::fs::write(out.join("Book.epub"), "x").unwrap();
+        reset();
+        assert!(redraw_pictures(&env, &names[..1], Some("Fix."), |_, _, _| {}).await.unwrap().recompile);
+        reset();
+        cancel.cancel();
+        let r = redraw_pictures(&env, &names[..2], Some("Fix."), |_, _, _| {}).await.unwrap();
+        assert!(r.stopped && !r.recompile && r.images == 0);
+        assert_eq!(&std::fs::read(folder.join(&names[0])).unwrap(), png.get_ref());
+    }
+
+    #[test]
+    fn the_art_style_picture_is_cropped_in_a_copy() {
+        assert_eq!(coerce_crop_box(&json!([0, 0, 1, 1])), None);
+        assert_eq!(coerce_crop_box(&json!([0.5, 0, 0.502, 1])), None);
+        assert_eq!(coerce_crop_box(&json!([0.1, 0.2, 0.3])), None);
+        assert_eq!(coerce_crop_box(&json!([-1, 0.123456, 0.5, 2])), Some([0.0, 0.12346, 0.5, 1.0]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("style.png");
+        image::DynamicImage::new_rgb8(100, 200).save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let crops = with_style_reference_crop(&Map::new(), &path, Some(&json!([0.1, 0.25, 0.6, 0.75]))).unwrap();
+        let key = path.to_string_lossy().replace('\\', "/");
+        assert_eq!(crops[&key], json!({"box": [0.1, 0.25, 0.6, 0.75], "bytes": before.len()}));
+        let s = settings(json!({"interactive_images_style_reference": "custom", "interactive_images_style_reference_path": path.to_string_lossy(),
+            STYLE_REFERENCE_CROPS_KEY: crops}));
+        let sent = style_reference_file(&s, None, &References::default(), None).unwrap();
+        assert_ne!(sent, path);
+        assert_eq!(image::image_dimensions(&sent).unwrap(), (50, 100));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the picture itself is never changed");
+        // another file under the same name has no crop; Reset removes it
+        image::DynamicImage::new_rgb8(300, 200).save(&path).unwrap();
+        assert_eq!(style_reference_file(&s, None, &References::default(), None).unwrap(), path);
+        assert!(with_style_reference_crop(&crops, &path, None).unwrap().is_empty());
+        // a built-in picture is stored by its name; the list keeps at most 100 (gone files leave first)
+        let builtin = builtin_style_reference_path("lilith").unwrap();
+        assert_eq!(style_reference_crop_key(&builtin), "builtin:lilith.jpg");
+        let many: Map<String, Value> = (0..100).map(|i| (format!("C:/gone/{i}.png"), json!({"box": [0, 0, 0.5, 0.5], "bytes": 1}))).collect();
+        let kept = with_style_reference_crop(&many, &builtin, Some(&json!([0, 0, 0.5, 0.5]))).unwrap();
+        assert!(kept.len() == 100 && kept.contains_key("builtin:lilith.jpg"));
+    }
+
+    #[test]
+    fn thumbnails_are_small_copies_made_once_per_state_of_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("p.png");
+        image::DynamicImage::new_rgb8(600, 800).save(&path).unwrap();
+        let small = picture_thumbnail(&path, 200).unwrap();
+        assert_eq!(image::image_dimensions(&small).unwrap(), (150, 200));
+        assert_eq!(picture_thumbnail(&path, 200).unwrap(), small);
+        assert!(picture_thumbnail(&path, 900).is_none(), "already small: the picture itself is sent");
+        // drawn again under the same name: another thumbnail
+        image::DynamicImage::new_rgb8(800, 601).save(&path).unwrap();
+        let again = picture_thumbnail(&path, 200).unwrap();
+        assert_ne!(again, small);
+        for f in [small, again] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[tokio::test]

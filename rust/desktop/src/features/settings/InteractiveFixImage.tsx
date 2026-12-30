@@ -35,9 +35,11 @@ export function fixPresetText(presets: InteractiveFixPreset[], name: string): st
 const BTN =
   "rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
 
-export function FixImageModal({ api, file, caption, thumb, onFix, onClose }: {
+export function FixImageModal({ api, file, caption, thumb, count = 1, onFix, onClose }: {
   api: Api;
   file: string;
+  /** Fix selected: how many pictures get the text (`caption` lists them, `thumb` is the first one). */
+  count?: number;
   caption: string;
   thumb: string;
   /** Start the fix job with the text as it is and the preset chosen; resolves to an error message ('' = started). */
@@ -66,6 +68,7 @@ export function FixImageModal({ api, file, caption, thumb, onFix, onClose }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
+  const title = count > 1 ? `Fix ${count} images` : `Fix this image - ${file}`;
   const current = data?.presets.find((p) => p.name === preset);
   const save = async (name: string) => {
     try {
@@ -121,15 +124,15 @@ export function FixImageModal({ api, file, caption, thumb, onFix, onClose }: {
   };
 
   return (
-    <Modal onClose={onClose} label={`Fix this image - ${file}`} maxWidth={640} scroll
+    <Modal onClose={onClose} label={title} maxWidth={640} scroll
       className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
-      <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Fix this image - {file}</h3>
+      <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
       <div className="mt-3 flex gap-3">
-        <div className="flex h-[132px] w-[132px] shrink-0 items-center justify-center overflow-hidden rounded-[4px] bg-black/30">
+        <div className="flex h-[132px] w-[132px] shrink-0 items-center justify-center overflow-hidden rounded-[4px]">
           {thumb && <img src={thumb} alt="" className="max-h-[128px] max-w-[128px] object-contain" />}
         </div>
         <div className="min-w-0 flex-1 space-y-2">
-          <div className="text-[13px] text-fg"><b>{file}</b>{caption ? ` · ${caption}` : ""}</div>
+          <div className="text-[13px] text-fg"><b>{count > 1 ? `${count} pictures` : file}</b>{caption ? ` · ${caption}` : ""}</div>
           <div className="flex items-center gap-2">
             <span className="text-[12.5px] text-fg">Preset:</span>
             <SelectDropdown label="Fix preset" className="min-w-[200px] flex-1" value={preset}
@@ -171,7 +174,7 @@ export function FixImageModal({ api, file, caption, thumb, onFix, onClose }: {
         className="mt-3 w-full rounded-[7px] border border-hairline bg-card px-2.5 py-1.5 font-mono text-[12.5px] text-fg" />
       {note && <p className="mt-1.5 text-[12px] text-warn" role="alert">{note}</p>}
       <div className="mt-4 flex justify-end gap-2">
-        <button type="button" disabled={starting} title="Send the picture with this text and replace it with the result"
+        <button type="button" disabled={starting} title={count > 1 ? "Send each picture with this text and replace it with its result" : "Send the picture with this text and replace it with the result"}
           onClick={() => void fix()}
           className="rounded-[7px] bg-ok px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">
           🛠 Fix

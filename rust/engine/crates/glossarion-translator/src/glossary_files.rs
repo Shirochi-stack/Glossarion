@@ -16,7 +16,7 @@ use crate::events::EventBus;
 use crate::image_prep::sequence_ratio;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::BookRecord;
-use glossarion_core::glossary::GlossaryStore;
+use glossarion_core::glossary::{GlossaryStore, GlossaryTerm};
 use glossarion_core::glossary_files as gf;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,10 @@ const AUTOMAP_OFF_MODES: &[&str] = &["off_no_automap", "minimal", "no_glossary"]
 
 fn norm_mode(mode: &str) -> String {
     mode.trim().to_ascii_lowercase()
+}
+
+fn glossary_mode(cfg: &ConfigStore) -> String {
+    norm_mode(&glossarion_core::glossary_rules::auto_glossary_mode(cfg).unwrap_or_default())
 }
 
 /// Auto-Mapping as the Glossary Mode leaves it: forced on or off by the known modes, else the
@@ -275,6 +279,86 @@ pub fn resolve_run_glossary(
         .map(|p| (p, GlossarySource::Manual, None))
 }
 
+/// The glossary a book has while the Glossary Mode is No glossary: the glossary mapped to this book, else the ones of
+/// its output folder, else the one named after it in a `Glossary` folder. Never `manual_glossary_path` (loaded for
+/// every book, it may be another book's). PySide6 `set_aside_glossary`.
+pub fn set_aside_glossary(cfg: &ConfigStore, source_path: &str, output_folder: &Path) -> Option<PathBuf> {
+    if let Some(p) = mapped_glossary(cfg, source_path) {
+        return Some(p);
+    }
+    if let Some(p) = gf::unread_book_file(output_folder, false) {
+        return Some(p);
+    }
+    let base = gf::source_stem(source_path);
+    if base.is_empty() {
+        return None;
+    }
+    let mut dirs = vec![output_folder.join("Glossary")];
+    dirs.extend(output_folder.parent().map(|p| p.join("Glossary")));
+    dirs.extend(gf::glossary_search_dirs(cfg));
+    dirs.iter().find_map(|d| find_glossary_in_dir(d, &base, false, 1.0)).map(|g| g.path).filter(|p| gf::has_glossary_data(p))
+}
+
+/// The glossary Interactive Images lists a book's characters from, and its file: the book's rows, else (none yet) the
+/// file a run would load. No glossary only keeps the glossary out of translation, so the book's own still counts there
+/// ([`set_aside_glossary`]).
+pub fn interactive_images_glossary(
+    cfg: &ConfigStore,
+    store: &GlossaryStore,
+    book: &BookRecord,
+) -> (Vec<GlossaryTerm>, Option<PathBuf>) {
+    let out_dir = Path::new(&book.output_folder);
+    let rows = store.list(&book.id).unwrap_or_default();
+    if !rows.is_empty() {
+        return (rows, Some(out_dir.join("glossary.csv")));
+    }
+    let mode = glossary_mode(cfg);
+    let file = if mode == "no_glossary" {
+        set_aside_glossary(cfg, &book.source_path, out_dir)
+    } else {
+        resolve_run_glossary(cfg, &book.source_path, &mode)
+            .map(|(p, _, _)| p)
+            .filter(|p| gf::has_glossary_data(p))
+            .or_else(|| gf::unread_book_file(out_dir, false))
+    };
+    let Some(file) = file else { return (Vec::new(), None) };
+    let types = glossarion_core::glossary_output::custom_entry_types(cfg);
+    let items = glossarion_core::glossary::parse_glossary_file_items_typed(&file, &types).unwrap_or_default();
+    let rows = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, _))| GlossaryTerm {
+            id: i as i64 + 1,
+            book_id: book.id.clone(),
+            source: t.source,
+            translation: t.translation,
+            category: t.category,
+            gender: t.gender,
+            aliases: t.aliases,
+            note: t.note,
+            auto_inject: t.auto_inject,
+            occurrences: 1,
+            first_chapter: String::new(),
+            extra: t.extra,
+        })
+        .collect();
+    (rows, Some(file))
+}
+
+/// The Characters page's line about the glossary its characters come from (PySide6 `book_glossary_line`).
+pub fn book_glossary_line(cfg: &ConfigStore, file: Option<&Path>) -> String {
+    let Some(file) = file else {
+        return "This book has no glossary, so no characters are listed from one.".into();
+    };
+    if glossary_mode(cfg) == "no_glossary" {
+        return format!(
+            "Characters from this book's glossary (translation does not use it: Glossary Mode is No glossary): {}",
+            file.display()
+        );
+    }
+    format!("Characters from the glossary translation uses for this book: {}", file.display())
+}
+
 /// What [`apply_run_glossary`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppliedGlossary {
@@ -386,6 +470,61 @@ mod tests {
         assert!(effective_auto_load(&cfg_with(&[]), "legacy"));
         assert!(effective_fuzzy("off_fuzzy_automap"));
         assert!(!effective_fuzzy("off"));
+    }
+
+    /// No glossary keeps the glossary out of translation only: Interactive Images still lists its characters.
+    #[test]
+    fn no_glossary_still_lists_the_characters_for_interactive_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (out, src) = (root.join("Book"), root.join("Book.epub"));
+        std::fs::create_dir_all(&out).unwrap();
+        let other = root.join("every_book.csv");
+        std::fs::write(&other, "type,raw_name,translated_name\ncharacter,乙,Other\n").unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let cfg = ConfigStore::new(db.clone());
+        let mut m = serde_json::Map::new();
+        m.insert("auto_glossary_mode".into(), json!("no_glossary"));
+        m.insert("manual_glossary_path".into(), json!(other.to_string_lossy()));
+        cfg.patch(&m).unwrap();
+        let store = GlossaryStore::new(db);
+        let book = BookRecord {
+            id: "b".into(),
+            source_path: src.to_string_lossy().into_owned(),
+            output_folder: out.to_string_lossy().into_owned(),
+            title: "Book".into(),
+            translated_title: None,
+            author: String::new(),
+            cover_href: None,
+            accent: String::new(),
+            total_chapters: 0,
+            completed_chapters: 0,
+            status: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        // no glossary of its own: none (never the one loaded for every book)
+        assert_eq!(interactive_images_glossary(&cfg, &store, &book), (Vec::new(), None));
+        assert_eq!(book_glossary_line(&cfg, None), "This book has no glossary, so no characters are listed from one.");
+        // one in a Glossary folder beside it, then its own in the output folder
+        std::fs::create_dir_all(root.join("Glossary")).unwrap();
+        let shared = root.join("Glossary").join("Book_glossary.csv");
+        std::fs::write(&shared, "type,raw_name,translated_name\ncharacter,丙,Shared\n").unwrap();
+        assert_eq!(interactive_images_glossary(&cfg, &store, &book).1, Some(shared));
+        let own = out.join("glossary.csv");
+        std::fs::write(&own, "type,raw_name,translated_name,gender\ncharacter,甲,Mira,Female\nitem,剑,Sword,\n").unwrap();
+        let (rows, file) = interactive_images_glossary(&cfg, &store, &book);
+        assert_eq!(rows.iter().map(|r| r.translation.as_str()).collect::<Vec<_>>(), ["Mira", "Sword"]);
+        assert_eq!((rows[0].gender.as_str(), file.as_deref()), ("Female", Some(own.as_path())));
+        let line = book_glossary_line(&cfg, Some(&own));
+        assert!(line.starts_with("Characters from this book's glossary (translation does not use it: Glossary Mode is No glossary): "));
+        // translation itself stays without one
+        assert!(resolve_run_glossary(&cfg, &book.source_path, "no_glossary").is_none());
+        // the other modes list the glossary a run would load
+        m.insert("auto_glossary_mode".into(), json!("off_no_automap"));
+        cfg.patch(&m).unwrap();
+        assert_eq!(interactive_images_glossary(&cfg, &store, &book).1, Some(other));
+        assert!(book_glossary_line(&cfg, Some(&own)).starts_with("Characters from the glossary translation uses for this book: "));
     }
 
     #[test]
