@@ -880,6 +880,8 @@ export interface InteractiveExpandedReferences {
 }
 
 export interface InteractiveReferences {
+  /** After replace_art: the pictures it put on the card. */
+  added?: string[];
   /** The glossary the characters come from (also when Glossary Mode keeps it out of translation). */
   glossary_note?: string;
   pick: InteractivePick;
@@ -1933,6 +1935,9 @@ export class Api {
   /** 📋 Create Reference sheet: a job that draws a sheet of the character in your picture at `path`. */
   interactiveCreateSheet = (folder: string, path: string) =>
     this.request<JobInfo>("/api/interactive-images/create-sheet", { method: "POST", body: JSON.stringify({ folder, path }) });
+  /** 📋 Create reference sheet… of `name`'s own pictures: `box` is the part to send (null = all of it), for this request only. */
+  interactiveCardSheet = (folder: string, name: string, pictures: Array<{ rel: string; box: CropBox | null }>) =>
+    this.request<JobInfo>("/api/interactive-images/card-sheet", { method: "POST", body: JSON.stringify({ folder, name, pictures }) });
   /** The Expanded references gallery, read or (with `change`) changed; every change is saved at once. */
   interactiveExpandedReferences = (change: { action?: "add" | "set_on" | "remove"; paths?: string[]; on?: boolean } = {}) =>
     this.request<InteractiveExpandedReferences>("/api/interactive-images/expanded-references", {

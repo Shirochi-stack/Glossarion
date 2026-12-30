@@ -608,7 +608,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
   return (
     <Modal onClose={onCancel} label={title} maxWidth={400} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
-      <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted">{message}</p>
+      <p className={`mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted${/[◀▶]/.test(message) ? " [font-variant-emoji:text]" : ""}`}>{message}</p>
       {choices?.length ? (
         <div className="mt-4 flex flex-col gap-1.5">
           {choices.map((c, i) => (

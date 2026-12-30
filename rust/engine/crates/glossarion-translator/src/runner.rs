@@ -508,6 +508,8 @@ enum CardWork {
     ExpandStyle,
     /// 📋 Create Reference sheet of the character in your own picture.
     CreateSheet { picture: PathBuf },
+    /// 📋 Create reference sheet… of one card's own pictures (each with the part to send): the sheets replace them.
+    CardSheets { name: String, pictures: Vec<(String, Option<crate::interactive_images::CropBox>)> },
     /// 🔄 Regenerate image of one chapter picture (the gallery's viewer).
     Picture { file: String },
     /// 🛠 Fix this image… of one chapter picture with the Fix window's text.
@@ -1787,6 +1789,17 @@ impl JobEngine {
         self.submit_card_art_job(book_id_or_path, CardWork::CreateSheet { picture })
     }
 
+    /// **📋 Create reference sheet…** of `name`'s own `pictures` (relative path, the part to send) as the card's job: each
+    /// sheet takes the place of its picture, as one new art version.
+    pub fn submit_card_sheets_job(
+        &self,
+        book_id_or_path: String,
+        name: String,
+        pictures: Vec<(String, Option<crate::interactive_images::CropBox>)>,
+    ) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::CardSheets { name, pictures })
+    }
+
     /// **Regenerate sheet** (from…) of one card picture as its own job: the drawn sheet `rel` of
     /// `name` drawn again (from `parent_rel`, stored as its parent, when given).
     pub fn submit_regenerate_sheet_job(
@@ -1835,6 +1848,7 @@ impl JobEngine {
                 CardWork::References { .. } => "interactive_images_references",
                 CardWork::ExpandStyle => "interactive_images_expand_style",
                 CardWork::CreateSheet { .. } => "interactive_images_create_sheet",
+                CardWork::CardSheets { .. } => "interactive_images_card_sheet",
                 CardWork::Picture { .. } => "interactive_images_regenerate_image",
                 CardWork::Fix { .. } => "interactive_images_fix_image",
                 CardWork::Redraw { prompt: Some(_), .. } => "interactive_images_fix_images",
@@ -1854,6 +1868,7 @@ impl JobEngine {
                 CardWork::References { names: Some(names), step, .. } => format!("{}: {} entries", step.label(), names.len()),
                 CardWork::ExpandStyle => "Expand Art style reference".into(),
                 CardWork::CreateSheet { .. } => "Create Reference sheet".into(),
+                CardWork::CardSheets { name, .. } => format!("{}: {name}", crate::interactive_images_art::ART_STEP_CREATE_SHEET),
                 CardWork::Picture { file } => format!("{}: {file}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE),
                 CardWork::Fix { file, .. } => format!("Fix this image: {file}"),
                 CardWork::Redraw { files, prompt: Some(_) } => format!("Fix selected: {} pictures", files.len()),
@@ -1912,6 +1927,9 @@ impl JobEngine {
                         }
                         Ok(r)
                     })
+                }
+                CardWork::CardSheets { name, pictures } => {
+                    crate::interactive_images::create_card_sheets(&env, &name, &pictures, progress).await
                 }
                 CardWork::Picture { file } => crate::interactive_images::regenerate_picture(&env, &file, progress).await,
                 CardWork::Fix { file, prompt } => crate::interactive_images::fix_picture(&env, &file, &prompt, progress).await,

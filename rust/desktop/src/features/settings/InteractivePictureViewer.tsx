@@ -91,8 +91,15 @@ export interface PictureAction {
   text?: boolean;
 }
 
+/** An action that cannot be used: greyed text and icon, no hover highlight. */
+const OFF = "enabled:hover:bg-card-hover disabled:cursor-default disabled:text-muted disabled:opacity-40 disabled:grayscale";
 const BTN =
-  "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2 py-1 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
+  `flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2 py-1 text-[11.5px] font-medium whitespace-nowrap text-fg ${OFF}`;
+/** An entry of a picture's or a card's menu. */
+export const MENU_ITEM = `block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg ${OFF}`;
+/** An action's own classes: Delete in red, ◀ / ▶ as text (greyed like the words when off). */
+export const actionClass = (a: PictureAction): string =>
+  `${a.danger ? " enabled:text-danger" : ""}${/[◀▶]/.test(a.label) ? " [font-variant-emoji:text]" : ""}`;
 /** The window around the picture: its padding, border and gaps, and across also ◀ / ▶. */
 const CHROME_W = 88;
 const CHROME_H = 40;
@@ -112,7 +119,7 @@ function SubmenuButton({ action }: { action: PictureAction }) {
         <div role="menu" className="absolute bottom-full left-0 z-30 mb-1 min-w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]">
           {(action.items ?? []).map((item) => (
             <button key={item.label} type="button" role="menuitem"
-              className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+              className={MENU_ITEM}
               onClick={() => { setOpen(false); item.onClick(); }}>
               {item.label}
             </button>
@@ -293,7 +300,7 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
           : a.items
           ? <SubmenuButton key={a.label} action={a} />
           : (
-            <button key={a.label} type="button" className={`${BTN}${a.danger ? " text-danger" : ""}${/[◀▶]/.test(a.label) ? " [font-variant-emoji:text]" : ""}`} disabled={a.disabled} title={a.title}
+            <button key={a.label} type="button" className={`${BTN}${actionClass(a)}`} disabled={a.disabled} title={a.title}
               onClick={a.onClick}>
               {a.label}
             </button>

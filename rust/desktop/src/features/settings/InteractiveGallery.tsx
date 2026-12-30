@@ -5,7 +5,7 @@ import { SelectDropdown } from "../../components/controls";
 import type { Api, InteractiveGallery, InteractiveGalleryItem } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 import { HalgakosLoading } from "../progress/UpdateEpubTab";
-import { SAVE_IMAGE_LABEL, savePicture, type SaveResult } from "./InteractivePictureViewer";
+import { MENU_ITEM, SAVE_IMAGE_LABEL, savePicture, type SaveResult } from "./InteractivePictureViewer";
 
 /**
  * The Interactive Images gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, and under the
@@ -363,16 +363,16 @@ export function InteractiveGalleryModal({ api, bookRef, refresh, onItems, onOpen
         <div className="fixed inset-0 z-40" onMouseDown={() => setMenu(null)}>
           <div role="menu" className="absolute w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]"
             style={{ left: menu.x, top: menu.y }} onMouseDown={(e) => e.stopPropagation()}>
-            <button type="button" role="menuitem" className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+            <button type="button" role="menuitem" className={MENU_ITEM}
               onClick={() => { const i = shown.findIndex((s) => s.id === menu.item.id); setMenu(null); onOpen(shown, Math.max(0, i)); }}>
               🔍 Open
             </button>
-            <button type="button" role="menuitem" className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+            <button type="button" role="menuitem" className={MENU_ITEM}
               onClick={() => { const it = menu.item; setMenu(null); setSaved(null); void savePicture(api, { src: pic(it, 0) }).then(setSaved); }}>
               {SAVE_IMAGE_LABEL}
             </button>
             {menu.item.kind === "sheet" && (
-              <button type="button" role="menuitem" className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+              <button type="button" role="menuitem" className={MENU_ITEM}
                 onClick={() => { const it = menu.item; setMenu(null); onRename(it); }}>
                 ✏ Rename sheet…
               </button>

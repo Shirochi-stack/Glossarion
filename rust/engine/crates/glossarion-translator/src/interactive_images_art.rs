@@ -94,6 +94,9 @@ pub const ART_STEP_REGENERATE: &str = "Regenerate art";
 pub const ART_STEP_ADDITIONAL: &str = ADDITIONAL_ART_LABEL;
 pub const ART_STEP_REPLACE: &str = "Replace art";
 pub const ART_STEP_SHEET: &str = "Regenerate sheet";
+pub const ART_STEP_CREATE_SHEET: &str = "Create reference sheet";
+/// The name of a sheet made from the character's own picture.
+pub const CREATED_SHEET_NAME: &str = "Reference sheet";
 pub const ART_STEP_DELETE: &str = "Delete sheet";
 pub const ART_STEP_REORDER: &str = "Reorder pictures";
 pub const ART_STEP_RENAME: &str = "Rename sheet";
@@ -1001,6 +1004,31 @@ impl References {
             }
         });
         (added, errors)
+    }
+
+    /// **📋 Create reference sheet…**: each of `sheets` (`(the own picture it was made from, the new file)`, both relative)
+    /// takes the place of its picture as `name`'s own picture, named [`CREATED_SHEET_NAME`]; the pictures go to the art
+    /// history. A sheet whose picture is no longer on the card is added after the others. One new version.
+    pub fn replace_with_sheets(&mut self, output_dir: &Path, name: &str, sheets: &[(String, String)]) {
+        let key = self.char_key(name);
+        self.art_change(output_dir, &key, ART_STEP_CREATE_SHEET, |r| {
+            if lookup(&r.characters, &key).is_none() {
+                r.characters.push((key.clone(), Vec::new()));
+            }
+            for (old, new) in sheets {
+                let Some(i) = lookup(&r.characters, &key) else { continue };
+                let pictures = &mut r.characters[i].1;
+                match pictures.iter().position(|p| p == old) {
+                    Some(at) => {
+                        pictures.insert(at, new.clone());
+                        r.replace_picture(&key, old, new);
+                        r.retire_picture(output_dir, old, Some(&key));
+                    }
+                    None => pictures.push(new.clone()),
+                }
+                r.rename_picture(new, CREATED_SHEET_NAME);
+            }
+        });
     }
 
     /// **↶ Undo art**'s tooltip ("Undo Regenerate art: restore the 4 sheets from 21:15"; the date is
@@ -1983,5 +2011,34 @@ mod tests {
         // generated pictures: the drawn sheets only (now none on the card) + chapter pictures
         assert!(generated_pictures(out, &refs).is_empty());
         assert_eq!(replace_art_note(&[REPLACE_ART_BOOK, REPLACE_ART_GENERATED]), "This book has no pictures of its own\nNo generated images yet");
+    }
+
+    #[test]
+    fn a_created_sheet_takes_its_pictures_place_or_is_added_when_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let mut refs = References::default();
+        let source = out.join("own.png");
+        std::fs::write(&source, b"\x89PNG\r\n\x1a\n0000000000000000").unwrap();
+        let own: Vec<String> = (0..2).map(|_| refs.add_reference_image(out, &source, Some("Mira")).unwrap()).collect();
+        // the order you set (and a name you gave) while the sheet is drawn
+        refs.set_picture_order("Mira", &[own[1].clone(), own[0].clone()]);
+        refs.rename_picture(&own[0], "My drawing");
+        let made = |name: &str| {
+            std::fs::write(interactive_dir(out).join("references").join(name), b"sheet").unwrap();
+            format!("references/{name}")
+        };
+        let sheet = made("mira_8.png");
+        refs.replace_with_sheets(out, "mira", &[(own[0].clone(), sheet.clone())]);
+        assert_eq!(rels_of(&refs, "Mira"), [own[1].clone(), sheet.clone()]);
+        assert_eq!((refs.picture_name(&sheet), refs.picture_name(&own[0])), (CREATED_SHEET_NAME, ""));
+        assert!(refs.generated.is_empty());
+        // its picture was deleted meanwhile: the sheet is a new version all the same
+        refs.delete_picture(out, "Mira", &own[1]);
+        let before = refs.art_version_position("Mira").1;
+        let late = made("mira_9.png");
+        refs.replace_with_sheets(out, "Mira", &[(own[1].clone(), late.clone())]);
+        assert_eq!(rels_of(&refs, "Mira"), [sheet, late]);
+        assert_eq!(refs.art_version_position("Mira"), (before, before + 1));
     }
 }

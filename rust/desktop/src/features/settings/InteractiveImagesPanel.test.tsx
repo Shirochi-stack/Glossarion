@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api, CropBox, InteractiveExpandedReference, InteractiveExpandedReferences, InteractiveGallery, InteractiveGalleryItem, InteractivePicture, InteractiveReferences, InteractiveStylePicture, InteractiveStyles, JobInfo, JobsSnapshot } from "../../lib/api";
 import { moveCrop, resizeCrop } from "./InteractiveCropImage";
 import { galleryCountText, galleryFilter } from "./InteractiveGallery";
+import { CARD_SHEET_LABEL } from "./interactiveQuestions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { isTauri, pickPaths, pickSavePath } from "../../lib/platform";
@@ -1035,6 +1036,55 @@ describe("Sheet tools", () => {
     }));
   });
 
+  it("creates a reference sheet from the card's own picture: menu, question, crop, the card's job", async () => {
+    const api = Object.assign(setup(), { interactiveCardSheet: vi.fn(async () => job) });
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Kael" }));
+    const open = () => {
+      fireEvent.contextMenu(img("references/kael.png").parentElement!);
+      fireEvent.click(screen.getByRole("menuitem", { name: CARD_SHEET_LABEL }));
+    };
+    // the only picture moves nowhere: both entries are off, greyed and without a highlight
+    fireEvent.contextMenu(img("references/kael.png").parentElement!);
+    for (const name of ["◀ Move left", "Move right ▶"]) {
+      const entry = screen.getByRole("menuitem", { name }) as HTMLButtonElement;
+      expect(entry.disabled).toBe(true);
+      expect(entry.className).toContain("disabled:text-muted");
+      expect(entry.className).not.toMatch(/(^| )hover:/);
+    }
+    fireEvent.mouseDown(screen.getByRole("menu", { name: "Picture menu" }).parentElement!);
+    open();
+    const question = screen.getByRole("dialog", { name: "Create reference sheet" });
+    expect(question.textContent).toContain("Create a reference sheet from this picture of Kael?\n\nThis sends 1 image request to your image model. The sheet replaces the picture; ◀ Previous brings it back.");
+    // No, or Cancel in the crop window: nothing is sent
+    fireEvent.click(within(question).getByRole("button", { name: "No" }));
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    let crop = screen.getByRole("dialog", { name: "Crop the picture" });
+    expect(crop.textContent).toContain("Crop the picture first, or keep all of it.");
+    fireEvent.click(within(crop).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("crop-frame")).toBeNull();
+    expect(api.interactiveCardSheet).not.toHaveBeenCalled();
+    // OK with the whole picture = no crop
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    crop = screen.getByRole("dialog", { name: "Crop the picture" });
+    fireEvent.click(within(crop).getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(api.interactiveCardSheet).toHaveBeenCalledWith("/books/a.epub", "Kael", [{ rel: "references/kael.png", box: null }]));
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("working…"));
+    expect(screen.queryByTestId("crop-frame")).toBeNull();
+    // a job runs: off here and in the viewer; a sheet Glossarion drew does not offer it
+    fireEvent.click(img("references/kael.png"));
+    const button = screen.getByRole("button", { name: CARD_SHEET_LABEL }) as HTMLButtonElement;
+    expect([button.disabled, button.title]).toEqual([true, "A job is running"]);
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(screen.queryByRole("button", { name: CARD_SHEET_LABEL })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    // it fails: the card and the page say so
+    api.jobs.mockResolvedValue({ current: null, queue: [], history: [{ ...job, state: "failed", error: "0 of 1 reference sheet(s) of Kael created" }] });
+    await waitFor(() => expect(screen.getByTestId("card-status-Kael").textContent).toBe("failed: a picture without its sheet is unchanged"), { timeout: 3000 });
+    expect(screen.getByText("Create reference sheet: 0 of 1 reference sheet(s) of Kael created")).toBeTruthy();
+  });
+
   it("opens the viewer with the title, steps with the keys and moves or deletes the shown sheet", async () => {
     const api = setup();
     fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
@@ -1499,6 +1549,42 @@ describe("Replace art and the art style viewer", () => {
       folder: "/books/a.epub", action: "replace_art", name: "Mira", source: "generated", rels: ["references/mira_2.png"],
     }));
     expect(screen.queryByTestId("replace-art-picker")).toBeNull();
+  });
+
+  it("asks for reference sheets after Replace art, and crops the added pictures one after another", async () => {
+    const r = replaceRefs(true, true);
+    const api = Object.assign(setupReplace(r), { interactiveCardSheet: vi.fn(async () => { throw new Error("A job is running"); }) });
+    api.editInteractiveReferences.mockImplementation(async () => ({ ...r, added: ["references/mira_3.png", "references/mira_4.png"] }));
+    fireEvent.click(await screen.findByRole("button", { name: "Unfold Mira" }));
+    const replace = () => {
+      fireEvent.change(screen.getByLabelText("Picture path Mira"), { target: { value: "C:/pics/mira.png" } });
+      fireEvent.click(screen.getByTestId("replace-art-Mira"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Your own image…" }));
+    };
+    replace();
+    const question = await screen.findByRole("dialog", { name: "Create reference sheet" });
+    expect(question.textContent).toContain("Create a reference sheet from each of these 2 pictures of Mira?\n\nThis sends 2 image requests to your image model. The sheets replace the pictures; ◀ Previous brings them back.");
+    fireEvent.click(within(question).getByRole("button", { name: "Yes" }));
+    const crop = () => screen.getByRole("dialog", { name: "Crop the picture" });
+    expect(crop().textContent).toContain("(1 / 2)");
+    // the first one: its left half
+    const frame = screen.getByTestId("crop-frame");
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue({ width: 100, height: 100 } as DOMRect);
+    fireEvent.pointerDown(screen.getByTestId("crop-handle-e"), { button: 0, clientX: 100, clientY: 50 });
+    fireEvent.pointerMove(window, { clientX: 50, clientY: 50 });
+    fireEvent.pointerUp(window);
+    fireEvent.click(within(crop()).getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(crop().textContent).toContain("(2 / 2)"));
+    expect(within(crop()).getByRole("img").getAttribute("src")).toBe("http://x/references/mira_4.png");
+    fireEvent.click(within(crop()).getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(api.interactiveCardSheet).toHaveBeenCalledWith("/books/a.epub", "Mira",
+      [{ rel: "references/mira_3.png", box: [0, 0, 0.5, 1] }, { rel: "references/mira_4.png", box: null }]));
+    expect(screen.queryByTestId("crop-frame")).toBeNull();
+    // No: the pictures stay the art
+    replace();
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Create reference sheet" })).getByRole("button", { name: "No" }));
+    expect(screen.queryByTestId("crop-frame")).toBeNull();
+    expect(api.interactiveCardSheet).toHaveBeenCalledTimes(1);
   });
 
   it("opens the art style pictures in the in-app viewer", async () => {

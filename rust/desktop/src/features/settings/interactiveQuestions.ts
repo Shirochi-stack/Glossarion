@@ -19,6 +19,18 @@ export const CREATE_SHEET_WORKING = "📋 Drawing the reference sheet…";
 export const createSheetDone = (alone: boolean): string =>
   `The reference sheet is in your expanded references${alone ? ", in rotation." : ". Tick it there to use it in the rotation."}`;
 
+/** 📋 Create reference sheet… of a card's own pictures (its menu, the viewer, after Replace art). */
+export const CARD_SHEET_LABEL = "📋 Create reference sheet…";
+export const CARD_SHEET_TIP = "Draw a reference sheet from this picture; the sheet takes its place on the card";
+export const CARD_SHEET_TITLE = "Create reference sheet";
+export const cardSheetQuestion = (name: string, count: number): string => (count === 1
+  ? `Create a reference sheet from this picture of ${name}?\n\n`
+    + "This sends 1 image request to your image model. The sheet replaces the picture; ◀ Previous brings it back."
+  : `Create a reference sheet from each of these ${count} pictures of ${name}?\n\n`
+    + `This sends ${count} image requests to your image model. The sheets replace the pictures; ◀ Previous brings them back.`);
+export const CARD_SHEET_CROP_TITLE = "Crop the picture";
+export const CARD_SHEET_CROP_HINT = "Crop the picture first, or keep all of it.";
+
 export const GENERATE_REFERENCES_TITLE = "Generate references";
 export type ReferenceChoice = "profile" | "art" | "both";
 /** The ▾ of Generate all missing. */

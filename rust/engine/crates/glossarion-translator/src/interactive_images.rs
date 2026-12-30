@@ -437,15 +437,18 @@ pub const OLD_SHEET_OUTFIT_BARE_TEXT: &str =
 
 /// The `style_reference` default (PySide6 `STYLE_REFERENCE_TEXT`, the owner's text): the art-style picture is
 /// for the art style only, not for the character in it.
-pub const STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches";
+pub const STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described";
+/// The `style_reference` default of 2026-12-20 ([`STYLE_REFERENCE_NO_REUSE_MIGRATION`] replaces a stored copy).
+pub const ART_ONLY_STYLE_REFERENCE_TEXT: &str = "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches";
 /// The `style_reference` default before 2026-12-20 ([`STYLE_REFERENCE_ART_ONLY_MIGRATION`] replaces a stored copy).
 pub const OLD_STYLE_REFERENCE_TEXT: &str = "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours";
 /// The one-time placeholder-text migrations: `(migration id, placeholder, old default, new default)`, oldest
 /// first (a text two defaults old goes through both).
-const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 4] = [
+const PLACEHOLDER_MIGRATIONS: [(&str, &str, &str, &str); 5] = [
     (SHEET_ACCESSORIES_MIGRATION, "sheet_outfit_bare", OLD_SHEET_OUTFIT_BARE_TEXT, ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
     (SHEET_ATTACHED_PICTURES_MIGRATION, "sheet_outfit_bare", ART_STYLE_SHEET_OUTFIT_BARE_TEXT, SHEET_OUTFIT_BARE_TEXT),
-    (STYLE_REFERENCE_ART_ONLY_MIGRATION, "style_reference", OLD_STYLE_REFERENCE_TEXT, STYLE_REFERENCE_TEXT),
+    (STYLE_REFERENCE_ART_ONLY_MIGRATION, "style_reference", OLD_STYLE_REFERENCE_TEXT, ART_ONLY_STYLE_REFERENCE_TEXT),
+    (STYLE_REFERENCE_NO_REUSE_MIGRATION, "style_reference", ART_ONLY_STYLE_REFERENCE_TEXT, STYLE_REFERENCE_TEXT),
     (EXPAND_STYLE_NO_CENTER_MIGRATION, EXPAND_STYLE_PLACEHOLDER, OLD_EXPAND_STYLE_TEXT, EXPAND_STYLE_TEXT),
 ];
 
@@ -925,8 +928,12 @@ pub const SHEET_ACCESSORIES_MIGRATION: &str = "sheet_outfit_accessories";
 pub const SHEET_ATTACHED_PICTURES_MIGRATION: &str = "sheet_outfit_attached_pictures";
 
 /// 2026-12: the `style_reference` placeholder text's old default (draw in exactly this picture's style) becomes
-/// the new one (use the picture's art style only; PySide6 `STYLE_REFERENCE_ART_ONLY_MIGRATION`).
+/// the one that uses the picture's art style only (PySide6 `STYLE_REFERENCE_ART_ONLY_MIGRATION`).
 pub const STYLE_REFERENCE_ART_ONLY_MIGRATION: &str = "style_reference_art_only";
+
+/// 2026-12-31: that default becomes the one that also keeps the picture's characters out of the drawing (PySide6
+/// `STYLE_REFERENCE_NO_REUSE_MIGRATION`).
+pub const STYLE_REFERENCE_NO_REUSE_MIGRATION: &str = "style_reference_no_reuse";
 
 /// 2026-12-31: the `expand_style_reference` placeholder text's old default becomes the one that keeps any single
 /// character out of the center (PySide6 `EXPAND_STYLE_NO_CENTER_MIGRATION`).
@@ -5651,13 +5658,7 @@ impl References {
 
     /// File a picture Glossarion drew as one of `character`'s reference images.
     pub fn add_generated_image(&mut self, output_dir: &Path, character: &str, data: &[u8], ext: &str) -> Result<String> {
-        let folder = interactive_dir(output_dir).join(REFERENCES_SUBFOLDER);
-        std::fs::create_dir_all(&folder)?;
-        let ext = format!(".{}", ext.trim_start_matches('.').to_lowercase());
-        let stem = safe_stem(character);
-        let file = free_picture_name(&folder, &stem, &ext);
-        std::fs::write(folder.join(&file), data)?;
-        let rel = format!("{REFERENCES_SUBFOLDER}/{file}");
+        let rel = write_reference_picture(output_dir, character, data, ext)?;
         match lookup(&self.characters, character) {
             Some(i) => self.characters[i].1.push(rel.clone()),
             None => self.characters.push((character.to_string(), vec![rel.clone()])),
@@ -5665,6 +5666,16 @@ impl References {
         self.generated.push(rel.clone());
         Ok(rel)
     }
+}
+
+/// Write a picture of `character` into `references/` under a free name (not listed yet); its relative path.
+fn write_reference_picture(output_dir: &Path, character: &str, data: &[u8], ext: &str) -> Result<String> {
+    let folder = interactive_dir(output_dir).join(REFERENCES_SUBFOLDER);
+    std::fs::create_dir_all(&folder)?;
+    let ext = format!(".{}", ext.trim_start_matches('.').to_lowercase());
+    let file = free_picture_name(&folder, &safe_stem(character), &ext);
+    std::fs::write(folder.join(&file), data)?;
+    Ok(format!("{REFERENCES_SUBFOLDER}/{file}"))
 }
 
 /// `<stem>_<k><ext>`: the first k whose file is neither in `folder` nor kept in its art history
@@ -6318,20 +6329,22 @@ pub fn crop_picture(path: &Path, crop: CropBox) -> Result<image::DynamicImage> {
     Ok(picture.crop_imm(left, top, right - left, bottom - top))
 }
 
-/// The file to send for the picture `path` cropped to `crop`: a PNG in the temporary folder (the picture itself is never
-/// changed); `path` itself when it cannot be made.
+/// The picture `path` cut to `crop` as a PNG in the temporary folder (the picture itself is never changed).
+fn cropped_copy(path: &Path, crop: CropBox) -> Result<PathBuf> {
+    let digest = Sha256::digest(format!("{}|{}|{crop:?}", path.display(), file_stamp(path)).as_bytes());
+    let folder = std::env::temp_dir().join("glossarion_style_crops");
+    let target = folder.join(format!("{}.png", &format!("{digest:x}")[..32]));
+    if !target.is_file() {
+        std::fs::create_dir_all(&folder)?;
+        write_bytes_atomic(&target, &encode_picture(&crop_picture(path, crop)?, image::ImageFormat::Png)?)?;
+    }
+    Ok(target)
+}
+
+/// The file to send for the art style picture `path` cropped to `crop` ([`cropped_copy`]); `path` itself when it cannot
+/// be made.
 pub fn cropped_style_reference(path: &Path, crop: CropBox) -> PathBuf {
-    let make = || -> Result<PathBuf> {
-        let digest = Sha256::digest(format!("{}|{}|{crop:?}", path.display(), file_stamp(path)).as_bytes());
-        let folder = std::env::temp_dir().join("glossarion_style_crops");
-        let target = folder.join(format!("{}.png", &format!("{digest:x}")[..32]));
-        if !target.is_file() {
-            std::fs::create_dir_all(&folder)?;
-            write_bytes_atomic(&target, &encode_picture(&crop_picture(path, crop)?, image::ImageFormat::Png)?)?;
-        }
-        Ok(target)
-    };
-    make().unwrap_or_else(|e| {
+    cropped_copy(path, crop).unwrap_or_else(|e| {
         tracing::warn!("Interactive Images: the art style crop could not be made, the whole picture is used: {e}");
         path.to_path_buf()
     })
@@ -7353,46 +7366,38 @@ pub async fn create_reference_sheet(
     draw_style_picture(env, draw, on_progress).await
 }
 
-/// The one request of Expand Art style reference and Create Reference sheet; the result's `expanded` is the new picture.
-async fn draw_style_picture(
-    env: &RunEnv<'_>,
-    draw: StyleDraw,
-    mut on_progress: impl FnMut(usize, usize, usize),
-) -> Result<RunResult> {
-    let cfg_map = env.config.get_all().unwrap_or_default();
-    let s = Settings::from_map(&cfg_map);
-    let out_dir = std::path::absolute(&env.book.output_folder)?;
-    let log = |level: &str, text: String| {
-        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
-    };
-    let StyleDraw { picture, placeholder, stem, start, saved, stopped, failed } = draw;
-    let prompt = s.placeholder_text(placeholder).trim().to_string();
-    let text_model = text_model_for(&cfg_map, &s);
-    let model = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model).0;
-    let picture = picture.and_then(|picture| {
+/// The one request of Expand Art style reference and of every Create reference sheet: a placeholder text (the whole
+/// prompt) and one picture, 16:9.
+struct PictureRequest {
+    s: Settings,
+    placeholder: &'static str,
+    prompt: String,
+    model: String,
+    folder: PathBuf,
+}
+
+impl PictureRequest {
+    /// Or why there is none: an empty text, or no image model.
+    fn new(env: &RunEnv<'_>, placeholder: &'static str) -> std::result::Result<Self, String> {
+        let cfg_map = env.config.get_all().unwrap_or_default();
+        let s = Settings::from_map(&cfg_map);
+        let prompt = s.placeholder_text(placeholder).trim().to_string();
         if prompt.is_empty() {
-            Err(format!("the {placeholder} placeholder text is empty"))
-        } else if model.is_empty() {
-            Err("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model".into())
-        } else {
-            Ok(picture)
+            return Err(format!("the {placeholder} placeholder text is empty"));
         }
-    });
-    let picture = match picture {
-        Ok(picture) => picture,
-        Err(error) => {
-            log("error", format!("❌ Interactive Images: {error}"));
-            return Err(anyhow!(error));
+        let text_model = text_model_for(&cfg_map, &s);
+        let model = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model).0;
+        if model.is_empty() {
+            return Err("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model".into());
         }
-    };
-    on_progress(0, 1, 0);
-    log("info", start);
-    let mut result = RunResult::default();
-    let folder = interactive_dir(&out_dir);
-    let draw = async {
+        let folder = interactive_dir(&std::path::absolute(&env.book.output_folder).map_err(|e| e.to_string())?);
+        Ok(Self { s, placeholder, prompt, model, folder })
+    }
+
+    async fn send(&self, env: &RunEnv<'_>, picture: &Path) -> Result<(Vec<u8>, &'static str)> {
         let job = ImageJob {
-            prompt,
-            images: vec![(mime_for(&picture).to_string(), std::fs::read(&picture)?)],
+            prompt: self.prompt.clone(),
+            images: vec![(mime_for(picture).to_string(), std::fs::read(picture)?)],
             aspect: EXPANDED_STYLE_RATIO.into(),
         };
         let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
@@ -7404,13 +7409,40 @@ async fn draw_style_picture(
             job_id: env.job_id,
             book_id: &env.book.id,
         };
-        let (data, ext) = pacing
+        pacing
             .run(generate_image(
-                env.config, env.providers, KeyContext::Inpainter, &model, "", &job, &s.resolution, temperature, &folder,
-                env.cancel, None, "", placeholder,
+                env.config, env.providers, KeyContext::Inpainter, &self.model, "", &job, &self.s.resolution, temperature,
+                &self.folder, env.cancel, None, "", self.placeholder,
             ))
-            .await?;
-        let references = folder.join("references");
+            .await
+    }
+}
+
+/// Expand Art style reference and Create Reference sheet; the result's `expanded` is the new picture.
+async fn draw_style_picture(
+    env: &RunEnv<'_>,
+    draw: StyleDraw,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let out_dir = std::path::absolute(&env.book.output_folder)?;
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let StyleDraw { picture, placeholder, stem, start, saved, stopped, failed } = draw;
+    let ready = picture.and_then(|picture| Ok((picture, PictureRequest::new(env, placeholder)?)));
+    let (picture, request) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            log("error", format!("❌ Interactive Images: {error}"));
+            return Err(anyhow!(error));
+        }
+    };
+    on_progress(0, 1, 0);
+    log("info", start);
+    let mut result = RunResult::default();
+    let draw = async {
+        let (data, ext) = request.send(env, &picture).await?;
+        let references = interactive_dir(&out_dir).join(REFERENCES_SUBFOLDER);
         std::fs::create_dir_all(&references)?;
         let used: HashSet<String> = std::fs::read_dir(&references)?
             .flatten()
@@ -7437,6 +7469,93 @@ async fn draw_style_picture(
             log("error", format!("❌ Interactive Images: {failed}: {e}"));
             return Err(e);
         }
+    }
+    Ok(result)
+}
+
+/// **📋 Create reference sheet…** of a character's own pictures (the card picture's menu, the viewer, Replace art): one
+/// request for each of `pictures` (its relative path; the part of it to send, None = all of it), in parallel like any
+/// card job. Each sheet takes the place of its picture as the character's own, all as one new art version
+/// ([`References::replace_with_sheets`]). A failed or stopped one leaves its picture as it was. `on_progress(finished,
+/// total, failed)`.
+pub async fn create_card_sheets(
+    env: &RunEnv<'_>,
+    name: &str,
+    pictures: &[(String, Option<CropBox>)],
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
+    let out_dir = std::path::absolute(&env.book.output_folder)?;
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let total = pictures.len();
+    let request = match PictureRequest::new(env, CREATE_SHEET_PLACEHOLDER) {
+        Ok(request) => request,
+        Err(error) => {
+            log("error", format!("❌ Interactive Images: {error}"));
+            return Err(anyhow!(error));
+        }
+    };
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let workers = image_workers(&request.s, batch_on, env.config.get_u64_any(&["batch_size"], 5) as usize).clamp(1, total.max(1));
+    on_progress(0, total, 0);
+    log("info", format!("📋 Interactive Images: creating {total} reference sheet(s) from the pictures of {name}"));
+    // collected first: a stream holding the closure is not Send for tokio::spawn
+    let requests: Vec<_> = pictures
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, crop))| {
+            let (request, out_dir) = (&request, &out_dir);
+            async move {
+                let draw = async {
+                    if env.stopping() {
+                        return Err(anyhow!(STOPPED));
+                    }
+                    let picture = interactive_dir(out_dir).join(rel);
+                    let picture = if let Some(crop) = crop { cropped_copy(&picture, *crop)? } else { picture };
+                    let (data, ext) = request.send(env, &picture).await?;
+                    let _guard = references_lock();
+                    write_reference_picture(out_dir, name, &data, ext)
+                };
+                (i, draw.await)
+            }
+        })
+        .collect();
+    let mut running = futures::stream::iter(requests).buffer_unordered(workers);
+    let mut result = RunResult::default();
+    let mut sheets: Vec<(usize, String)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    while let Some((i, drawn)) = running.next().await {
+        match drawn {
+            Ok(sheet) => sheets.push((i, sheet)),
+            Err(_) if env.stopping() => result.stopped = true,
+            Err(e) => failed.push(format!("{}: {e}", pictures[i].0)),
+        }
+        on_progress(sheets.len() + failed.len(), total, failed.len());
+    }
+    drop(running);
+    if !sheets.is_empty() {
+        sheets.sort();
+        let sheets: Vec<(String, String)> = sheets.iter().map(|(i, sheet)| (pictures[*i].0.clone(), sheet.clone())).collect();
+        let _guard = references_lock();
+        let mut refs = References::load(&out_dir);
+        refs.replace_with_sheets(&out_dir, name, &sheets);
+        refs.save(&out_dir)?;
+    }
+    result.images = sheets.len();
+    result.failed = failed.len();
+    let mut summary = format!("{} of {total} reference sheet(s) of {name} created", sheets.len());
+    if !failed.is_empty() {
+        summary += &format!(", {} failed and left the picture as it was ({})", failed.len(), failed.join("; "));
+    }
+    let left = total - sheets.len() - failed.len();
+    if left > 0 {
+        summary += &format!(", {left} stopped (the picture is unchanged)");
+    }
+    let mark = if result.stopped { "⏹" } else if failed.is_empty() { "✅" } else { "⚠️" };
+    log(if failed.is_empty() { "info" } else { "warn" }, format!("{mark} Interactive Images: {summary}"));
+    if !failed.is_empty() {
+        result.redraw_failed = summary;
     }
     Ok(result)
 }
@@ -8757,13 +8876,13 @@ impl Ctx<'_> {
         Ok(outcome)
     }
 
-    /// The art style picture each of `names` gets, decided before anything is drawn (none: the setting is None, its
+    /// The art style picture each of `names` gets (a name once for every drawing of it), decided before anything is drawn (none: the setting is None, its
     /// picture is missing, or the book has art-style images of its own). With Expanded reference the ticked pictures
-    /// take turns, one per character; the turn goes on from the last job (kept in references.json).
-    fn plan_styles(&mut self, names: &[String]) -> StylePlan {
+    /// take turns, one per drawing; the turn goes on from the last job (kept in references.json).
+    fn plan_styles(&mut self, names: &[String]) -> Vec<Option<String>> {
         let source = PathBuf::from(&self.env.book.source_path);
         if names.is_empty() || !self.refs.style.is_empty() {
-            return StylePlan::new();
+            return vec![None; names.len()];
         }
         let rotate = self.s.style_reference == STYLE_REFERENCE_EXPANDED;
         let pictures: Vec<PathBuf> = if rotate {
@@ -8772,7 +8891,7 @@ impl Ctx<'_> {
             style_reference_original(&self.s, Some(&self.out_dir), &self.refs, Some(&source)).into_iter().collect()
         };
         if pictures.is_empty() {
-            return StylePlan::new();
+            return vec![None; names.len()];
         }
         self.log(
             "info",
@@ -8791,14 +8910,14 @@ impl Ctx<'_> {
                 self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
             }
         }
-        let mut plan = StylePlan::new();
+        let mut plan = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let picture = &pictures[turn.wrapping_add(i) % pictures.len()];
             if rotate {
                 let file = picture.file_name().unwrap_or_default().to_string_lossy();
                 self.log("info", format!("🎨 Interactive Images: art style reference of {name}: {file}"));
             }
-            plan.insert(name.clone(), style_reference_to_send(&self.s, picture.clone()).to_string_lossy().into_owned());
+            plan.push(Some(style_reference_to_send(&self.s, picture.clone()).to_string_lossy().into_owned()));
         }
         plan
     }
@@ -8848,7 +8967,8 @@ impl Ctx<'_> {
             None if limit == 0 => StylePlan::new(),
             None => {
                 let first: Vec<String> = todo.iter().filter(|item| item.draws_first()).map(|item| item.name.clone()).collect();
-                self.plan_styles(&first)
+                let pictures = self.plan_styles(&first);
+                first.into_iter().zip(pictures).filter_map(|(name, picture)| Some((name, picture?))).collect()
             }
         };
         for item in &mut todo {
@@ -9593,10 +9713,10 @@ pub enum SheetJob {
     Regenerate(Vec<(String, Option<String>)>),
 }
 
-/// One character's drawing of [`Ctx::draw_sheets`].
 /// Character -> the art style picture its first sheet is drawn from.
 type StylePlan = HashMap<String, String>;
 
+/// One character's drawing of [`Ctx::draw_sheets`].
 struct SheetTodo {
     name: String,
     entry_text: String,
@@ -10109,14 +10229,15 @@ async fn draw_art_versions(
         .map(|name| lookup(&ctx.refs.characters, name).map(|k| ctx.refs.characters[k].0.clone()).unwrap_or_else(|| name.clone()))
         .collect();
     let limit = ctx.max_refs;
-    // all the versions of one character are drawn from the same art style picture
-    let styles = if limit == 0 { StylePlan::new() } else { ctx.plan_styles(&keys) };
+    // every version is a drawing of its own: the expanded references take turns over them (its sheets share the picture)
+    let turns: Vec<String> = keys.iter().flat_map(|key| std::iter::repeat(key.clone()).take(count)).collect();
+    let mut styles = if limit == 0 { vec![None; turns.len()] } else { ctx.plan_styles(&turns) }.into_iter();
     // the image workers (Batch Translation off: 1; on: Batch Size, or the Interactive Images setting) bound
     // the versions drawn at once and, through the shared slots, every picture request of all of them
     let workers = ctx.workers.max(1);
     let slots = Arc::new(tokio::sync::Semaphore::new(workers));
-    // (name, number, the drawn pictures on the card, the copy drawing the version)
-    let mut shadows: Vec<(String, usize, HashSet<String>, Ctx<'_>)> = Vec::new();
+    // (name, number, the drawn pictures on the card, its art style picture, the copy drawing the version)
+    let mut shadows: Vec<(String, usize, HashSet<String>, StylePlan, Ctx<'_>)> = Vec::new();
     for key in &keys {
         let drawn: HashSet<String> = ctx.refs.character_images(key).1.into_iter().collect();
         for number in 1..=count {
@@ -10130,7 +10251,8 @@ async fn draw_art_versions(
             shadow.persist = false;
             shadow.workers = workers;
             shadow.image_slots = Some(slots.clone());
-            shadows.push((key.clone(), number, drawn.clone(), shadow));
+            let style = styles.next().flatten().map(|picture| (key.clone(), picture)).into_iter().collect();
+            shadows.push((key.clone(), number, drawn.clone(), style, shadow));
         }
     }
     let job = SheetJob::Fresh { regenerate: true, expand: false };
@@ -10138,9 +10260,9 @@ async fn draw_art_versions(
     // stream holding the closure is not Send for tokio::spawn
     let versions: Vec<_> = shadows
         .iter_mut()
-        .map(|(key, _, _, shadow)| {
+        .map(|(key, _, _, styles, shadow)| {
             let names = vec![key.clone()];
-            let (styles, job) = (&styles, &job);
+            let (styles, job) = (&*styles, &job);
             async move { shadow.draw_sheets(&names, limit, Some(styles), job).await }
         })
         .collect();
@@ -10153,7 +10275,7 @@ async fn draw_art_versions(
     let mut live = References::load(&out_dir);
     let mut filed = 0;
     let mut outcome: Result<()> = Ok(());
-    for ((key, number, drawn, shadow), run) in shadows.into_iter().zip(runs) {
+    for ((key, number, drawn, _, shadow), run) in shadows.into_iter().zip(runs) {
         if let Err(e) = run {
             if outcome.is_ok() {
                 outcome = Err(e);
@@ -10827,11 +10949,11 @@ mod tests {
         );
         let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
         assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked, None).ends_with(
-            "Appearance: Tall.\nImage 1: art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches\nImage 2: Hana"
+            "Appearance: Tall.\nImage 1: art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described\nImage 2: Hana"
         ));
         assert_eq!(
             s.placeholder_text("style_reference"),
-            "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
+            "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described"
         );
     }
 
@@ -12256,7 +12378,7 @@ mod tests {
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
             json!(["earlier", SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION,
-                EXPAND_STYLE_NO_CENTER_MIGRATION])
+                STYLE_REFERENCE_NO_REUSE_MIGRATION, EXPAND_STYLE_NO_CENTER_MIGRATION])
         );
         let mut after = cfg.as_object().unwrap().clone();
         after.extend(updates);
@@ -12283,7 +12405,7 @@ mod tests {
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
             json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION,
-                EXPAND_STYLE_NO_CENTER_MIGRATION])
+                STYLE_REFERENCE_NO_REUSE_MIGRATION, EXPAND_STYLE_NO_CENTER_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -12876,9 +12998,9 @@ mod tests {
         assert_eq!(settings(json!({"interactive_images_auto_expand_mode": "nope"})).auto_expand_mode, "characters");
         assert_eq!(
             Settings::default().placeholder_text("style_reference"),
-            "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
+            "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described"
         );
-        assert_eq!(STYLE_REFERENCE_TEXT, "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches");
+        assert_eq!(STYLE_REFERENCE_TEXT, "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described");
     }
 
     #[test]
@@ -12894,7 +13016,7 @@ mod tests {
         assert_eq!(
             updates[PROMPT_MIGRATIONS_KEY],
             json!([SHEETS_PRIORITY_MIGRATION, SHEET_ACCESSORIES_MIGRATION, SHEET_ATTACHED_PICTURES_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION,
-                EXPAND_STYLE_NO_CENTER_MIGRATION])
+                STYLE_REFERENCE_NO_REUSE_MIGRATION, EXPAND_STYLE_NO_CENTER_MIGRATION])
         );
         let mut after = cfg.clone();
         after.extend(updates);
@@ -12909,6 +13031,12 @@ mod tests {
         let updates = stored_prompt_migration(edited.as_object().unwrap());
         assert!(updates.get(PLACEHOLDER_TEXTS_KEY).is_none());
         assert_eq!(Settings::from_map(edited.as_object().unwrap()).placeholder_text("style_reference"), "my style");
+        // the default of 2026-12-20, its own migration done already
+        let art_only = json!({PLACEHOLDER_TEXTS_KEY: {"style_reference": ART_ONLY_STYLE_REFERENCE_TEXT},
+            PROMPT_MIGRATIONS_KEY: [SHEETS_PRIORITY_MIGRATION, STYLE_REFERENCE_ART_ONLY_MIGRATION]});
+        let art_only = art_only.as_object().unwrap();
+        assert_eq!(Settings::from_map(art_only).placeholder_text("style_reference"), STYLE_REFERENCE_TEXT);
+        assert_eq!(stored_prompt_migration(art_only)[PLACEHOLDER_TEXTS_KEY]["style_reference"], STYLE_REFERENCE_TEXT);
         // the other default texts are not touched
         assert_eq!(
             SHEET_OUTFIT_BARE_TEXT,
@@ -14361,9 +14489,9 @@ mod tests {
     }
 
     /// Expanded reference: the ticked pictures take turns, one per character, also in parallel; the turn goes on in the
-    /// next job, and every version of one character is drawn from the same picture.
+    /// next job, and every version of one character takes the next turn.
     #[tokio::test]
-    async fn the_expanded_references_take_turns_one_per_character() {
+    async fn the_expanded_references_take_turns_one_per_drawing() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path();
         let server = fake_images(Some(std::time::Duration::from_millis(30))).await;
@@ -14407,14 +14535,16 @@ mod tests {
         // the unticked and the missing one are left out; the second goes cropped
         assert_eq!((sent("Mira"), sent("Hana"), sent("Tomas")), (vec![11], vec![6], vec![11]));
         assert_eq!(References::load(out).style_turn(), 3);
-        // one character again: the next picture; its versions share one
+        // one character again: the next picture; each of its versions the next one too
         build_card_references(&env, Some(&names[..1]), CardStep::Art, 1, |_, _, _| {}).await.unwrap();
         assert_eq!(sent("Mira"), vec![11, 6]);
         build_card_references(&env, Some(&names[..1]), CardStep::Art, 2, |_, _, _| {}).await.unwrap();
-        assert_eq!(sent("Mira"), vec![11, 6, 11, 11]);
-        assert_eq!(References::load(out).style_turn(), 5);
+        let mut versions = sent("Mira")[2..].to_vec();
+        versions.sort();
+        assert_eq!(versions, vec![6, 11]);
+        assert_eq!(References::load(out).style_turn(), 6);
         let log: Vec<String> = st.bus.replay_since(0).iter().map(|f| format!("{f:?}")).filter(|l| l.contains("art style reference of")).collect();
-        assert_eq!(log.len(), 5, "once per character: {log:#?}");
+        assert_eq!(log.len(), 6, "once per drawing: {log:#?}");
         assert!(log[1].contains("art style reference of Hana: two.png"));
         // the book's own art-style images come first, and take no turn
         let mut refs = References::load(out);
@@ -14422,7 +14552,7 @@ mod tests {
         refs.save(out).unwrap();
         build_card_references(&env, Some(&names[1..2]), CardStep::Art, 1, |_, _, _| {}).await.unwrap();
         assert_eq!(sent("Hana"), vec![6, 14]);
-        assert_eq!(References::load(out).style_turn(), 5);
+        assert_eq!(References::load(out).style_turn(), 6);
     }
 
     #[tokio::test]
@@ -14459,6 +14589,75 @@ mod tests {
         let r = create_reference_sheet(&env, Path::new(&own), |_, _, _| {}).await.unwrap();
         assert!(r.stopped && r.expanded.is_empty());
         assert_eq!(server.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reference_sheet_takes_the_place_of_the_cards_own_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        let server = fake_images(Some(std::time::Duration::from_millis(60))).await;
+        let text = fake_text(vec!["{}"]).await;
+        let st = stores(out);
+        st.config.patch(card_config(&server, &text).as_object().unwrap()).unwrap();
+        let cancel = CancellationToken::new();
+        let env = RunEnv {
+            config: &st.config,
+            providers: &st.providers,
+            bus: &st.bus,
+            glossary: &st.glossary,
+            progress: &st.progress,
+            book: &st.book,
+            job_id: "job",
+            cancel: &cancel,
+            soft_stop: &RUNNING,
+            data_dir: out,
+        };
+        let mut refs = References::default();
+        let mut add = |name: &str, side: u32| refs.add_reference_image(out, Path::new(&sized_picture(out, name, side)), Some("Mira")).unwrap();
+        let (a, b, c) = (add("a.png", 20), add("b.png", 21), add("c.png", 22));
+        refs.save(out).unwrap();
+        let original = std::fs::read(interactive_dir(out).join(&b)).unwrap();
+        // the middle picture, half of it
+        let r = create_card_sheets(&env, "Mira", &[(b.clone(), Some([0.0, 0.0, 0.5, 1.0]))], |_, _, _| {}).await.unwrap();
+        assert_eq!((r.images, r.failed, r.stopped), (1, 0, false));
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!((seen.len(), seen[0].0.as_str(), seen[0].1.len()), (1, CREATE_SHEET_TEXT, 1));
+        let sent = image::load_from_memory(&seen[0].1[0]).unwrap();
+        assert_eq!((sent.width(), sent.height()), (11, 21));
+        let refs = References::load(out);
+        let (own, drawn) = refs.character_images("Mira");
+        assert!(drawn.is_empty(), "the character's own: a run never draws it again");
+        assert_eq!((own.len(), &own[0], &own[2]), (3, &a, &c));
+        assert!(own[1] != b && interactive_dir(out).join(&own[1]).is_file());
+        assert_eq!(refs.picture_display_label(&own[1]), "Reference sheet");
+        assert_eq!(refs.art_versions("Mira").last().unwrap().label, "Create reference sheet");
+        // neither the expanded references nor the stored crops changed
+        let cfg = st.config.get_all().unwrap();
+        assert!(expanded_references(&cfg).is_empty() && !cfg.contains_key(STYLE_REFERENCE_CROPS_KEY));
+        // ◀ Previous brings the picture back, unchanged
+        let mut back = refs.clone();
+        assert!(back.previous_art_version(out, "Mira"));
+        assert_eq!(back.character_images("Mira").0, vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(std::fs::read(interactive_dir(out).join(&b)).unwrap(), original);
+
+        // two at once: one new version; the one that cannot be read keeps its place and the job says so
+        back.save(out).unwrap();
+        std::fs::write(interactive_dir(out).join(&c), b"\x89PNG-broken").unwrap();
+        let r = create_card_sheets(&env, "Mira", &[(a.clone(), None), (b.clone(), None), (c.clone(), Some([0.0, 0.0, 0.5, 1.0]))], |_, _, _| {}).await.unwrap();
+        assert_eq!((r.images, r.failed), (2, 1));
+        assert!(r.redraw_failed.starts_with("2 of 3 reference sheet(s) of Mira created, 1 failed and left the picture as it was"), "{}", r.redraw_failed);
+        assert_eq!(server.peak.load(std::sync::atomic::Ordering::SeqCst), 2, "in parallel, as the batch size allows");
+        let refs = References::load(out);
+        let own = refs.character_images("Mira").0;
+        assert!(own.len() == 3 && own[2] == c && !own.contains(&a) && !own.contains(&b));
+        assert_eq!(refs.art_versions("Mira").len(), 3);
+
+        // Stop: no request, nothing changed
+        cancel.cancel();
+        let r = create_card_sheets(&env, "Mira", &[(own[0].clone(), None)], |_, _, _| {}).await.unwrap();
+        assert!(r.stopped && r.images == 0 && r.redraw_failed.is_empty());
+        assert_eq!(References::load(out).character_images("Mira").0, own);
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
     }
 
     #[test]

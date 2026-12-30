@@ -50,6 +50,7 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/expand-style", post(expand_style_route))
         .route("/api/interactive-images/create-sheet", post(create_sheet_route))
+        .route("/api/interactive-images/card-sheet", post(card_sheet_route))
         .route("/api/interactive-images/expanded-references", post(expanded_references_route))
         .route("/api/interactive-images/save-picture", post(save_picture_route))
         .route("/api/interactive-images/pending", post(pending_route))
@@ -928,8 +929,8 @@ fn replace_art_empty(no_book: bool, no_generated: bool) -> Vec<&'static str> {
 /// **Replace art** (`name`, `source`: own | book | generated; `paths` for own, `rels` for the others): the pictures
 /// are checked (a book picture is one of [`ii::book_images`], relative to the output folder; a generated one is one
 /// of [`art::generated_pictures`], relative to `Interactive_Images/`), copied in as the character's own pictures,
-/// and the drawn ones go to the art history: one new version.
-fn replace_art_edit(out: &Path, source: &Path, refs: &mut ii::References, body: &Value) -> Result<(), String> {
+/// and the drawn ones go to the art history: one new version. Returns the added pictures.
+fn replace_art_edit(out: &Path, source: &Path, refs: &mut ii::References, body: &Value) -> Result<Vec<String>, String> {
     let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
     if name.is_empty() {
         return Err("A character name is needed".into());
@@ -968,7 +969,7 @@ fn replace_art_edit(out: &Path, source: &Path, refs: &mut ii::References, body: 
     if added.is_empty() {
         return Err(errors.join("\n"));
     }
-    Ok(())
+    Ok(added)
 }
 
 async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -1056,6 +1057,7 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         let guard = ii::references_lock();
         let mut refs = ii::References::load(&out);
         let name = text("name");
+        let mut added = Vec::new();
         let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
         match text("action").as_str() {
             "set_profile" => {
@@ -1135,12 +1137,16 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 let value = body.get("value").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0);
                 refs.set_character_priority(&who, value);
             }
-            "replace_art" => replace_art_edit(&out, &source, &mut refs, &body)?,
+            "replace_art" => added = replace_art_edit(&out, &source, &mut refs, &body)?,
             other => art_edit(&out, &mut refs, other, &body)?,
         }
         refs.save(&out).map_err(|e| e.to_string())?;
         drop(guard);
         let mut answer = references_json(&out, &source, &refs, &cfg, &entries);
+        if !added.is_empty() {
+            // Replace art: the pictures its Create reference sheet question is about
+            answer["added"] = json!(added);
+        }
         answer["glossary_note"] = json!(note);
         Ok(answer)
     })
@@ -1367,6 +1373,45 @@ async fn create_sheet_route(State(st): State<AppState>, headers: HeaderMap, Json
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The file is not a PNG, JPEG or WebP picture");
     }
     match st.jobs.submit_create_sheet_job(text("folder"), picture) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// The checked pictures of [`card_sheet_route`]: `(relative path, the part to send)`, each one of `name`'s own.
+fn card_sheet_pictures(refs: &ii::References, name: &str, body: &Value) -> Result<Vec<(String, Option<ii::CropBox>)>, String> {
+    if name.is_empty() {
+        return Err("A character name is needed".into());
+    }
+    let own = refs.character_images(name).0;
+    let mut out: Vec<(String, Option<ii::CropBox>)> = Vec::new();
+    for item in body.get("pictures").and_then(Value::as_array).into_iter().flatten() {
+        let rel = item.get("rel").and_then(Value::as_str).unwrap_or("");
+        safe_rel(rel).ok_or("Invalid picture")?;
+        if !own.iter().any(|p| p == rel) {
+            return Err(format!("That picture is not one of {name}'s own pictures"));
+        }
+        if !out.iter().any(|(r, _)| r == rel) {
+            out.push((rel.into(), item.get("box").and_then(ii::coerce_crop_box)));
+        }
+    }
+    if out.is_empty() { Err("No picture chosen".into()) } else { Ok(out) }
+}
+
+/// **📋 Create reference sheet…** of a card's own pictures (`folder`, `name`, `pictures`: `[{rel, box}]`, `box` the part
+/// to send, for this request only): the card's job; each sheet takes the place of its picture.
+async fn card_sheet_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (folder, name) = (text("folder"), text("name"));
+    let pictures = book_output(&st, &folder).and_then(|(out, _)| card_sheet_pictures(&ii::References::load(&out), &name, &body));
+    let pictures = match pictures {
+        Ok(pictures) => pictures,
+        Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    match st.jobs.submit_card_sheets_job(folder, name, pictures) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
@@ -1995,9 +2040,16 @@ mod tests {
         assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "book", "rels": ["../x.png"]})).is_err());
         assert!(replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "web", "rels": [drawn]})).is_err());
         // the drawn sheet picked: copied in as Mira's own picture, the drawn one goes to the history
-        replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "generated", "rels": [drawn]})).unwrap();
+        let added = replace_art_edit(out, &source, &mut refs, &json!({"name": "Mira", "source": "generated", "rels": [drawn]})).unwrap();
         let (user, now_drawn) = refs.character_images("Mira");
-        assert_eq!((user.len(), now_drawn.len()), (1, 0));
+        assert_eq!((&user, now_drawn.len()), (&added, 0));
+        // Create reference sheet: of the card's own pictures only, each once, with the part to send
+        let body = |rel: &str| json!({"pictures": [{"rel": rel, "box": [0, 0, 0.5, 1]}, {"rel": rel}]});
+        assert_eq!(card_sheet_pictures(&refs, "Mira", &body(&added[0])).unwrap(), [(added[0].clone(), Some([0.0, 0.0, 0.5, 1.0]))]);
+        let whole = json!({"pictures": [{"rel": added[0], "box": [0, 0, 1, 1]}]});
+        assert_eq!(card_sheet_pictures(&refs, "Mira", &whole).unwrap(), [(added[0].clone(), None)]);
+        assert!(card_sheet_pictures(&refs, "Mira", &body(&drawn)).is_err());
+        assert!(card_sheet_pictures(&refs, "Mira", &json!({})).is_err());
         assert_eq!(refs.art_version_text("Mira"), "v2 / 2");
         // a book picture (relative to the output folder)
         std::fs::create_dir_all(out.join("images")).unwrap();
