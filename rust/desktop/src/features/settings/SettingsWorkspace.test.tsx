@@ -10,6 +10,9 @@ const meta = (o: Partial<SettingMeta> & { key: string; label: string }): Setting
   subtab: "Reasoning", section: "", group: "", hidden: false, readonly: "", secret: false, ...o,
 });
 
+/** Over the line limit; "zebra" is only in this full text, not in the short version. */
+const LONG = "Lets Gemini 2.5 and 3 models think before they answer, which takes longer and costs more tokens (zebra).";
+
 const taxonomy: Taxonomy = {
   total: 4,
   hidden: [],
@@ -20,8 +23,8 @@ const taxonomy: Taxonomy = {
     { id: "models", title: "Models & Thinking", icon: "sparkles", subtabs: [
       { title: "Streaming", settings: [meta({ key: "enable_streaming", label: "Enable streaming", default: true, subtab: "Streaming" })] },
       { title: "Reasoning", settings: [
-        meta({ key: "enable_gemini_thinking", label: "Gemini Thinking Mode", tooltip: "Gemini reasoning" }),
-        meta({ key: "gpt_effort", label: "Effort", type: "choice", choices: ["low", "medium", "high"], default: "medium" }),
+        meta({ key: "enable_gemini_thinking", label: "Gemini Thinking Mode", tooltip: LONG }),
+        meta({ key: "gpt_effort", label: "Effort", type: "choice", choices: ["low", "medium", "high"], default: "medium", tooltip: "How long it thinks" }),
         meta({ key: "api_key", label: "API key", type: "secret", secret: true, default: "" }),
       ] },
     ] },
@@ -74,11 +77,32 @@ describe("Settings workspace", () => {
     fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
     fireEvent.click(screen.getByRole("tab", { name: "Reasoning" }));
     const row = document.querySelector<HTMLElement>('[data-setting="enable_gemini_thinking"]')!;
-    // the label column grows (no 420 px cap); the control column is its own width
-    expect(row.className).toContain("grid-cols-[minmax(160px,1fr)_auto]");
-    expect(row.className).not.toContain("420px");
-    expect((row.lastElementChild as HTMLElement).className).toContain("justify-self-end");
+    // the label takes the free width (no 420 px cap); the control sits after it on the same line
+    const control = within(row).getByRole("group");
+    expect(control.contains(within(row).getByRole("switch"))).toBe(true);
+    expect((control.previousElementSibling as HTMLElement).className).toContain("grow");
+    expect(row.innerHTML).not.toContain("420px");
     expect(screen.getByTestId("settings-card-grid").getAttribute("data-columns")).toBe("1");
+  });
+
+  it("prints the short version, keeps the full description in the tooltip, and shows why a row is locked", async () => {
+    await mount();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Settings categories" })).getByText("Models & Thinking"));
+    fireEvent.click(screen.getByRole("tab", { name: "Reasoning" }));
+    expect(screen.queryByText(LONG)).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "About Gemini Thinking Mode" }));
+    expect(screen.getByRole("tooltip").textContent).toBe(LONG);
+    // the lock reason is printed; the description it replaces is in the tooltip
+    expect(screen.getByText("Needs a Gemini model")).toBeTruthy();
+    fireEvent.focus(screen.getByRole("button", { name: "About Effort" }));
+    expect(screen.getByRole("tooltip").textContent).toBe("How long it thinks");
+  });
+
+  it("finds a setting by a word that is only in its full description", async () => {
+    await mount();
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "zebra" } });
+    expect(screen.getByText("Gemini Thinking Mode")).toBeTruthy();
+    expect(screen.queryByText("Enable streaming")).toBeNull();
   });
 
   it("auto-saves a toggle through a debounced PATCH and disables locked controls", async () => {
