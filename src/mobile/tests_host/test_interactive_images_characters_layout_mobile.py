@@ -73,6 +73,10 @@ def _cards(screen):
     return [screen.cards[name].control for name in screen.cards]
 
 
+def _one_list(screen):
+    return [*screen.characters_top, screen.selection_bar, *_cards(screen), *screen.characters_bottom]
+
+
 def test_phones_keep_one_list_with_a_one_line_status(tmp_path):
     folder = _chars()._book_with_references(tmp_path)
     ix = _ix()
@@ -83,8 +87,9 @@ def test_phones_keep_one_list_with_a_one_line_status(tmp_path):
             await screen.load_references()
             assert not screen.characters_wide and screen.characters_settings is None
             page = screen.characters_page
-            assert screen.characters_layout.content is page and page.key == "ix-references"
-            assert page.controls == [*screen.characters_top, *_cards(screen), *screen.characters_bottom]
+            assert screen.characters_layout.content.controls[1] is page and page.key == "ix-references"
+            assert screen.characters_layout.content.controls[0].content is screen.search_bar   # always in sight
+            assert page.controls == _one_list(screen)
             # the status above the cards keeps one line: a long one does not push the cards down
             assert screen.refs_status.max_lines == 1 and screen.refs_status.overflow == ft.TextOverflow.ELLIPSIS
             job_id = await screen.card_generate("Mira", "art")
@@ -95,7 +100,7 @@ def test_phones_keep_one_list_with_a_one_line_status(tmp_path):
             status = screen.refs_status
             assert status.value.startswith("Done: 0 profile(s), 1 picture(s), 2 failed") and status.max_lines == 1
             assert status.tooltip == status.value
-            assert page.controls == [*screen.characters_top, *_cards(screen), *screen.characters_bottom]
+            assert page.controls == _one_list(screen)
             session.page.update()
             assert ix.SETTINGS_COLUMN(400) == 380
         finally:
@@ -129,7 +134,8 @@ def test_wide_windows_put_the_settings_left_and_the_cards_right(tmp_path):
             assert screen.characters_left.width == int(max(380, min(640, main * 0.4)))
             # right: the toolbar (fixed), then a list of the cards and nothing else
             right = row.controls[1]
-            assert right.controls[0].content is toolbar and right.controls[1] is screen.characters_page
+            assert right.controls[0].content.controls == [toolbar, screen.search_bar, screen.selection_bar]
+            assert right.controls[1] is screen.characters_page
             assert screen.characters_page.controls == _cards(screen)
             assert screen.refs_status.max_lines is None   # out of the cards list: it may wrap
             session.page.update()
@@ -171,9 +177,9 @@ def test_the_layout_follows_the_size_class_and_keeps_the_cards(tmp_path):
             screen.apply_size_class(responsive.SizeClass.PHONE)
             session.page.update()
             page = screen.characters_page
-            assert not screen.characters_wide and screen.characters_layout.content is page
+            assert not screen.characters_wide and screen.characters_layout.content.controls[1] is page
             assert page.key == "ix-references-2"   # a fresh key: Flet freezes a list re-rendered under the old one
-            assert page.controls == [*screen.characters_top, *_cards(screen), *screen.characters_bottom]
+            assert page.controls == _one_list(screen)
             assert screen.cards["Mira"] is mira and mira.open and mira.profile.value == "A draft being typed"
             assert screen.refs_status.max_lines == 1
             screen.apply_size_class(responsive.SizeClass.PHONE)   # same class: nothing rebuilt

@@ -65,7 +65,6 @@ async def _versions(screen, count=3):
 
 def test_replace_art_from_generated_images_uses_the_picker_and_the_same_save(tmp_path, monkeypatch):
     folder = _chars()._book_with_references(tmp_path)
-    ix = _chars()._ix()
 
     async def scenario():
         screen, ctx, _store, jobs = _chars()._screen(tmp_path, folder)
@@ -89,7 +88,7 @@ def test_replace_art_from_generated_images_uses_the_picker_and_the_same_save(tmp
                 shown.append((title, [os.path.basename(p) for p in paths], labels))
                 return [p for p in paths if p.endswith(os.path.basename(tomas))]
             monkeypatch.setattr(screen, "pick_pictures", pick)
-            monkeypatch.setattr(ix, "ask", lambda *a, **k: _chars()._answer("keep"))
+            ctx.extras["answers"] = [False]   # no reference sheet
             added = await screen.replace_art("Mira", "generated")
             title, names, labels = shown[0]
             assert title == "Replace Mira's art: generated images" and os.path.basename(tomas) in names

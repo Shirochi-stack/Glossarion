@@ -177,7 +177,7 @@ def test_character_cards_show_art_glossary_line_and_profile_from_the_book(tmp_pa
             mira = screen.refs_list.controls[0]
             thumbs = [c for c in _find(mira, "ix-ref-pictures-Mira").controls]
             assert len(thumbs) == 1 and thumbs[0].key.startswith("ix-ref-thumb-Mira-")
-            assert thumbs[0].content.controls[0].src  # the thumbnail bytes (over the tile's ⋯ menu)
+            assert thumbs[0].content.controls[0].content.src  # the thumbnail bytes (over the tile's ⋯ menu)
             assert "brass lamp" in _find(mira, "ix-ref-glossary-Mira").value
             assert _find(mira, "ix-ref-text-Mira").value == "Tall, brass lamp, grey cloak."
             assert screen.card_states["Mira"].value == "profile: written from the chapters"
@@ -307,10 +307,10 @@ def test_a_character_added_by_hand_is_selected_for_generate_all(tmp_path):
     folder = _book_with_references(tmp_path)
 
     async def scenario():
-        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        screen, ctx, _store, _jobs = _screen(tmp_path, folder)
         try:
             await screen.load_references()
-            screen.name_field.value = "Zed Marrow"
+            ctx.extras["answers"] = ["Zed Marrow"]
             assert await screen.add_character() == 1
             assert screen.selected_names()[-1] == "Zed Marrow" and "Mira" in screen.selected_names()
         finally:
@@ -423,14 +423,13 @@ async def _answer(value):
     return value
 
 
-def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the_profile(tmp_path, monkeypatch):
+def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_a_reference_sheet(tmp_path, monkeypatch):
     folder = _book_with_references(tmp_path)
     mine = tmp_path / "mine.png"
     mine.write_bytes(_base()._png())
 
     async def scenario():
-        screen, _ctx, _store, jobs = _screen(tmp_path, folder)
-        ix = _ix()
+        screen, ctx, _store, jobs = _screen(tmp_path, folder)
         try:
             await screen.load_references()
             await _opened(screen, "Mira")
@@ -440,7 +439,8 @@ def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the
             assert [item.key for item in menu.items] == [f"ix-ref-replace-{c}-Mira" for c in ("own", "book", "generated")]
             # the book has no pictures of its own; Mira's drawn sheet is a generated image
             assert menu.items[1].disabled and not menu.items[2].disabled and not menu.items[0].disabled
-            assert menu.items[1].content == "From the book's images… (This book has no pictures of its own)"
+            assert menu.items[1].content.opacity < 0.5 and menu.items[0].content.opacity == 1.0   # greyed
+            assert menu.items[1].content.value == "From the book's images… (This book has no pictures of its own)"
             assert _find(card, "ix-ref-img-Mira").content == "Add own image…"   # still there, adds alongside
             drawn_before = core.character_images(screen.refs, "Mira")[1]
             assert len(drawn_before) == 1
@@ -449,26 +449,25 @@ def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the
                 return [str(mine)]
 
             monkeypatch.setattr(screen, "pick_image_paths", pick)
-            asked = []
-
-            async def keep(ctx, title, body, options, *, key="choice"):
-                asked.append((body, [o[0] for o in options]))
-                return "keep"
-
-            monkeypatch.setattr(ix, "ask", keep)
+            ctx.extras["answers"] = [False]
             added = await screen.replace_art("Mira")
             refs = core.load_references(str(folder))
             own, drawn = core.character_images(refs, "Mira")
             assert len(added) == 1 and own == added and drawn == [] and refs["generated"] == []
             assert not (folder / "Interactive_Images" / drawn_before[0]).exists()
-            assert asked == [("Rewrite the profile from this image?", ["rewrite", "keep"])]
+            assert ctx.extras["asked"][-1][1:] == (core.PICTURE_SHEET_TITLE, core.picture_sheet_question("Mira"))
             assert not jobs.specs                                        # No: the profile stays
             assert core.profile_text(refs, "Mira") == "Tall, brass lamp, grey cloak."
-            # Yes: the profile job for this character alone, regenerating
-            monkeypatch.setattr(ix, "ask", lambda *a, **k: _answer("rewrite"))
-            assert len(await screen.replace_art("Mira")) == 1
+            # Yes and the whole picture kept: the job that draws a sheet from the picture just added
+            ctx.extras["answers"] = [True]
+            replacing = asyncio.ensure_future(screen.replace_art("Mira"))
+            while screen.pictures.crop_sheet is None or not screen.pictures.crop_sheet.loading:
+                await asyncio.sleep(0.01)
+            await screen.pictures.crop_sheet.loading
+            await screen.pictures.crop_sheet.save()
+            added = await replacing
             job_id = screen.refs_job
-            assert _params(jobs) == {"names": ["Mira"], "steps": ["profile"], "regenerate": True}
+            assert _params(jobs) == {"names": ["Mira"], "steps": [], "regenerate": False, "pictures": [[added[0], None]]}
             assert jobs.specs[-1].kind == "interactive_images"
             # a running job blocks it; nothing picked changes nothing
             assert screen.watch.active() is not None and await screen.replace_art("Mira") == []
