@@ -135,6 +135,17 @@ export async function pickPaths(options: {
   }
 }
 
+/** Native save dialog: the chosen path, null when cancelled or outside Tauri. A dialog that cannot open throws. */
+export async function pickSavePath(options: {
+  title?: string;
+  defaultPath?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  return save(options);
+}
+
 export async function pickGlossaryFile(): Promise<string | null> {
   if (!isTauri()) return null;
   try {

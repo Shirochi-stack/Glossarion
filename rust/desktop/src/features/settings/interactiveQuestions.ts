@@ -8,6 +8,17 @@ export const EXPAND_STYLE_QUESTION =
   + "This sends 1 image request to your image model. The new picture becomes the art style reference; the current one is kept and can be picked again.";
 export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
 
+export const CREATE_SHEET_LABEL = "📋 Create Reference sheet";
+export const CREATE_SHEET_TIP = "Pick a picture of your own and draw a reference sheet of the character in it";
+export const CREATE_SHEET_TITLE = "Create Reference sheet";
+export const createSheetQuestion = (file: string): string =>
+  `Create a reference sheet of the character in this picture?\n\n${file}\n\n`
+  + "This sends 1 image request to your image model. The sheet is added to your expanded references.";
+export const CREATE_SHEET_WORKING = "📋 Drawing the reference sheet…";
+/** `alone`: it is the only expanded reference, so it is ticked already. */
+export const createSheetDone = (alone: boolean): string =>
+  `The reference sheet is in your expanded references${alone ? ", in rotation." : ". Tick it there to use it in the rotation."}`;
+
 export const GENERATE_REFERENCES_TITLE = "Generate references";
 export type ReferenceChoice = "profile" | "art" | "both";
 /** The ▾ of Generate all missing. */

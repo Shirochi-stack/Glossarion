@@ -4,34 +4,39 @@ import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
 import { ConfirmModal, type Question, QuestionModal, SelectDropdown, Toggle } from "../../components/controls";
 import type {
-  Api, CropBox, InteractiveCharacter, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
+  Api, CropBox, InteractiveCharacter, InteractiveExpandedReference, InteractiveGalleryItem, InteractivePick, InteractivePickFrequency, InteractivePicture,
   InteractivePrompt, InteractiveReferences, InteractiveReplaceArt,
   InteractiveStylePicture, InteractiveStyles, JobInfo,
 } from "../../lib/api";
 import { isTauri, openFile, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
-import { adoptExpandedStyle, EXPAND_STYLE_JOB, useWorkspace } from "../../state/workspace";
+import { adoptExpandedPicture, CREATE_SHEET_JOB, EXPAND_STYLE_JOB, useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
 import { HALGAKOS_ICON, HalgakosLoading } from "../progress/UpdateEpubTab";
 import { CROP_LABEL, CROP_TIP, CropImageModal } from "./InteractiveCropImage";
+import { EXPANDED_GALLERY_LABEL, expandedCountText, ExpandedReferencesModal, removedText } from "./InteractiveExpandedReferences";
 import { FIX_GIF, FIX_LABEL, FIX_TOOLTIP, FIX_WORKING, FixImageModal } from "./InteractiveFixImage";
 import {
   FIX_SELECTED_LABEL, galleryDeleteConfirmation, type GalleryJob, InteractiveGalleryModal, pictureDeleteConfirmation,
   REGENERATE_SELECTED_LABEL, regenerateSelectedQuestion, TILE_THUMB,
 } from "./InteractiveGallery";
 import {
+  CREATE_SHEET_LABEL, CREATE_SHEET_TIP, CREATE_SHEET_TITLE, CREATE_SHEET_WORKING, createSheetDone, createSheetQuestion,
   EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
   generateReferencesQuestion, type ReferenceChoice, REFERENCE_CHOICES, regenerateSelectedCharactersQuestion,
 } from "./interactiveQuestions";
-import { PictureViewer, type PictureAction, type ViewerItem } from "./InteractivePictureViewer";
+import { PictureViewer, type PictureAction, savePicture, type ViewerItem } from "./InteractivePictureViewer";
 
 const BTN =
   "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
+/** Create Reference sheet and Expand Art style reference: side by side in the narrow column too. */
+const STYLE_BTN =
+  "rounded-[7px] border border-hairline bg-card px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
 /** The card's own buttons: small, so its art row and its version row each stay on one line. */
 const CARD_BTN =
   "rounded-[6px] border border-hairline bg-card px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
 /** The reduced copies of the folded card's picture and of the picture strips. */
-const CARD_THUMB = 160;
+const CARD_THUMB = 256;
 const STRIP_THUMB = 320;
 const FIELD = "w-full rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg";
 /** The character card's Narrator box tooltip (PySide6 interactive_images_gui.py, verbatim). */
@@ -978,8 +983,8 @@ export interface CardJob {
   pictures?: Record<string, string>;
   /** The pictures' job is a Fix (else a Regenerate). */
   fix?: boolean;
-  /** ✨ Expand Art style reference (no card works). */
-  expand?: boolean;
+  /** ✨ Expand Art style reference / 📋 Create Reference sheet: its job kind (no card works). */
+  style?: string;
 }
 
 /** The job kinds that redraw chosen chapter pictures. */
@@ -1014,11 +1019,11 @@ const BATCH_BUTTONS: Array<{ step: GenerateStep; label: string; tip: string }> =
   { step: "both", label: "Regenerate both", tip: "Write the profiles, then draw the art from them" },
 ];
 
-/** The folded card's one 48x64 picture; the webview loads and decodes it off the page's thread. */
+/** The folded card's one picture, in a 16:9 box a reference sheet fills (a portrait shows whole inside it); the webview loads and decodes it off the page's thread. */
 function CardPicture({ src, count }: { src: string; count: number }) {
   // a new picture remounts this (key = src), so the state starts over without an effect racing onLoad
   const [state, setState] = useState<"loading" | "shown" | "missing">("loading");
-  const box = "flex h-16 w-12 shrink-0 items-center justify-center overflow-hidden rounded-[6px] text-[10.5px] text-muted";
+  const box = "box-content flex aspect-video h-16 shrink-0 items-center justify-center overflow-hidden rounded-[6px] text-[10.5px] text-muted";
   if (!src) {
     return <div className={`${box} border border-dashed border-hairline`} title="Add your own image, or let a run draw one">No art</div>;
   }
@@ -1026,7 +1031,7 @@ function CardPicture({ src, count }: { src: string; count: number }) {
     <div className={`${box} relative border border-hairline`} title={`${count} picture${count === 1 ? "" : "s"}: unfold the card to see them all`}>
       {state !== "shown" && <span className="absolute">{state === "missing" ? "missing" : "…"}</span>}
       {state !== "missing" && (
-        <img src={src} alt="" loading="lazy" decoding="async" className={`h-full w-full object-cover ${state === "shown" ? "" : "opacity-0"}`}
+        <img src={src} alt="" loading="lazy" decoding="async" className={`h-full w-full object-contain ${state === "shown" ? "" : "opacity-0"}`}
           onLoad={() => setState("shown")} onError={() => setState("missing")} />
       )}
     </div>
@@ -1487,8 +1492,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const anchor = useRef("");
   // the one question before paid work (Yes / No)
   const [question, setQuestion] = useState<Question | null>(null);
-  // Expand Art style reference: why it was not done ('' = nothing to say)
+  // Expand Art style reference / Create Reference sheet: why it was not done, or where the sheet is ('' = nothing to say)
   const [styleNote, setStyleNote] = useState("");
+  // the Expanded references: the pictures, their gallery and what its last change did
+  const [expandedItems, setExpandedItems] = useState<InteractiveExpandedReference[]>([]);
+  const [expandedOpen, setExpandedOpen] = useState(false);
+  const [expandedNote, setExpandedNote] = useState("");
 
   useEffect(() => {
     if (bookRef) readRefs();
@@ -1583,7 +1592,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const cardsRef = useRef<HTMLDivElement>(null);
   useCardScrollAnchor(cardsRef, !!bookRef && !!refs);
   // a card's job: Add additional art, Regenerate sheet (from…)
-  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, expand?: boolean, step?: GenerateStep) => {
+  const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, style?: string, step?: GenerateStep) => {
     // the clicked button turns off while the job runs: focus parks on the list first, so nothing scrolls to
     // wherever the focus would go next (PySide6 ReferencesEditor.park_focus)
     cardsRef.current?.focus({ preventScroll: true });
@@ -1596,7 +1605,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       const job = await start();
       setJobProgress(null);
       setCardJob({
-        name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, fix, expand,
+        name: names[0] ?? "", names: names.length > 1 ? names : undefined, id: job.id, stopping: false, fix, style,
         pictures: pictures && Object.fromEntries(pictures.map((p) => [p.file, p.stamp ?? ""])),
       });
       setError("");
@@ -1622,7 +1631,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     // Regenerate art ▾ with several versions: each drawn at once and kept as its own version
     void startCardJob(names, () => (versions > 1
       ? api.interactiveGenerate(bookRef, names, step, versions)
-      : api.interactiveGenerate(bookRef, names, step)), undefined, false, false, step);
+      : api.interactiveGenerate(bookRef, names, step)), undefined, false, undefined, step);
   }, [api, bookRef, startCardJob]);
   /** Several ticked characters: one question (the number, and how many profiles are your own text), then one job. */
   const askRegenerate = useCallback((names: string[], step: GenerateStep, versions = 1) => {
@@ -1778,9 +1787,12 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         const label = fix ? (several ? FIX_SELECTED_LABEL : FIX_LABEL) : several ? REGENERATE_SELECTED_LABEL : REGENERATE_IMAGE_LABEL;
         if (job.state === "failed") setError(`${label}: ${job.error || "failed (see the log)"}`);
       }
-      if (mine.expand) {
-        if (job.state === "done") adoptExpandedStyle(job.outputs?.[0]);
-        else setStyleNote(job.state === "stopped" ? "Stopped: the art style reference is unchanged." : job.error || "failed (see the log)");
+      if (mine.style) {
+        const sheet = mine.style === CREATE_SHEET_JOB;
+        if (job.state === "done") {
+          void adoptExpandedPicture(api, mine.style).then((items) => { if (sheet) setStyleNote(createSheetDone(items.length === 1)); }).catch((e) => setStyleNote(String(e)));
+        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped: no reference sheet was made." : "Stopped: the art style reference is unchanged.");
+        else setStyleNote(job.error || "failed (see the log)");
       } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
       readRefs();
     };
@@ -1798,7 +1810,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     setJobProgress(null);
     setCardJob({ name: "", id: currentJob.id, stopping: currentJob.state === "stopping",
       pictures: PICTURE_JOB_KINDS.includes(currentJob.kind) ? {} : undefined, fix: currentJob.kind.includes("_fix_"),
-      expand: currentJob.kind === EXPAND_STYLE_JOB });
+      style: [EXPAND_STYLE_JOB, CREATE_SHEET_JOB].find((kind) => kind === currentJob.kind) });
   }, [cardJob, currentJob, books, bookRef]);
   // any other job (a run) may have written profiles and art: the cards are read again when it ends
   const runningId = useRef<string | undefined>(undefined);
@@ -1811,7 +1823,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     if (cardJob && currentJob?.id === cardJob.id) takeProgress(currentJob.progress);
   }, [cardJob, currentJob, takeProgress]);
   // each finished card shows its new profile and art at once
-  const cardsJob = cardJob && !cardJob.pictures && !cardJob.expand ? cardJob : null;
+  const cardsJob = cardJob && !cardJob.pictures && !cardJob.style ? cardJob : null;
   const cardsDone = cardsJob ? jobProgress?.completed ?? 0 : 0;
   useEffect(() => { if (cardsDone) readRefs(); }, [cardsDone, readRefs]);
   const galleryJob = useMemo<GalleryJob | null>(() => {
@@ -1826,10 +1838,41 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
 
   // the art style picture the choice stands for, and its crop
   const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs?.style_reference ?? "none";
-  const expandedPath = typeof config.interactive_images_style_reference_expanded_path === "string" ? config.interactive_images_style_reference_expanded_path : "";
+  const expandedList = config.interactive_images_style_reference_expanded;
+  const hasExpanded = (Array.isArray(expandedList) && expandedList.length > 0) || !!config.interactive_images_style_reference_expanded_path;
+  const expandedKey = JSON.stringify([expandedList, config.interactive_images_style_reference_expanded_path]);
+  useEffect(() => {
+    if (!hasExpanded) {
+      setExpandedItems([]);
+      return;
+    }
+    let live = true;
+    api.interactiveExpandedReferences().then((r) => { if (live) setExpandedItems(r.items); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [api, hasExpanded, expandedKey]);
+  /** One change of the Expanded references, saved at once; `note` when it is done. */
+  const changeExpanded = async (change: Parameters<Api["interactiveExpandedReferences"]>[0], note = "") => {
+    try {
+      const { items, settings, refused = [] } = await api.interactiveExpandedReferences(change);
+      setExpandedItems(items);
+      useSettings.setState((s) => ({ config: { ...s.config, ...settings } }));
+      setExpandedNote(refused.length ? `Not a PNG, JPEG or WebP picture: ${refused.join(", ")}` : note);
+    } catch (e) {
+      setExpandedNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const addExpanded = async () => {
+    if (!isTauri()) {
+      setExpandedNote("Picture files are picked in the desktop app.");
+      return;
+    }
+    const paths = await pickPaths({ title: "Add pictures", filters: IMAGE_FILTERS, multiple: true });
+    if (paths.length) await changeExpanded({ action: "add", paths });
+  };
   const stylePath = typeof config.interactive_images_style_reference_path === "string" ? config.interactive_images_style_reference_path : "";
   const [stylePicture, setStylePicture] = useState<{ choice: string; found: InteractiveStylePicture } | null>(null);
-  const [cropping, setCropping] = useState(false);
+  // ✂ Crop…: of the art style picture, or of one of the Expanded references (its choice is `expanded:<path>`)
+  const [cropping, setCropping] = useState<{ choice: string; found: InteractiveStylePicture } | null>(null);
   const styleLoaded = !!refs;
   useEffect(() => {
     if (!styleLoaded || choice === "none") return;
@@ -1847,31 +1890,62 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
       })();
     }, choice === "custom" ? 400 : 0);
     return () => { live = false; clearTimeout(timer); };
-  }, [api, bookRef, styleLoaded, choice, stylePath, expandedPath, refs?.style_book, refs?.style_generated]);
+  }, [api, bookRef, styleLoaded, choice, stylePath, expandedKey, refs?.style_book, refs?.style_generated]);
   const styleFound = stylePicture?.choice === choice && stylePicture.found.available ? stylePicture.found : null;
   /** The art style picture's URL: `plain` unless it is cropped (then only that part shows). */
   const styleSrc = (plain: string, thumb = 0) => (styleFound?.box
     ? api.interactiveStylePictureUrl(bookRef, choice, true, `${styleFound.stamp ?? ""}|${styleFound.box.join(",")}`, thumb)
     : plain);
-  const saveCrop = async (box: CropBox | null) => {
+  const saveCrop = async (of: string, box: CropBox | null) => {
     try {
-      setStylePicture({ choice, found: await api.interactiveStyleCrop(bookRef, choice, box) });
+      const found = await api.interactiveStyleCrop(bookRef, of, box);
+      if (of === choice) setStylePicture({ choice, found });
+      if (hasExpanded) {
+        // the same picture may show in both places
+        setExpandedItems((await api.interactiveExpandedReferences()).items);
+        if (of !== choice && choice === STYLE_EXPANDED) setStylePicture({ choice, found: await api.interactiveStylePicture(bookRef, choice) });
+      }
       return "";
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
     }
   };
+  /** The art style's pictures in the in-app viewer (the built-in picture, the book's chosen one, your art-style pictures). */
+  const openStylePictures = (items: ViewerItem[], index: number) => setViewer({ mode: "pictures", items, index });
   // Expanded reference: listed as soon as there is one
   const styleOptions = [...(refs?.style_reference_options ?? [])];
-  if (expandedPath && !styleOptions.some((o) => o.value === STYLE_EXPANDED)) styleOptions.push({ value: STYLE_EXPANDED, label: "Expanded reference" });
+  if ((hasExpanded || choice === STYLE_EXPANDED) && !styleOptions.some((o) => o.value === STYLE_EXPANDED)) styleOptions.push({ value: STYLE_EXPANDED, label: "Expanded reference" });
   const styleLabel = styleOptions.find((o) => o.value === choice)?.label ?? choice;
   const askExpand = () => setQuestion({
     title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION,
     onYes: () => {
       setStyleNote("");
-      void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, true).then(setStyleNote);
+      void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, EXPAND_STYLE_JOB).then(setStyleNote);
     },
   });
+  const askSheet = async () => {
+    if (!isTauri()) {
+      setStyleNote("The picture is picked in the desktop app.");
+      return;
+    }
+    const path = (await pickPaths({ title: CREATE_SHEET_TITLE, filters: IMAGE_FILTERS }))[0];
+    if (!path) return;
+    setQuestion({
+      title: CREATE_SHEET_TITLE, message: createSheetQuestion(path.split(/[\\/]/).pop() ?? path),
+      onYes: () => {
+        setStyleNote("");
+        void startCardJob([], () => api.interactiveCreateSheet(bookRef, path), undefined, false, CREATE_SHEET_JOB).then(setStyleNote);
+      },
+    });
+  };
+  const expandedChoice = (item: InteractiveExpandedReference) => `${STYLE_EXPANDED}:${item.path}`;
+  const expandedSrc = (item: InteractiveExpandedReference, thumb = 0) =>
+    api.interactiveStylePictureUrl(bookRef, expandedChoice(item), true, `${item.stamp ?? ""}|${item.box?.join(",") ?? ""}`, thumb);
+  /** The viewer on `item`, ◀ / ▶ through the Expanded references. */
+  const openExpanded = (item: InteractiveExpandedReference) => {
+    const there = expandedItems.filter((i) => i.available);
+    openStylePictures(there.map((i, n) => ({ id: i.path, src: expandedSrc(i), title: `${i.name} (${n + 1} / ${there.length})`, file: i.name })), there.indexOf(item));
+  };
   const askReferences = (step: ReferenceChoice) => setQuestion({
     title: GENERATE_REFERENCES_TITLE, message: generateReferencesQuestion(step),
     onYes: () => void startCardJob([], () => api.interactiveGenerateMissing(bookRef, step)),
@@ -1933,8 +2007,6 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     const c = refs.characters.find((x) => x.name === name);
     return c ? cardPictures(c).find((p) => p.rel === rel) : undefined;
   };
-  /** The art style's pictures in the in-app viewer (the built-in picture, the book's chosen one, your art-style pictures). */
-  const openStylePictures = (items: ViewerItem[], index: number) => setViewer({ mode: "pictures", items, index });
   const moveBy = (name: string, rel: string, delta: number) =>
     void edit({ folder: bookRef, action: "move_picture", name, rel, delta });
   // a picture's menu (card right-click) and the viewer's buttons (PySide6 card picture menu)
@@ -2096,6 +2168,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     } else {
       viewerView = (
         <PictureViewer items={items} index={index} onIndex={onIndex} onGroup={onGroup} onClose={() => setViewer(null)}
+          onSave={(item) => savePicture(api, item)}
           paused={!!renaming || !!deleting || !!menu || !!fixing || !!deletingImages} status={viewerStatus}
           actions={current ? pictureActions(current.name, current.pic, true) : versionActions}
           onKey={current ? pictureKeys(current.name, current.pic) : viewerKeys} />
@@ -2141,19 +2214,24 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           {!["none", "book", "generated", "custom", STYLE_EXPANDED].includes(choice) && (
             <Thumb shaped src={styleSrc(api.builtinStylePictureUrl(choice), STRIP_THUMB)} label={styleLabel}
               tip={`${styleLabel}\n${CLICK_TO_OPEN}`}
-              onClick={() => openStylePictures([{ id: choice, src: styleSrc(api.builtinStylePictureUrl(choice)), title: styleLabel }], 0)} />
+              onClick={() => openStylePictures([{ id: choice, src: styleSrc(api.builtinStylePictureUrl(choice)), title: styleLabel, file: styleFound?.name ?? `${choice}.jpg` }], 0)} />
           )}
           {(choice === "custom" || choice === STYLE_EXPANDED) && styleFound && (() => {
             const label = choice === "custom" ? styleFound.name ?? "Your own image" : styleLabel;
             const url = (thumb = 0) => api.interactiveStylePictureUrl(bookRef, choice, true, `${styleFound.stamp ?? ""}|${styleFound.box?.join(",") ?? ""}`, thumb);
             return (
               <Thumb shaped src={url(STRIP_THUMB)} label={label} tip={`${styleFound.name ?? label}\n${CLICK_TO_OPEN}`}
-                onClick={() => openStylePictures([{ id: choice, src: url(), title: label }], 0)} />
+                onClick={() => {
+                  // the first of those that take turns, ◀ / ▶ through the gallery
+                  const used = choice === STYLE_EXPANDED ? expandedItems.find((i) => i.available && i.key === styleFound.key) : undefined;
+                  if (used) openExpanded(used);
+                  else openStylePictures([{ id: choice, src: url(), title: label, file: styleFound.name }], 0);
+                }} />
             );
           })()}
           {choice !== "none" && (
             <div className="flex flex-col items-start gap-1">
-              <button type="button" className={BTN} disabled={!styleFound} title={styleFound ? CROP_TIP : "There is no picture to crop"} onClick={() => setCropping(true)}>
+              <button type="button" className={BTN} disabled={!styleFound} title={styleFound ? CROP_TIP : "There is no picture to crop"} onClick={() => styleFound && setCropping({ choice, found: styleFound })}>
                 {CROP_LABEL}
               </button>
               {styleFound?.box && <span className="px-0.5 text-[11.5px] text-muted" data-testid="style-cropped">Cropped</span>}
@@ -2173,7 +2251,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             <div className="flex flex-wrap items-center gap-3" data-testid="style-generated">
               <Thumb shaped src={styleSrc(pic(used, generated[at]?.stamp, STRIP_THUMB), STRIP_THUMB)} active label={caption} tip={`${caption}\n${used}\n${CLICK_TO_OPEN}`}
                 onClick={() => openStylePictures(generated.map((g) => ({
-                  id: g.rel, src: g.rel === used ? styleSrc(pic(g.rel, g.stamp)) : pic(g.rel, g.stamp), title: g.caption,
+                  id: g.rel, src: g.rel === used ? styleSrc(pic(g.rel, g.stamp)) : pic(g.rel, g.stamp), title: g.caption, file: g.rel.split("/").pop(),
                 })), at)} />
               <button type="button" className={BTN} data-testid="style-generated-choose"
                 title="Pick the generated picture used as the art style" onClick={() => setChoosingStyle(true)}>
@@ -2199,24 +2277,41 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
                     tip={refs.style_book === rel ? `${rel}\n${CLICK_TO_OPEN}` : `${rel}\nClick to use this picture`}
                     onClick={() => (refs.style_book === rel
                       ? openStylePictures(refs.book_images.map((r) => ({
-                        id: r, src: r === rel ? styleSrc(api.interactivePictureUrl(bookRef, r, true)) : api.interactivePictureUrl(bookRef, r, true), title: r,
+                        id: r, src: r === rel ? styleSrc(api.interactivePictureUrl(bookRef, r, true)) : api.interactivePictureUrl(bookRef, r, true), title: r, file: r.split("/").pop(),
                       })), i)
                       : void edit({ folder: bookRef, action: "set_style_book", rel }))} />
                 ))}
               </div>
         )}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          {cardJob?.expand ? (
-            <button type="button" className={BTN} disabled={cardJob.stopping} data-testid="style-expand-stop" onClick={stopCardJob}>⏹ Stop</button>
+        {(hasExpanded || choice === STYLE_EXPANDED) && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <button type="button" className={BTN} data-testid="expanded-open" onClick={() => { setExpandedNote(""); setExpandedOpen(true); }}
+              title="The pictures that take turns as the art style">
+              {EXPANDED_GALLERY_LABEL}
+            </button>
+            <span className="text-[12px] text-muted" data-testid="expanded-summary">{expandedCountText(expandedItems)}</span>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {cardJob?.style === CREATE_SHEET_JOB ? (
+            <button type="button" className={STYLE_BTN} disabled={cardJob.stopping} data-testid="style-sheet-stop" onClick={stopCardJob}>⏹ Stop</button>
           ) : (
-            <button type="button" className={BTN} disabled={!styleFound || busy} data-testid="style-expand" onClick={askExpand}
+            <button type="button" className={STYLE_BTN} disabled={busy} data-testid="style-sheet" onClick={() => void askSheet()}
+              title={busy ? "A job is running" : CREATE_SHEET_TIP}>
+              {CREATE_SHEET_LABEL}
+            </button>
+          )}
+          {cardJob?.style === EXPAND_STYLE_JOB ? (
+            <button type="button" className={STYLE_BTN} disabled={cardJob.stopping} data-testid="style-expand-stop" onClick={stopCardJob}>⏹ Stop</button>
+          ) : (
+            <button type="button" className={STYLE_BTN} disabled={!styleFound || busy} data-testid="style-expand" onClick={askExpand}
               title={busy ? "A job is running" : styleFound ? EXPAND_STYLE_TIP : "There is no picture to expand"}>
               {EXPAND_STYLE_LABEL}
             </button>
           )}
-          {cardJob?.expand
-            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{EXPAND_STYLE_WORKING}</span>
-            : styleNote && <span className={`text-[12px] ${styleNote.startsWith("Stopped") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">{styleNote}</span>}
+          {cardJob?.style
+            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : EXPAND_STYLE_WORKING}</span>
+            : styleNote && <span className={`text-[12px] ${/^(The reference sheet is|Stopped:)/.test(styleNote) ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">{styleNote}</span>}
         </div>
         <div>
           <div className="mb-1 text-[12.5px] font-medium text-fg">Your art-style pictures</div>
@@ -2308,6 +2403,13 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
               if (p) setRenaming({ name: item.characters[0], pic: p });
             }} />
         )}
+        {expandedOpen && (
+          <ExpandedReferencesModal items={expandedItems} src={(item) => expandedSrc(item, TILE_THUMB)} note={expandedNote}
+            onOpen={openExpanded} onAdd={() => void addExpanded()} onClose={() => setExpandedOpen(false)}
+            onTick={(items, on) => void changeExpanded({ action: "set_on", paths: items.map((i) => i.path), on })}
+            onCrop={(item) => setCropping({ choice: expandedChoice(item), found: item })}
+            onRemove={(item) => void changeExpanded({ action: "remove", paths: [item.path] }, removedText(item))} />
+        )}
         {viewerView}
         {choosingStyle && (
           <ReplaceArtPicker title={STYLE_GENERATED_PICKER_TITLE} single initial={refs.style_generated ? [refs.style_generated] : []}
@@ -2348,9 +2450,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             thumb={pic(fixing[0].file, fixing[0].stamp, STRIP_THUMB)}
             onClose={() => setFixing(null)} onFix={(text, preset) => startFixJob(fixing, text, preset)} />
         )}
-        {cropping && styleFound && (
-          <CropImageModal src={api.interactiveStylePictureUrl(bookRef, choice, false, styleFound.stamp ?? "")} name={styleFound.name ?? ""}
-            width={styleFound.width} height={styleFound.height} box={styleFound.box ?? null} onSave={saveCrop} onClose={() => setCropping(false)} />
+        {cropping && (
+          <CropImageModal src={api.interactiveStylePictureUrl(bookRef, cropping.choice, false, cropping.found.stamp ?? "")} name={cropping.found.name ?? ""}
+            width={cropping.found.width} height={cropping.found.height} box={cropping.found.box ?? null}
+            onSave={(box) => saveCrop(cropping.choice, box)} onClose={() => setCropping(null)} />
         )}
         <ConfirmModal open={!!deletingImages} danger confirmLabel="Delete" title="Delete Images"
           message={galleryDeleteConfirmation(deletingImages?.length ?? 0)}

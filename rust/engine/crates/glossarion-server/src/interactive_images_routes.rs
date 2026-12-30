@@ -49,6 +49,9 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/interactive-images/additional-art", post(additional_art_route))
         .route("/api/interactive-images/generate", post(generate_route))
         .route("/api/interactive-images/expand-style", post(expand_style_route))
+        .route("/api/interactive-images/create-sheet", post(create_sheet_route))
+        .route("/api/interactive-images/expanded-references", post(expanded_references_route))
+        .route("/api/interactive-images/save-picture", post(save_picture_route))
         .route("/api/interactive-images/pending", post(pending_route))
         .route("/api/interactive-images/regenerate-sheet", post(regenerate_sheet_route))
         .route("/api/interactive-images/gallery", post(gallery_route))
@@ -560,9 +563,14 @@ fn remember_fix_preset(st: &AppState, preset: &str, prompt: &str) {
 }
 
 /// The Art style reference picture of `choice` for a book (`folder`; not needed for a built-in or your own image),
-/// without its crop. Your own image is the one in the settings.
+/// without its crop. Your own image is the one in the settings; `expanded:<path>` is that picture of the Expanded
+/// references.
 fn style_original(st: &AppState, folder: &str, choice: &str) -> Option<PathBuf> {
     let mut s = ii::Settings::from_map(&st.config.get_all().unwrap_or_default());
+    if let Some(path) = choice.strip_prefix(EXPANDED_CHOICE) {
+        let found = s.style_reference_expanded.iter().find(|e| e.is(path)).map(|e| PathBuf::from(&e.path));
+        return found.filter(|p| ii::is_reference_image(p));
+    }
     s.style_reference = ii::coerce_style_reference(choice);
     let book = book_output(st, folder).ok();
     let refs = book.as_ref().map(|(out, _)| ii::References::load(out)).unwrap_or_default();
@@ -570,23 +578,101 @@ fn style_original(st: &AppState, folder: &str, choice: &str) -> Option<PathBuf> 
     ii::style_reference_original(&s, out, &refs, source)
 }
 
+/// The art style choice that names one picture of the Expanded references: this and its path.
+const EXPANDED_CHOICE: &str = "expanded:";
+
 /// What the Art style section shows of `choice`'s picture: whether there is one, its size and its crop.
 fn style_picture_json(st: &AppState, folder: &str, choice: &str) -> Value {
     let Some(path) = style_original(st, folder, choice) else {
         return json!({"available": false});
     };
-    let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
-    let stamp = picture_version(&path);
-    let (width, height) = picture_size(&path, &stamp).unwrap_or_default();
+    picture_info(&path, &ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops)
+}
+
+fn picture_info(path: &Path, crops: &Map<String, Value>) -> Value {
+    let stamp = picture_version(path);
+    let (width, height) = picture_size(path, &stamp).unwrap_or_default();
     json!({
         "available": true,
         "name": path.file_name().unwrap_or_default().to_string_lossy(),
-        "key": ii::style_reference_crop_key(&path),
-        "box": ii::style_reference_crop(&crops, &path),
+        "key": ii::style_reference_crop_key(path),
+        "box": ii::style_reference_crop(crops, path),
         "stamp": stamp,
         "width": width,
         "height": height,
     })
+}
+
+/// The Expanded references gallery: its pictures, and the settings that store it.
+fn expanded_references_json(cfg: &Map<String, Value>) -> Value {
+    let s = ii::Settings::from_map(cfg);
+    let items: Vec<Value> = s
+        .style_reference_expanded
+        .iter()
+        .map(|e| {
+            let path = Path::new(&e.path);
+            let mut item = if ii::is_reference_image(path) {
+                picture_info(path, &s.style_reference_crops)
+            } else {
+                json!({"available": false, "name": path.file_name().unwrap_or_default().to_string_lossy()})
+            };
+            item["path"] = json!(e.path);
+            item["on"] = json!(e.on);
+            item["kind"] = json!(e.kind);
+            item["label"] = json!(ii::EXPANDED_KINDS.iter().find(|k| k.0 == e.kind).map(|k| k.1));
+            item
+        })
+        .collect();
+    let mut settings = ii::expanded_settings(&s.style_reference_expanded);
+    if items.is_empty() {
+        // the last picture is gone: the choice went back to the default
+        settings.insert(ii::STYLE_REFERENCE_KEY.into(), json!(s.style_reference));
+    }
+    json!({"items": items, "settings": settings})
+}
+
+/// One change of the gallery: `action` `add` (your own pictures, in the rotation), `set_on` (`on`: Use in rotation) or
+/// `remove` (off the list only: the files stay) of `paths`; none = just the list. `refused`: files that are no picture.
+fn change_expanded_references(cfg: &glossarion_core::config::ConfigStore, body: &Value) -> Result<Value, String> {
+    let paths: Vec<&str> = body.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let on = body.get("on").and_then(Value::as_bool).unwrap_or(true);
+    let picked = |e: &ii::ExpandedReference| paths.iter().any(|p| e.is(p));
+    let (good, bad): (Vec<&str>, Vec<&str>) = paths.iter().copied().partition(|p| ii::is_reference_image(Path::new(p)));
+    let mut refused = Vec::new();
+    let done = match body.get("action").and_then(Value::as_str).unwrap_or("") {
+        "" => Ok(Vec::new()),
+        "add" => {
+            refused = bad;
+            ii::update_expanded_references(cfg, false, |list| {
+                for path in good {
+                    if !list.iter().any(|e| e.is(path)) {
+                        list.push(ii::ExpandedReference::new(path, true, ii::EXPANDED_KIND_OWN));
+                    }
+                }
+            })
+        }
+        "set_on" => ii::update_expanded_references(cfg, false, |list| {
+            list.iter_mut().filter(|e| picked(e)).for_each(|e| e.on = on);
+        }),
+        "remove" => ii::update_expanded_references(cfg, false, |list| list.retain(|e| !picked(e))),
+        other => return Err(format!("Unknown action: {other}")),
+    };
+    done.map_err(|e| e.to_string())?;
+    let mut answer = expanded_references_json(&cfg.get_all().map_err(|e| e.to_string())?);
+    answer["refused"] = json!(refused);
+    Ok(answer)
+}
+
+/// The Expanded references gallery, read or changed ([`change_expanded_references`]).
+async fn expanded_references_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match tokio::task::spawn_blocking(move || change_expanded_references(&st.config, &body)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "The gallery could not be changed"),
+    }
 }
 
 /// The Art style reference picture (`folder`, `choice`) and its crop.
@@ -1269,8 +1355,25 @@ async fn generate_route(State(st): State<AppState>, headers: HeaderMap, Json(bod
     }
 }
 
+/// **📋 Create Reference sheet** (`folder`, `path`: your picture): starts the job that draws a reference sheet of the
+/// character in it; done, the sheet is in the Expanded references and its path is the job's output.
+async fn create_sheet_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let picture = PathBuf::from(text("path"));
+    if !ii::is_reference_image(&picture) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "The file is not a PNG, JPEG or WebP picture");
+    }
+    match st.jobs.submit_create_sheet_job(text("folder"), picture) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
 /// **✨ Expand Art style reference** (`folder`): starts the job that draws one new picture in the selected art style;
-/// done, that picture is the art style reference (stored) and its path is the job's output.
+/// done, that picture is one of the Expanded references, which are the art style then; its path is the job's output.
 async fn expand_style_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -1331,31 +1434,39 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
             None => err_resp(StatusCode::NOT_FOUND, "No such picture"),
         };
     }
-    let folder = q.get("folder").cloned().unwrap_or_default();
-    if let Some(choice) = q.get("style").cloned() {
-        let crop = q.get("crop").is_some_and(|c| c == "1");
-        let found = tokio::task::spawn_blocking(move || {
-            let path = style_original(&st, &folder, &choice)?;
-            let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
-            match ii::style_reference_crop(&crops, &path).filter(|_| crop) {
-                Some(found) => Some(ii::cropped_style_reference(&path, found)),
-                None => Some(path),
-            }
+    let query = q.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let path = picture_file(&st, &query)?;
+        if !(query.contains_key("style") && query.get("crop").is_some_and(|c| c == "1")) {
+            return Ok(path);
+        }
+        let crops = ii::Settings::from_map(&st.config.get_all().unwrap_or_default()).style_reference_crops;
+        Ok(match ii::style_reference_crop(&crops, &path) {
+            Some(found) => ii::cropped_style_reference(&path, found),
+            None => path,
         })
-        .await;
-        return match found {
-            Ok(Some(path)) => send_picture(path, &q, mime).await,
-            _ => err_resp(StatusCode::NOT_FOUND, "No such picture"),
-        };
+    })
+    .await
+    .unwrap_or_else(|_| Err((StatusCode::NOT_FOUND, "No such picture".to_string())));
+    match found {
+        Ok(path) => send_picture(path, &q, mime).await,
+        Err((status, message)) => err_resp(status, message),
+    }
+}
+
+/// The file of the picture a [`picture_route`] query names, whole (not its crop or its reduced copy).
+fn picture_file(st: &AppState, q: &HashMap<String, String>) -> Result<PathBuf, (StatusCode, String)> {
+    let missing = || (StatusCode::NOT_FOUND, "No such picture".to_string());
+    if let Some(value) = q.get("builtin") {
+        return ii::builtin_style_reference_path(value).ok_or_else(missing);
+    }
+    let folder = q.get("folder").cloned().unwrap_or_default();
+    if let Some(choice) = q.get("style") {
+        return style_original(st, &folder, choice).ok_or_else(missing);
     }
     let rel = q.get("rel").cloned().unwrap_or_default();
-    let Some(rel_path) = safe_rel(&rel) else {
-        return err_resp(StatusCode::BAD_REQUEST, "Invalid picture");
-    };
-    let (out, _) = match book_output(&st, &folder) {
-        Ok(v) => v,
-        Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
-    };
+    let rel_path = safe_rel(&rel).ok_or((StatusCode::BAD_REQUEST, "Invalid picture".to_string()))?;
+    let (out, _) = book_output(st, &folder).map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let version_of = q.get("version_of").map(|n| n.trim()).filter(|n| !n.is_empty());
     let full = if q.get("book").map(|v| v == "1").unwrap_or(false) {
         out.join(rel_path)
@@ -1366,10 +1477,43 @@ async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q):
         ii::interactive_dir(&out).join(rel_path)
     };
     let gif = rel.to_ascii_lowercase().ends_with(".gif") && full.is_file(); // GIF mode's chapter pictures
-    if !gif && !ii::is_reference_image(&full) {
-        return err_resp(StatusCode::NOT_FOUND, "No such picture");
+    if gif || ii::is_reference_image(&full) { Ok(full) } else { Err(missing()) }
+}
+
+/// **💾 Save image…** of the viewer: the picture `picture` (a [`picture_route`] query) written to `target` as it is.
+async fn save_picture_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    send_picture(full, &q, mime).await
+    let query: HashMap<String, String> = body
+        .get("picture")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    let target = PathBuf::from(body.get("target").and_then(Value::as_str).unwrap_or("").trim());
+    let res = tokio::task::spawn_blocking(move || {
+        let source = picture_file(&st, &query)?;
+        save_picture(&source, &target).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))
+    })
+    .await;
+    match res {
+        Ok(Ok(path)) => Json(json!({"path": path})).into_response(),
+        Ok(Err((status, message))) => err_resp(status, message),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "The picture could not be saved"),
+    }
+}
+
+/// Write `source`'s bytes unchanged to `target`.
+fn save_picture(source: &Path, target: &Path) -> Result<String, String> {
+    if !target.is_absolute() {
+        return Err("A full path is needed".into());
+    }
+    // read first: the target may be the picture itself
+    let data = std::fs::read(source).map_err(|e| format!("The picture could not be read: {e}"))?;
+    std::fs::write(target, data).map_err(|e| format!("The picture could not be saved: {e}"))?;
+    Ok(target.to_string_lossy().into_owned())
 }
 
 /// The picture file `full` (its reduced copy with `thumb=N`).
@@ -1722,7 +1866,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 16);
+        assert_eq!(items.len(), 17);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");
@@ -2042,6 +2186,51 @@ mod tests {
         let v = references_json(out, &out.join("book.epub"), &refs, &Map::new(), &[]);
         assert_eq!(v["style_generated"], "Glossarion_ch002_1.png");
         assert_eq!(v["replace_art"]["generated"].as_array().unwrap().len(), 2, "the picker's list");
+    }
+
+    #[test]
+    fn the_expanded_references_gallery_is_changed_and_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = glossarion_core::config::ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let file = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, png()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (a, b, gone) = (file("a.png"), file("b.png"), tmp.path().join("gone.png").to_string_lossy().into_owned());
+        // an earlier version's one picture is the gallery
+        cfg.patch(json!({"interactive_images_style_reference_expanded_path": a}).as_object().unwrap()).unwrap();
+        let v = change_expanded_references(&cfg, &json!({})).unwrap();
+        assert_eq!((&v["items"][0]["label"], &v["items"][0]["on"], &v["items"][0]["available"]), (&json!("Expanded"), &json!(true), &json!(true)));
+        let v = change_expanded_references(&cfg, &json!({"action": "add", "paths": [b, a, gone]})).unwrap();
+        assert_eq!((v["items"].as_array().unwrap().len(), &v["refused"]), (2, &json!([gone])));
+        assert_eq!(v["items"][1]["label"], "Your picture");
+        let v = change_expanded_references(&cfg, &json!({"action": "set_on", "paths": [a], "on": false})).unwrap();
+        assert_eq!(v["settings"]["interactive_images_style_reference_expanded_path"], json!(b), "the first in the rotation");
+        assert_eq!(cfg.get_all().unwrap()["interactive_images_style_reference_expanded"], v["settings"]["interactive_images_style_reference_expanded"]);
+        // removed from the list only; the emptied gallery is not the art style any more
+        cfg.patch(json!({"interactive_images_style_reference": "expanded"}).as_object().unwrap()).unwrap();
+        let v = change_expanded_references(&cfg, &json!({"action": "remove", "paths": [a, b]})).unwrap();
+        assert!(v["items"].as_array().unwrap().is_empty() && Path::new(&a).is_file());
+        assert_eq!(cfg.get_all().unwrap()["interactive_images_style_reference_expanded_path"], "");
+        assert_eq!((&v["settings"]["interactive_images_style_reference"], &cfg.get_all().unwrap()["interactive_images_style_reference"]),
+            (&json!(ii::STYLE_REFERENCE_DEFAULT), &json!(ii::STYLE_REFERENCE_DEFAULT)));
+        assert!(change_expanded_references(&cfg, &json!({"action": "nope"})).is_err());
+    }
+
+    #[test]
+    fn a_saved_picture_is_the_original_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("a.png");
+        std::fs::write(&source, png()).unwrap();
+        let target = tmp.path().join("copy.png");
+        save_picture(&source, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), png());
+        // over itself: it stays whole; no folder or no full path: said
+        save_picture(&source, &source).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), png());
+        assert!(save_picture(&source, &tmp.path().join("none").join("x.png")).unwrap_err().starts_with("The picture could not be saved"));
+        assert!(save_picture(&source, Path::new("x.png")).is_err());
     }
 
     #[test]

@@ -860,6 +860,25 @@ export interface InteractiveStylePicture {
   height?: number;
 }
 
+/** One picture of the Expanded references gallery (`available` false: its file is missing). */
+export interface InteractiveExpandedReference extends InteractiveStylePicture {
+  path: string;
+  /** Use in rotation. */
+  on: boolean;
+  kind: "expanded" | "sheet" | "own";
+  /** The kind's words on the tile. */
+  label: string;
+}
+
+export interface InteractiveExpandedReferences {
+  /** The newest last. */
+  items: InteractiveExpandedReference[];
+  /** The settings that store the gallery (already saved by the engine). */
+  settings: Record<string, unknown>;
+  /** Files of an `add` that are no PNG, JPEG or WebP picture. */
+  refused?: string[];
+}
+
 export interface InteractiveReferences {
   /** The glossary the characters come from (also when Glossary Mode keeps it out of translation). */
   glossary_note?: string;
@@ -1911,6 +1930,21 @@ export class Api {
   /** ✨ Expand Art style reference: starts the job; its output is the new picture, already stored as the art style. */
   interactiveExpandStyle = (folder: string) =>
     this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder }) });
+  /** 📋 Create Reference sheet: a job that draws a sheet of the character in your picture at `path`. */
+  interactiveCreateSheet = (folder: string, path: string) =>
+    this.request<JobInfo>("/api/interactive-images/create-sheet", { method: "POST", body: JSON.stringify({ folder, path }) });
+  /** The Expanded references gallery, read or (with `change`) changed; every change is saved at once. */
+  interactiveExpandedReferences = (change: { action?: "add" | "set_on" | "remove"; paths?: string[]; on?: boolean } = {}) =>
+    this.request<InteractiveExpandedReferences>("/api/interactive-images/expanded-references", {
+      method: "POST",
+      body: JSON.stringify(change),
+    });
+  /** 💾 Save image…: the whole file behind the picture URL `src`, copied as it is to `target`. */
+  interactiveSavePicture = (src: string, target: string) =>
+    this.request<{ path: string }>("/api/interactive-images/save-picture", {
+      method: "POST",
+      body: JSON.stringify({ picture: Object.fromEntries(new URL(src).searchParams), target }),
+    });
   /** How many chapters an Interactive Images run of the book would make pictures for, and how many characters it makes first. */
   interactivePending = (folder: string) =>
     this.request<{ chapters: number; characters: number }>("/api/interactive-images/pending", { method: "POST", body: JSON.stringify({ folder }) });
@@ -1940,6 +1974,7 @@ export class Api {
       body: JSON.stringify({ folder, files, ...fix }),
     });
   /** The Art style reference picture of `choice` and its crop. */
+  // (`choice` "expanded:<path>": that picture of the Expanded references)
   interactiveStylePicture = (folder: string, choice: string) =>
     this.request<InteractiveStylePicture>("/api/interactive-images/style-picture", {
       method: "POST",
