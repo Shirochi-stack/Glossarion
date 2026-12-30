@@ -51,12 +51,12 @@ def test_regenerate_redraws_from_the_record_and_keeps_the_old_picture(book):
     painter = Painter(reply=_picture(NEW, (60, 90), 'JPEG'))   # another format: the chapter keeps its PNG name
     result = _regenerate(book, painter)
     assert result.ok and (result.version, result.versions) == (1, 2) and result.ratio == '3:4'
-    assert result.references == 2
+    assert result.references == 1      # Mira's picture; the art-style image stays out beside it
     sent = painter.sent[0]
     assert sent['kind'] == 'image' and sent['context'] == runner.IMAGE_CONTEXT and sent['ratio'] == '3:4'
     content = sent['messages'][-1]['content']
     assert 'Mira at the gate' in content[0]['text']                # the profile's image prompt, its own scene
-    assert sum(1 for part in content if part['type'] == 'image_url') == 2   # its two references, not the picture
+    assert sum(1 for part in content if part['type'] == 'image_url') == 1   # its reference, not the picture
     fmt, _size, pixel = _pixel(_folder(book) / IMAGE)
     assert fmt == 'PNG' and pixel == NEW                           # the chapter shows the new picture
     record = _record(book)

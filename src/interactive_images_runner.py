@@ -700,6 +700,7 @@ class ReferenceBuildResult:
     stopped: bool = False
     no_image_model: str = ''
     errors: List[str] = field(default_factory=list)
+    as_version: int = 0       # create_picture_sheets: sheets whose picture had left the card (kept as another version)
 
 
 def _translated_chapter_texts(output_dir, rules):
@@ -2356,7 +2357,9 @@ def _image_record(output_dir, name):
 
 def _fix_references(output_dir, record, limit):
     """``[(name or None, relative path)]``: the reference images the picture was drawn with (its record's
-    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image)."""
+    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image or an
+    object's gallery picture). The book's art-style images are left out beside a character's picture
+    (:func:`core.select_references`), also for a picture drawn before that rule."""
     refs = core.load_references(output_dir)
     folder = core.interactive_dir(output_dir)
     owners = {}
@@ -2364,10 +2367,14 @@ def _fix_references(output_dir, record, limit):
         for rel in paths:
             owners.setdefault(rel, name)
     picked = []
-    for rel in record.get('refs') or ():
-        rel = str(rel)
+    used = [str(rel) for rel in record.get('refs') or ()]
+    styles = set(refs.get('style') or ()) if any(
+        rel in owners and os.path.isfile(os.path.join(folder, rel)) for rel in used) else ()
+    for rel in used:
         if len(picked) >= limit:
             break
+        if rel in styles:
+            continue
         if os.path.isfile(os.path.join(folder, rel)):
             picked.append((owners.get(rel), rel))
     return picked
@@ -2695,6 +2702,122 @@ def create_reference_sheet(config, output_dir, picture_path, *, stop_event=None,
         "reference sheet", core.CREATE_SHEET_TITLE, stop_event, log, client_factory, batch)
 
 
+def create_picture_sheets(config, output_dir, name, pictures, *, stop_event=None, log=None, on_progress=None,
+                          client_factory=None, batch=None):
+    """**Create reference sheet** on pictures of the character ``name`` (a card picture's menu, the viewer, and after
+    Replace art): each picture is sent with the ``create_reference_sheet`` text and nothing else, and its sheet takes
+    the picture's place (:func:`core.place_picture_sheets`: one art version for the whole job, never redrawn
+    automatically). ``pictures``: relative paths, or ``(relative path, crop box or None)`` pairs; a crop is for this
+    request only (:func:`core.cropped_style_reference`). A failed or stopped picture stays as it was; the sheets
+    drawn before Stop are kept. Several pictures are drawn at once as the batch and Parallel image requests allow.
+    ``on_progress(name, status)`` and the result are :func:`build_character_references`'."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = ReferenceBuildResult()
+    settings = core.settings_from_config(config)
+    crops = dict((item, None) if isinstance(item, str) else (item[0], item[1]) for item in pictures or ())
+    prompt = core.placeholder_text(settings, 'create_reference_sheet').strip()
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not crops:
+        return result
+    if not choice.model:
+        result.no_image_model = ("no image-capable model found: set an Interactive Images image model or an Image Gen "
+                                 "/ Edit pool model")
+        result.errors.append('no image model')
+        log(f"❌ Interactive Images: {result.no_image_model}")
+    elif not prompt:
+        result.errors.append("the create_reference_sheet placeholder text is empty")
+        log(f"❌ Interactive Images: {result.errors[0]}")
+    if result.errors:
+        result.failed = len(crops)
+        _notify(on_progress, name, 'failed', None)
+        return result
+    configure_image_key_pool(config, log)
+    probe_result = RunResult()
+    probe = _ImageProbe(choice.model, stop_event, probe_result, log) if choice.probe else None
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    lock = threading.Lock()
+    drawn = {}   # picture -> (its sheet's bytes, extension)
+    log(f"📋 Interactive Images: creating {len(crops)} reference sheet(s) from the pictures of {name}")
+    _notify(on_progress, name, 'start', None)
+
+    def failed(what, exc, count=1):
+        with lock:
+            result.failed += count
+            result.errors.append(f"{name}: reference sheet: {exc}")
+        log(f"⚠️ Interactive Images: the reference sheet from {what} of {name} failed, the picture is unchanged: {exc}")
+
+    def draw(rel):
+        _check_stop(stop_event)
+        try:
+            path = os.path.join(core.interactive_dir(output_dir), rel)
+            if not core.is_reference_image(path):
+                raise RuntimeError("the picture is missing or not an image")
+            source = core.cropped_style_reference(path, crops[rel])
+
+            def request():
+                return _request_from_picture(config, clients, dispatcher, prompt, source, stop_event)
+            drawing = probe.run(request) if probe is not None else request()
+            with lock:
+                drawn[rel] = drawing
+        except _Stop:
+            raise
+        except Exception as exc:
+            _check_stop(stop_event)   # a request Stop cancelled is the stop, not a failure
+            failed(rel, exc)
+
+    try:
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            with ThreadPoolExecutor(max_workers=max(1, min(len(crops), dispatcher.image_limit)),
+                                    thread_name_prefix='ii-picture-sheet') as pool:
+                for future in [pool.submit(draw, rel) for rel in crops]:
+                    try:
+                        future.result()
+                    except _Stop:
+                        result.stopped = True
+    finally:
+        sheets = [(rel, *drawn[rel]) for rel in crops if rel in drawn]
+        if sheets:   # onto the references as they are now (a card edit meanwhile is kept)
+            try:
+                refs = core.load_references(output_dir)
+                placed = core.place_picture_sheets(output_dir, refs, name, sheets)
+                core.save_references(output_dir, refs)
+                result.images = len(placed)
+                result.as_version = sum(1 for _rel, in_place in placed if not in_place)
+                for (rel, _data, _ext), (new, in_place) in zip(sheets, placed):
+                    log(f"✅ Interactive Images: reference sheet of {name} saved as {new}" + (
+                        f" in place of {rel}" if in_place else
+                        f"; {rel} is no longer on the card, so it is kept as another version"))
+            except Exception as exc:
+                failed('the pictures', exc, len(sheets))
+    result.no_image_model = probe_result.no_image_model
+    if result.stopped:
+        log("⏹ Interactive Images: creating the reference sheets was stopped"
+            + ("" if result.images else "; the pictures are unchanged"))
+    if result.failed:
+        _notify(on_progress, name, 'failed', None)
+    if result.images:
+        _notify(on_progress, name, 'done', None)
+    return result
+
+
+def _request_from_picture(config, clients, dispatcher, prompt, source, stop_event):
+    """One image request with the text ``prompt`` and the picture file ``source``, nothing else, in
+    :data:`EXPANDED_STYLE_RATIO`. Returns ``(data, extension)``."""
+    content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
+    with dispatcher.request('image'), clients.checkout('image') as client:
+        _set_image_aspect(client, EXPANDED_STYLE_RATIO)
+        reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+        _check_stop(stop_event)
+        data, ext = _image_bytes_from_response(client, reply)
+    if not data:
+        raise RuntimeError("the image model returned no image")
+    return data, ext
+
+
 def _draw_style_picture(config, settings, output_dir, source, placeholder, stem, no_source, starting, what, action,
                         stop_event, log, client_factory, batch):
     """One request with the text ``placeholder`` and the picture ``source`` (None: the error ``no_source``), its
@@ -2722,15 +2845,8 @@ def _draw_style_picture(config, settings, output_dir, source, placeholder, stem,
     dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     log(starting)
     try:
-        content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
         with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
-            with dispatcher.request('image'), clients.checkout('image') as client:
-                _set_image_aspect(client, result.ratio)
-                reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
-                _check_stop(stop_event)
-                data, ext = _image_bytes_from_response(client, reply)
-        if not data:
-            raise RuntimeError("the image model returned no image")
+            data, ext = _request_from_picture(config, clients, dispatcher, prompt, source, stop_event)
         folder = os.path.join(core.interactive_dir(output_dir), 'references')
         os.makedirs(folder, exist_ok=True)
         ext = '.' + str(ext).lstrip('.')
@@ -2955,7 +3071,7 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
 
 
 __all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'RedrawResult', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
-           'build_character_references', 'create_reference_sheet', 'fix_image', 'global_stop_requested',
+           'build_character_references', 'create_picture_sheets', 'create_reference_sheet', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'expand_style_reference', 'owner_recompiler',
            'prepare_stylesheet', 'redraw_images', 'run_after_translation',

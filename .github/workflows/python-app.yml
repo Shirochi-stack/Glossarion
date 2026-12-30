@@ -276,6 +276,7 @@ jobs:
           tests/test_interactive_images_style_crop.py \
           tests/test_interactive_images_style_gallery.py \
           tests/test_interactive_images_style_gallery_gui.py \
+          tests/test_interactive_images_picture_sheets.py \
           tests/test_interactive_images_gallery_batch_gui.py \
           tests/test_interactive_images_expand_select_gui.py \
           tests/test_interactive_images_auto_expand.py \

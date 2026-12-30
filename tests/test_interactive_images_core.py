@@ -195,10 +195,10 @@ def test_chapter_images_on_disk(tmp_path):
 
 def test_reference_slots_characters_round_robin_then_style():
     refs = {'characters': {'A': ['a1', 'a2', 'a3'], 'B': ['b1']}, 'style': ['s1', 's2']}
-    assert core.select_references(refs, ['A', 'B'], 5) == [('A', 'a1'), ('B', 'b1'), ('A', 'a2'), ('A', 'a3'),
-                                                            (None, 's1')]
+    assert core.select_references(refs, ['A', 'B'], 5) == [('A', 'a1'), ('B', 'b1'), ('A', 'a2'), ('A', 'a3')]
     assert core.select_references(refs, ['b', 'A'], 2) == [('b', 'b1'), ('A', 'a1')]  # names match case-insensitively
-    assert core.select_references(refs, [], 1) == [(None, 's1')]
+    assert core.select_references(refs, [], 1) == [(None, 's1')]   # the art style: only without a character picture
+    assert core.select_references(refs, ['C'], 5) == [(None, 's1'), (None, 's2')]
     assert core.select_references(refs, ['A'], 0) == []
     # the art-style label is a placeholder text (core.placeholder_text 'style_reference'), never a word in code
     assert core.reference_list_text([('A', 'a1'), (None, 's1')], 'Image {n}: {name}', 'art style') == \
