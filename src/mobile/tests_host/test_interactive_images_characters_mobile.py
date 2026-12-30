@@ -744,6 +744,7 @@ def test_tapping_a_thumbnail_opens_the_chapter_gallery_viewer(tmp_path):
             thumb = _find(mira, "ix-ref-pictures-Mira").controls[0]
             thumb.on_click(None)   # what a tap does
             assert len(shown) == 1 and isinstance(screen.sheet, ImageViewer) and shown[0] is screen.sheet.sheet
+            await screen.viewer.loading
             assert _find(screen.sheet.sheet.content, "ix-ref-viewer-image") is not None
             assert _find(screen.sheet.sheet.content, "ix-ref-viewer-delete").visible is False
             assert _find(screen.sheet.sheet.content, "ix-ref-viewer-chapter").visible is False
@@ -1085,13 +1086,13 @@ def test_pick_characters_ticks_exactly_which_glossary_characters_get_a_card(tmp_
 
     async def scenario():
         screen, ctx, _store, _jobs = _screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"]
             assert screen.pick_note.value == "None picked: all 2" and not screen.unpick_button.visible
             assert screen.pick_button.content == "☑ Pick characters…" and not screen.pick_button.disabled
             editor = screen.open_pick()
+            await screen.pick_task
             assert isinstance(editor, ChecklistEditor)
             assert editor.options == ["Mira", "Tomas", "Greyhaven"]   # every entry type: Greyhaven is a location
             assert [box.key for box in editor.boxes.values()] == ["ix-pick-Mira", "ix-pick-Tomas", "ix-pick-Greyhaven"]
@@ -1122,7 +1123,9 @@ def test_pick_characters_ticks_exactly_which_glossary_characters_get_a_card(tmp_
             assert screen.unpick_button.visible
             assert screen.selected_names() == ["Tomas"]
             # reopened, the sheet ticks the pick
-            assert screen.open_pick().checked == {"Mira": False, "Tomas": True, "Greyhaven": False}
+            again = screen.open_pick()
+            await screen.pick_task
+            assert again.checked == {"Mira": False, "Tomas": True, "Greyhaven": False}
             await screen.clear_pick()
             assert "picked" not in core.load_references(str(folder))
             assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"] and not screen.unpick_button.visible

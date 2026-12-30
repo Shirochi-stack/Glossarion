@@ -65,10 +65,9 @@ def _book(tmp_path):
 
 
 def _order(editor):
-    """The boxes' option names in the list's order, the hidden ones left out."""
-    by_box = {id(box): name for name, box in editor.boxes.items()}
-    return [by_box[id(c)] for c in editor.list_view.controls
-            if id(c) in by_box and editor.boxes[by_box[id(c)]].visible is not False]
+    """The options in the list's order, the hidden ones left out."""
+    assert [box.key for box in editor.list_view.controls] == [f"ix-pick-{name}" for name in editor.shown_options()]
+    return editor.shown_options()
 
 
 def test_pick_characters_counts_off_the_ui_thread_then_sorts_by_frequency(tmp_path, monkeypatch):
@@ -85,10 +84,10 @@ def test_pick_characters_counts_off_the_ui_thread_then_sorts_by_frequency(tmp_pa
 
     async def scenario():
         screen, ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             editor = screen.open_pick()
+            await screen.pick_task
             dropdown, note = editor.sort_dropdown, editor.sort_note
             assert dropdown.key == "ix-pick-sort" and dropdown.value == "0"
             assert [o.text for o in dropdown.options] == ["Most frequent", "Glossary order"]
@@ -141,12 +140,13 @@ def test_a_second_opening_shows_the_remembered_counts_at_once(tmp_path):
 
     async def scenario():
         screen, ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             screen.open_pick()
+            await screen.pick_task
             await screen.pick_count_task
             editor = screen.open_pick()
+            await screen.pick_task
             # no "counting…": the counts of the first opening, before the check finishes
             assert not editor.sort_note.visible
             assert editor.pick_counts == {"Mira": 1, "Tomas": 2, "Hana": 4}
@@ -166,10 +166,10 @@ def test_a_sheet_closed_while_counting_ignores_the_result(tmp_path, monkeypatch)
 
     async def scenario():
         screen, ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             editor = screen.open_pick()
+            await screen.pick_task
             editor.close()
             gate.set()
             await screen.pick_count_task

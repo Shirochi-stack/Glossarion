@@ -22,6 +22,8 @@ from typing import Any, Awaitable, Callable, Optional, Sequence, Union
 
 import flet as ft
 
+from glossarion_mobile.ui.library import thumbs
+
 __all__ = ["BookPictures", "PICTURE_ACTIONS", "interactive_job_running", "picture_menu_items"]
 
 log = logging.getLogger("glossarion.library.pictures")
@@ -56,13 +58,20 @@ def interactive_job_running(ctx: Any, folder: str) -> bool:
         log.debug("reading the job queue failed", exc_info=True)
         return False
     wanted = os.path.normcase(os.path.abspath(folder))
-    for snap in (getattr(view, "active", None), *tuple(getattr(view, "queue", ()) or ())):
-        if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") != KIND:
-            continue
-        inputs = getattr(getattr(snap, "spec", None), "inputs", None) or ()
-        if any(os.path.normcase(os.path.abspath(str(path))) == wanted for path in inputs if path):
+    for snap in (getattr(view, "active", None), *tuple(getattr(view, "running", ()) or ()),
+                 *tuple(getattr(view, "queue", ()) or ())):
+        if snap is not None and not getattr(snap, "is_terminal", True) and is_book_job(snap, wanted):
             return True
     return False
+
+
+def is_book_job(snap: Any, folder: str) -> bool:
+    """Whether ``snap`` is an Interactive Images job on ``folder`` (relative, absolute or another spelling of it)."""
+    if getattr(snap, "kind", "") != KIND:
+        return False
+    wanted = os.path.normcase(os.path.abspath(folder))
+    inputs = getattr(getattr(snap, "spec", None), "inputs", None) or ()
+    return any(os.path.normcase(os.path.abspath(str(path))) == wanted for path in inputs if path)
 
 
 class BookPictures:
@@ -159,7 +168,7 @@ class BookPictures:
         if self._begin is not None:
             self._begin()
         refs = self.refs()
-        result = await self.ctx.io(_core().art_change, self.folder, refs, name, label, lambda: change(refs))
+        result = await self.ctx.io(thumbs.moving_files, _core().art_change, self.folder, refs, name, label, lambda: change(refs))
         await self._write(refs)
         return result
 
@@ -238,7 +247,7 @@ class BookPictures:
         if self._begin is not None:
             self._begin()
         refs = self.refs()
-        label = await self.ctx.io(step, self.folder, refs, name)
+        label = await self.ctx.io(thumbs.moving_files, step, self.folder, refs, name)
         if label is None:
             return None
         await self._write(refs)

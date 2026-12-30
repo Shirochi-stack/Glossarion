@@ -18,7 +18,9 @@ reference art are made without a translation (``interactive_images_runner.build_
 counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
 Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
 is kept as a version. With ``fix_image`` (``{"file", "prompt"}``: the Gallery's Fix this image…) the picture is sent
-back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``).
+back to the image model with the prompt as written and replaced (``interactive_images_runner.fix_image``). With
+``redraw_images`` (``{"files": [...], "prompt": str | None}``: the Gallery's Fix selected / Regenerate selected) several
+pictures are redrawn at the same time (``interactive_images_runner.redraw_images``; None = regenerate).
 """
 
 from __future__ import annotations
@@ -86,6 +88,10 @@ def run(ctx: Any) -> dict:
     if isinstance(fix, dict):
         return _run_fix_image(ctx, core, runner, owner, config, folder, str(fix.get("file") or ""),
                               str(fix.get("prompt") or ""))
+    several = ctx.params.get("redraw_images")
+    if isinstance(several, dict):
+        return _run_redraw_images(ctx, core, runner, owner, config, folder, [str(f) for f in several.get("files") or ()],
+                                  several.get("prompt"))
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -180,6 +186,36 @@ def _run_fix_image(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, fo
     if result.error:
         return {"ok": False, "outputs": [], "error": result.error}
     ctx.phase("Picture fixed")
+    return {"ok": True, "outputs": []}
+
+
+def _run_redraw_images(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str, files: list,
+                       prompt: Any) -> dict:
+    """Gallery › Fix selected / Regenerate selected: ``interactive_images_runner.redraw_images`` with one progress step
+    per picture. A failed picture does not fail the job unless every one failed."""
+    label = "Regenerating pictures" if prompt is None else "Fixing pictures"
+    total, done, lock = len(files), [0], threading.Lock()
+    ctx.phase(label)
+    ctx.host.emit("progress", label=label, completed=0, total=total)
+
+    def on_result(_result: Any) -> None:
+        with lock:
+            done[0] += 1
+            ctx.host.emit("progress", label=label, completed=done[0], total=total)
+
+    result = runner.redraw_images(
+        config, folder, files, None if prompt is None else str(prompt), stop_event=_CtxStop(ctx), log=ctx.log,
+        batch=runner.batch_settings_from_owner(owner), glossary_path=core.find_book_glossary(folder, owner) or "",
+        recompile=runner.owner_recompiler(owner), on_result=on_result)
+    ctx.set_result(redraw_images={"done": result.done, "total": len(result.results) or total, "fix": prompt is not None,
+                                  "failed": [[item.file, str(item.error)] for item in result.failed],
+                                  "stopped": bool(result.stopped), "error": result.error,
+                                  "summary": result.summary()})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.error or not result.done:
+        return {"ok": False, "outputs": [], "error": result.summary()}
+    ctx.phase(result.summary())
     return {"ok": True, "outputs": []}
 
 

@@ -3,8 +3,10 @@
 
 A bottom sheet with a grid of the book's AI images: each card shows the image, its chapter and the characters
 present. Filter by character (the glossary's names) and chapter. Long-press a card to start selecting, tap to
-add or remove cards, then **Delete selected**; a tap outside a selection opens the picture viewer (``ImageViewer``:
-zoom, ◀ ▶ through the filtered list, Delete · Go to chapter). Everything is the shared
+add or remove cards, then **Fix selected** / **Regenerate selected** (one job, several pictures at a time) or **Delete
+selected**; a tap outside a selection opens the picture viewer (``ImageViewer``: zoom, ◀ ▶ through the filtered list,
+Delete · Go to chapter). The sheet opens at once: the pictures' thumbnails follow from the background, the ones on
+screen first, and a picture that changed on disk is shown again by itself. Everything is the shared
 ``interactive_images_progress_core`` (``gallery_images`` / ``gallery_filter`` / ``delete_gallery_images``: the same
 text-checked delete the desktop gallery uses).
 
@@ -16,7 +18,9 @@ for them ("A reference sheet has no chapter").
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import os
 from typing import Any, Callable, Optional, Sequence
 
@@ -24,6 +28,9 @@ import flet as ft
 
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.isolated import IsolatedContainer
+from glossarion_mobile.ui.components.loader import HalgakosLoader
+from glossarion_mobile.ui.library import thumbs
 from glossarion_mobile.ui.library.fix_image import FIX_GIF_TOOLTIP, FIX_LABEL, FIX_TOOLTIP, config_snapshot
 from glossarion_mobile.ui.theme import HIT_TARGET
 
@@ -31,7 +38,12 @@ __all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImageViewer", "ImagesGallery", "Pi
 
 log = logging.getLogger("glossarion.library.ui")
 
-THUMB_SIZE = 256
+THUMB_SIZE = 320
+#: the grids' cards: the picture fills the card, one caption line under it
+GRID_EXTENT, GRID_RATIO, GRID_GAP = 172, 0.67, 6
+THUMB_BATCH = 12      # thumbnails read per step (then the cards show them)
+TILE_BATCH = 48       # cards made per step in a long gallery
+SHEET_WIDTH = 1180    # the widest a gallery sheet gets on a desktop window
 POLL_INTERVAL = 2.0   # seconds between the open sheet's checks for new images (the Book page's poll)
 ALL_CHARACTERS = "All characters"
 ALL_CHAPTERS = "All chapters"
@@ -57,6 +69,117 @@ def _caption(image: Any) -> str:
     return image.caption
 
 
+def small_style(**colors: Any) -> ft.ButtonStyle:
+    """The compact buttons of the gallery, the viewer and the character cards."""
+    return ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=4), text_style=ft.TextStyle(size=12),
+                          visual_density=ft.VisualDensity.COMPACT, **colors)
+
+
+def _grid(key: str, **kwargs: Any) -> ft.GridView:
+    return ft.GridView(max_extent=GRID_EXTENT, child_aspect_ratio=GRID_RATIO, spacing=GRID_GAP, run_spacing=GRID_GAP,
+                       expand=True, key=key, **kwargs)
+
+
+class _Tile:
+    """One picture of a grid: it fills the card, its caption is one line under it. ``corner``: a control over the
+    picture's top right corner (hidden while selecting, where the tick is)."""
+
+    def __init__(self, path: str, caption: str, *, key: str, on_click: Any, on_long_press: Any = None,
+                 corner: Optional[ft.Control] = None, mark_key: Optional[str] = None) -> None:
+        self.path, self.caption = str(path), caption
+        self.stamp: Any = None     # the file state the shown picture was read from
+        self.wanted: Any = None    # the file state now
+        self.picture = ft.Container(content=ft.Icon(ft.Icons.IMAGE_OUTLINED, size=28,
+                                                    color=ft.Colors.with_opacity(0.3, ft.Colors.ON_SURFACE)),
+                                    alignment=ft.Alignment.CENTER, left=0, top=0, right=0, bottom=0)
+        self.mark = ft.Icon(ft.Icons.RADIO_BUTTON_UNCHECKED, size=20)
+        self.mark_box = ft.Container(content=self.mark, right=5, top=5, padding=2, border_radius=14, visible=False,
+                                     bgcolor=ft.Colors.with_opacity(0.55, ft.Colors.BLACK), key=mark_key)
+        self.corner = ft.Container(content=corner, right=3, top=3, border_radius=16,
+                                   bgcolor=ft.Colors.with_opacity(0.55, ft.Colors.BLACK)) if corner is not None else None
+        self.text = ft.Text(caption, size=11, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, tooltip=caption)
+        self.card = ft.Container(
+            content=ft.Column([
+                ft.Container(content=ft.Stack([self.picture, self.mark_box]
+                                              + ([self.corner] if self.corner is not None else [])),
+                             expand=True, border_radius=tokens.RADII["chip"], clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST),
+                ft.Container(content=self.text, padding=ft.Padding.only(left=4, right=4, bottom=2)),
+            ], spacing=3, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            key=key, padding=3, border_radius=tokens.RADII["chip"] + 3, on_click=on_click, on_long_press=on_long_press,
+            ink=True)
+        # without a key of its own: a new tile for the same picture replaces the old one (Flet merges two objects with
+        # one key and freezes the new one, which then never shows its thumbnail)
+        self.control = IsolatedContainer(content=self.card)
+
+    def show(self, data: Optional[bytes], stamp: Any) -> None:
+        self.stamp = stamp
+        if data:
+            self.picture.alignment = None
+            self.picture.content = ft.Image(src=data, fit=ft.BoxFit.COVER, gapless_playback=True)
+        else:
+            self.picture.alignment = ft.Alignment.CENTER
+            self.picture.content = ft.Icon(ft.Icons.BROKEN_IMAGE)
+
+    def select(self, selecting: bool, selected: bool) -> None:
+        self.mark_box.visible = selecting
+        if self.corner is not None:
+            self.corner.visible = not selecting
+        self.mark.icon = ft.Icons.CHECK_CIRCLE if selected else ft.Icons.RADIO_BUTTON_UNCHECKED
+        self.mark.color = ft.Colors.PRIMARY if selected else ft.Colors.WHITE
+        self.card.bgcolor = ft.Colors.PRIMARY if selected else None
+        self.text.color = ft.Colors.ON_PRIMARY if selected else None
+
+
+class _ThumbFiller:
+    """Shows the thumbnails of a grid's ``tiles()`` as the background reads them, the ones on screen first."""
+
+    def __init__(self, ctx: Any, tiles: Callable[[], Sequence[_Tile]], alive: Callable[[], bool]) -> None:
+        self.ctx, self.tiles, self.alive = ctx, tiles, alive
+        self.first = 0          # the first tile on screen (the grid's scroll position)
+        self.task: Any = None
+
+    def on_scroll(self, e: Any) -> None:
+        width = float(getattr(e, "cross_axis_extent", 0) or 0) or self.width()
+        columns = max(1, math.ceil(width / (GRID_EXTENT + GRID_GAP)))
+        row = (width / columns) / GRID_RATIO + GRID_GAP
+        self.first = int(max(0.0, float(getattr(e, "pixels", 0) or 0)) / row) * columns
+        try:
+            ft.context.mark_update_called()   # nothing to send: no page-wide update per scroll event
+        except Exception:
+            pass
+
+    def width(self) -> float:
+        return min(SHEET_WIDTH, float(getattr(getattr(self.ctx, "page", None), "width", 0) or 720)) - 24
+
+    def missing(self) -> list:
+        tiles = list(self.tiles())
+        return [tile for tile in tiles[self.first:] + tiles[:self.first] if tile.stamp != tile.wanted]
+
+    def from_memory(self) -> None:
+        """What was read before shows with the card itself."""
+        for tile in self.missing():
+            data = thumbs.cached(tile.path, tile.wanted, THUMB_SIZE)
+            if data:
+                tile.show(data, tile.wanted)
+
+    def start(self) -> Any:
+        if (self.task is None or self.task.done()) and self.missing():
+            self.task = self.ctx.spawn(self._run())
+        return self.task
+
+    async def _run(self) -> None:
+        while self.alive():
+            batch = self.missing()[:THUMB_BATCH]
+            if not batch:
+                return
+            wanted = [tile.wanted for tile in batch]
+            found = await self.ctx.io(thumbs.read_many, [tile.path for tile in batch], THUMB_SIZE)
+            for tile, stamp, data in zip(batch, wanted, found):
+                tile.show(data, stamp)
+            self.ctx.push(*(tile.control for tile in batch))
+
+
 class ImagesGallery:
     """The gallery of one book's output ``folder``. ``open_chapter(image)`` opens the image's chapter (the
     caller's Reader / Book page); ``on_changed()`` runs after images were deleted."""
@@ -64,7 +187,8 @@ class ImagesGallery:
     def __init__(self, ctx: Any, folder: str, *, open_chapter: Optional[Callable[[Any], Any]] = None,
                  on_changed: Optional[Callable[[], Any]] = None, key: str = "ixg", pictures: Any = None,
                  regenerate_image: Optional[Callable[[Any], Any]] = None,
-                 fix_image: Optional[Callable[[Any, str], Any]] = None) -> None:
+                 fix_image: Optional[Callable[[Any, str], Any]] = None,
+                 redraw_images: Optional[Callable[..., Any]] = None) -> None:
         from glossarion_mobile.ui.library.book_pictures import BookPictures
 
         self.ctx = ctx
@@ -72,8 +196,14 @@ class ImagesGallery:
         self._regenerate_image = regenerate_image
         #: ``fix(image, prompt)`` (async): the Fix this image job (None = the viewer's Fix this image… is hidden)
         self._fix_image = fix_image
+        #: ``redraw(images, prompt=None)`` (async): one job over several pictures (Fix / Regenerate selected)
+        self._redraw_images = redraw_images
         self.fix_sheet: Any = None
-        self._fix_watch: Any = None
+        #: follows the Interactive Images jobs of this book, wherever they were started
+        self._watch: Any = None
+        self._unfollow: Any = None
+        self._left_out = ""     # Fix / Regenerate selected: which ticked cards it could not take
+        self._progress_seen: Any = None
         self.folder = str(folder or "")
         self.open_chapter = open_chapter
         self.on_changed = on_changed
@@ -83,13 +213,22 @@ class ImagesGallery:
         self.pictures = pictures if pictures is not None else BookPictures(ctx, self.folder)
         self.images: list = []
         self.glossary_names: list = []
-        self.thumbs: dict = {}
+        self.stamps: dict = {}      # image id -> its file's state when the list was read
+        self.tiles: dict = {}       # image id -> its card
+        self.shown: list = []       # the cards of the filtered list, in order
+        self.filler = _ThumbFiller(ctx, lambda: self.shown, lambda: not self.closed)
+        self.closed = False
+        self._load_lock = asyncio.Lock()
+        self._tile_task: Any = None
         self.filter_character = ""
         self.filter_chapter = ""
         #: a character whose art versions the Chapter filter offers (a card's View versions; '' = none)
         self.versions_of = ""
         self.selected: set = set()
         self.selecting = False
+        self.select_mode = False   # started with ☑ Select: unticking the last card does not end it
+        self._selection_shown: tuple = (False, frozenset())
+        self._waiting: list = []   # images of a long list whose cards are not made yet
         self.sheet: Any = None
         self.viewer: Any = None
         self._page: Any = None
@@ -98,27 +237,44 @@ class ImagesGallery:
         self.chapter_dd = ft.Dropdown(label="Chapter", dense=True, expand=True, key=f"{key}-chapter",
                                       on_select=lambda e: self.set_chapter(e.control.value))
         self.count_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, key=f"{key}-count")
+        self.stop_button = ft.TextButton(content="⏹ Stop", key=f"{key}-stop", style=small_style(), visible=False,
+                                         on_click=lambda e: self.stop_job())
         self.note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.TERTIARY, visible=False,
                             key=f"{key}-note")
+        self.note_row = ft.Row([ft.Container(content=self.note, expand=True), self.stop_button], visible=False, spacing=4,
+                               vertical_alignment=ft.CrossAxisAlignment.CENTER, key=f"{key}-note-row")
         self.hint = ft.Text("Long-press a card to select; then tap to add or remove.",
                             theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                             key=f"{key}-hint")
-        self.select_text = ft.Text("", weight=ft.FontWeight.W_600, key=f"{key}-selected")
-        self.select_all_button = ft.TextButton(content="Select all", key=f"{key}-select-all",
+        self.select_text = ft.Text("", size=13, weight=ft.FontWeight.W_600, key=f"{key}-selected")
+        self.select_button = ft.TextButton(content="☑ Select", key=f"{key}-select", style=small_style(),
+                                           tooltip="Tick pictures to fix, regenerate or delete several at once",
+                                           on_click=lambda e: self.start_selection())
+        self.select_all_button = ft.TextButton(content="Select all", key=f"{key}-select-all", style=small_style(),
                                                on_click=lambda e: self.select_all())
-        self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel",
+        self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel", style=small_style(),
                                            on_click=lambda e: self.exit_selection())
+        self.fix_selected_button = ft.FilledTonalButton(
+            content="🛠 Fix selected…", key=f"{key}-fix-selected", style=small_style(),
+            tooltip="Send the ticked pictures back to the image model with one fix text",
+            on_click=lambda e: self.fix_selected())
+        self.regenerate_selected_button = ft.FilledTonalButton(
+            content="🔄 Regenerate selected", key=f"{key}-regenerate-selected", style=small_style(),
+            tooltip="Draw the ticked pictures again; the old pictures are kept as versions",
+            on_click=lambda e: self.ctx.spawn(self.regenerate_selected()))
         self.export_button = ft.TextButton(content="🎬 Export clips", key=f"{key}-export", visible=False,
-                                           on_click=lambda e: self.ctx.spawn(self.export_selected()))
+                                           style=small_style(), on_click=lambda e: self.ctx.spawn(self.export_selected()))
         self.delete_button = ft.FilledButton(content="🗑 Delete selected", key=f"{key}-delete",
-                                             style=ft.ButtonStyle(bgcolor=ft.Colors.ERROR,
-                                                                  color=ft.Colors.ON_ERROR),
+                                             style=small_style(bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR),
                                              on_click=lambda e: self.ctx.spawn(self.delete_selected()))
-        self.selection_bar = ft.Row([self.select_text, self.select_all_button, self.cancel_button, self.export_button,
+        self.selection_bar = ft.Row([self.select_text, self.select_all_button, self.cancel_button,
+                                     self.fix_selected_button, self.regenerate_selected_button, self.export_button,
                                      self.delete_button],
-                                    spacing=4, wrap=True, visible=False, key=f"{key}-selection")
-        self.grid = ft.GridView(max_extent=170, child_aspect_ratio=0.78, spacing=8, run_spacing=8, expand=True,
-                                key=f"{key}-grid")
+                                    spacing=4, run_spacing=2, wrap=True, visible=False, key=f"{key}-selection",
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        self.grid = _grid(f"{key}-grid", on_scroll=self.filler.on_scroll, scroll_interval=150)
+        self.loader = ft.Container(content=HalgakosLoader(text="Loading pictures…", column=True, size=48), expand=True,
+                                   alignment=ft.Alignment.CENTER, visible=False, key=f"{key}-loading")
         self.empty_text = ft.Text("No images yet. Build the chapters first.", color=ft.Colors.ON_SURFACE_VARIANT,
                                   visible=False, key=f"{key}-empty")
         #: the progress files the grid was read from (``book_signature``): a run that finishes a chapter while
@@ -134,7 +290,7 @@ class ImagesGallery:
 
     def _read(self) -> tuple:
         ipc, core = _ipc(), _core()
-        self.signature = ipc.book_signature(self.folder)   # before reading: a write meanwhile reads again
+        signature = ipc.book_signature(self.folder)   # before reading: a write meanwhile reads again
         model = ipc.open_progress(self.folder)
         self.pictures.reload()   # (a copy of its own: read again; the Characters screen's stays its own)
         refs = self.pictures.refs()
@@ -142,34 +298,49 @@ class ImagesGallery:
             ipc.gallery_art_versions(self.folder, self.versions_of, refs) if self.versions_of else [])
         names = core.character_names(core.load_glossary_entries(
             self.folder, owner=core.glossary_resolver(config_snapshot(self.ctx))))
-        thumbs = {}
-        for image in images:
-            data = self.thumbs.get((image.id, os.path.getmtime(image.path)))
-            if data is None:
-                data = ipc.gallery_thumbnail(image.path, THUMB_SIZE)
-            thumbs[(image.id, os.path.getmtime(image.path))] = data
-        return images, names, thumbs
+        return images, names, signature, [thumbs.file_stamp(image.path) for image in images]
 
     async def load(self) -> list:
-        """Read the book's images, glossary names and thumbnails (off the UI thread) and draw the grid."""
-        images, names, thumbs = await self.ctx.io(self._read)
-        self.images, self.glossary_names, self.thumbs = images, names, thumbs
-        ids = {image.id for image in images}
-        self.selected &= ids
-        if not self.selected:
+        """Read the book's images and glossary names (off the UI thread) and draw the grid; the thumbnails follow."""
+        async with self._load_lock:   # one read after the other: the last one started is the last one shown
+            return await self._load()
+
+    async def _load(self) -> list:
+        images, names, signature, stamps = await self.ctx.io(self._read)
+        self.images, self.glossary_names, self.signature = images, names, (signature, stamps)
+        self.stamps = {image.id: stamp for image, stamp in zip(images, stamps)}
+        self.selected &= set(self.stamps)
+        if not self.selected and not self.select_mode:
             self.selecting = False
+        self.loader.visible = False
         self._fill_filters()
         self.render()
+        self.ctx.push(self.loader)
         if self.viewer is not None and self.viewer._page is not None:
             self.viewer.refresh_items()   # a regenerated picture: the viewer shows the new one and its versions
         return images
 
+    async def _first_load(self) -> None:
+        try:
+            await self.load()
+        except Exception as exc:
+            log.exception("the gallery could not be read")
+            self.loader.visible = False
+            self._say(f"The pictures could not be read: {exc}")
+            self.ctx.push(self.loader)
+
+    def _signature(self, paths: Sequence[str]) -> tuple:
+        """Blocking: what the open sheet watches. The picture files belong to it: a fix writes the picture and no
+        progress file."""
+        return _ipc().book_signature(self.folder), [thumbs.file_stamp(path) for path in paths]
+
     async def _tick(self) -> None:
-        """The poll: the images again when a run wrote the book's images (or translation) progress since."""
+        """The poll: the images again when a run wrote a progress file or a picture since."""
         if self.sheet is None or not self.folder:
             return
-        signature = await self.ctx.io(_ipc().book_signature, self.folder)
-        if signature != self.signature:
+        self._adopt_jobs()
+        signature = await self.ctx.io(self._signature, [image.path for image in self.images])
+        if signature != self.signature and self.sheet is not None:
             await self.load()
 
     def _fill_filters(self) -> None:
@@ -206,49 +377,27 @@ class ImagesGallery:
 
     # ---- the grid ---------------------------------------------------------------------------------
 
-    def _thumb(self, image: Any) -> Optional[bytes]:
-        try:
-            return self.thumbs.get((image.id, os.path.getmtime(image.path)))
-        except OSError:
-            return None
-
-    def _card(self, image: Any) -> ft.Control:
-        selected = image.id in self.selected
-        data = self._thumb(image)
-        picture: ft.Control = (ft.Image(src=data, fit=ft.BoxFit.COVER, expand=True,
-                                        border_radius=tokens.RADII["card"]) if data
-                               else ft.Container(content=ft.Icon(ft.Icons.BROKEN_IMAGE), expand=True,
-                                                 alignment=ft.Alignment.CENTER,
-                                                 bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
-        layers: list = [picture]
-        if self.selecting:
-            layers.append(ft.Container(
-                content=ft.Icon(ft.Icons.CHECK_CIRCLE if selected else ft.Icons.RADIO_BUTTON_UNCHECKED, size=22,
-                                color=ft.Colors.PRIMARY if selected else ft.Colors.ON_SURFACE_VARIANT),
-                alignment=ft.Alignment.TOP_RIGHT, padding=4, key=f"{self.key}-mark-{image.id}"))
-        caption: ft.Control = ft.Text(_caption(image), size=11, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
-                                      tooltip=_caption(image), expand=True)
-        if getattr(image, "is_sheet", False) and not self.selecting:
-            # a character's picture: its card's ⋯ menu (Rename sheet…, Move, Delete sheet…, Regenerate sheet)
-            caption = ft.Row([caption, self._sheet_menu(image)], spacing=0,
-                             vertical_alignment=ft.CrossAxisAlignment.CENTER)
-        elif _is_version(image) and not self.selecting:
-            # a picture of one of a character's art versions: ✔ Use this version
-            use = ft.IconButton(icon=ft.Icons.CHECK_CIRCLE_OUTLINE, tooltip=(
-                "This is the current version" if image.current else _core().USE_VERSION_LABEL),
-                disabled=bool(image.current), key=f"{self.key}-use-{image.id}", size_constraints=HIT_TARGET,
-                on_click=lambda e, i=image: self.ctx.spawn(self.use_version(i)))
-            caption = ft.Row([caption, use], spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
-        return ft.Container(
-            content=ft.Column([
-                ft.Stack(layers, expand=True),
-                caption,
-            ], spacing=2),
-            key=f"{self.key}-card-{image.id}", padding=4, border_radius=tokens.RADII["card"],
-            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else ft.Colors.SURFACE_CONTAINER_LOW,
-            border=ft.Border.all(2, ft.Colors.PRIMARY) if selected else None,
-            on_click=lambda e, i=image: self.tap(i.id), on_long_press=lambda e, i=image: self.long_press(i.id),
-            ink=True)
+    def _tile(self, image: Any) -> _Tile:
+        """The image's card: kept while it is the same picture (its new thumbnail replaces the old one in place)."""
+        caption, sheet, version = _caption(image), getattr(image, "is_sheet", False), _is_version(image)
+        tile = self.tiles.get(image.id)
+        if tile is None or sheet or version or (tile.path, tile.caption) != (str(image.path), caption):
+            corner = None
+            if sheet:   # a character's picture: its card's ⋯ menu (Rename sheet…, Move, Delete sheet…, Regenerate)
+                corner = self._sheet_menu(image)
+            elif version:   # a picture of one of a character's art versions: ✔ Use this version
+                corner = ft.IconButton(icon=ft.Icons.CHECK_CIRCLE_OUTLINE, icon_size=20, size_constraints=HIT_TARGET,
+                                       icon_color=ft.Colors.WHITE,
+                                       tooltip=("This is the current version" if image.current else
+                                                _core().USE_VERSION_LABEL),
+                                       disabled=bool(image.current), key=f"{self.key}-use-{image.id}",
+                                       on_click=lambda e, i=image: self.ctx.spawn(self.use_version(i)))
+            tile = _Tile(image.path, caption, key=f"{self.key}-card-{image.id}", corner=corner,
+                         mark_key=f"{self.key}-mark-{image.id}",
+                         on_click=lambda e, i=image.id: self.tap(i), on_long_press=lambda e, i=image.id: self.long_press(i))
+        tile.wanted = self.stamps.get(image.id)
+        tile.select(self.selecting, image.id in self.selected)
+        return tile
 
     def _sheet_menu(self, image: Any) -> ft.Control:
         """The ⋯ menu of a character's picture tile (the card's picture menu, ``book_pictures.picture_menu_items``)."""
@@ -256,7 +405,9 @@ class ImagesGallery:
 
         state = self.pictures.state(image.character, image.file)
         return ft.PopupMenuButton(
-            content=ft.Text("⋯", size=16), tooltip="Picture actions", key=f"{self.key}-tile-menu-{image.id}",
+            content=ft.Container(content=ft.Text("⋯", size=16, color=ft.Colors.WHITE), width=32, height=28,
+                                 alignment=ft.Alignment.CENTER),
+            tooltip="Picture actions", key=f"{self.key}-tile-menu-{image.id}",
             items=picture_menu_items(state, lambda what, i=image: self.ctx.spawn(self.sheet_action(i, what)),
                                      key=f"{self.key}-tile-{image.id}",
                                      regenerate=getattr(self.pictures, "can_regenerate", False)))
@@ -271,24 +422,60 @@ class ImagesGallery:
 
     def render(self) -> None:
         shown = self.visible()
-        self.grid.controls = [self._card(image) for image in shown]
-        self.empty_text.visible = not shown
+        kept = {image.id: self.tiles[image.id] for image in self.images if image.id in self.tiles}
+        self.tiles, self._waiting = kept, []
+        for index, image in enumerate(shown):
+            if index >= TILE_BATCH and image.id not in self.tiles:
+                self._waiting = shown[index:]   # a long list: the rest of its cards follow
+                shown = shown[:index]
+                break
+            self.tiles[image.id] = self._tile(image)
+        self.shown = [self.tiles[image.id] for image in shown]
+        shown = shown + self._waiting
+        self.filler.from_memory()
+        self.grid.controls = [tile.control for tile in self.shown]
+        self.grid.visible, self.empty_text.visible = bool(shown), not shown
         self.empty_text.value = ("No images yet. Build the chapters first." if not self.images
                                  else "No image matches the filters.")
         self.count_text.value = f"{len(shown)} of {len(self.images)} images"
         self._sync_selection_bar()
         self.ctx.push(self.grid, self.empty_text, self.count_text, self.character_dd, self.chapter_dd)
+        if kept:   # a kept card is not part of the grid's update (IsolatedContainer)
+            self.ctx.push(*(tile.control for key, tile in kept.items() if self.tiles.get(key) is tile))
+        if self._waiting and (self._tile_task is None or self._tile_task.done()):
+            self._tile_task = self.ctx.spawn(self._add_waiting())
+        self.filler.start()
+
+    async def _add_waiting(self) -> None:
+        """A long gallery's remaining cards, a few at a time so the app stays usable."""
+        while self._waiting and not self.closed:
+            await asyncio.sleep(0.01)
+            batch, self._waiting = self._waiting[:TILE_BATCH], self._waiting[TILE_BATCH:]
+            for image in batch:
+                self.tiles[image.id] = self._tile(image)
+            self.shown = self.shown + [self.tiles[image.id] for image in batch]
+            self.filler.from_memory()
+            self.grid.controls = [tile.control for tile in self.shown]
+            self.ctx.push(self.grid)
+            self.filler.start()
 
     def _sync_selection_bar(self) -> None:
         count = len(self.selected)
         self.selection_bar.visible = self.selecting
         self.hint.visible = not self.selecting and bool(self.images)
+        self.select_button.visible = not self.selecting and bool(self.images)
+        redraw = len(self.redrawable())
+        for button, label in ((self.fix_selected_button, "🛠 Fix selected{}…"),
+                              (self.regenerate_selected_button, "🔄 Regenerate selected{}")):
+            button.content = label.format(f" ({redraw})" if redraw else "")
+            button.visible = self._redraw_images is not None
+            button.disabled = not redraw
         self.select_text.value = f"{count} selected"
         self.delete_button.content = f"🗑 Delete selected ({count})" if count else "🗑 Delete selected"
         # a version's pictures are never deleted here
         self.delete_button.disabled = not any(not _is_version(image) for image in self.selected_images())
         self.export_button.visible = bool(self.selected_clips())
-        self.ctx.push(self.selection_bar, self.hint, self.select_text, self.delete_button, self.export_button)
+        self.ctx.push(self.selection_bar, self.hint, self.select_button)
 
     # ---- selection --------------------------------------------------------------------------------
 
@@ -305,6 +492,7 @@ class ImagesGallery:
         if not self.selecting and callable(haptic):
             haptic("medium_impact")
         self.selecting = True
+        self.select_mode = False
         self.toggle(image_id, force=True)
 
     def toggle(self, image_id: str, force: Optional[bool] = None) -> None:
@@ -313,19 +501,43 @@ class ImagesGallery:
             self.selected.add(image_id)
         else:
             self.selected.discard(image_id)
-        if not self.selected:
+        if not self.selected and not self.select_mode:
             self.selecting = False
-        self.render()
+        self._show_selection()
+
+    def _show_selection(self) -> None:
+        """The cards' ticks and the bar follow the selection (only the cards that changed are sent)."""
+        shown = (self.selecting, frozenset(self.selected))
+        before, self._selection_shown = self._selection_shown, shown
+        changed = [tile for key, tile in self.tiles.items()
+                   if before[0] != shown[0] or (key in before[1]) != (key in shown[1])]
+        for key, tile in self.tiles.items():
+            tile.select(self.selecting, key in self.selected)
+        self._sync_selection_bar()
+        self.ctx.push(*(tile.control for tile in changed))
+
+    def start_selection(self) -> None:
+        """**☑ Select**: taps tick cards until Cancel."""
+        self.selecting = self.select_mode = True
+        self._show_selection()
 
     def select_all(self) -> None:
         self.selecting = True
         self.selected = {image.id for image in self.visible()}
-        self.render()
+        self._show_selection()
 
     def exit_selection(self) -> None:
-        self.selecting = False
+        self._clear_selection()
+        self._show_selection()
+
+    def _clear_selection(self) -> None:
+        self.selecting = self.select_mode = False
         self.selected = set()
-        self.render()
+
+    def redrawable(self) -> list:
+        """The ticked pictures Fix / Regenerate selected can take: chapter pictures the image model drew."""
+        return [image for image in self.selected_images()
+                if _is_chapter_picture(image) and getattr(image, "media", "") != "gif"]
 
     def selected_images(self) -> list:
         return [image for image in self.images if image.id in self.selected]
@@ -355,8 +567,7 @@ class ImagesGallery:
         images = [image for image in images if not getattr(image, "is_sheet", False)]
         busy = self.pictures.busy() if sheets else ""
         if busy:
-            self.note.value, self.note.visible = busy, True
-            self.ctx.push(self.note)
+            self._say(busy)
             return 0
         questions = ([ipc.gallery_delete_confirmation(len(images))] if images else []) + (
             [core.picture_delete_confirmation([(sheet.character, sheet.label) for sheet in sheets])] if sheets else [])
@@ -366,26 +577,22 @@ class ImagesGallery:
         removed = await self.pictures.delete([(sheet.character, sheet.file) for sheet in sheets], ask=False) \
             if sheets else 0
         if not images:
-            self.selected = set()
-            self.selecting = False
+            self._clear_selection()
             await self.load()
             return removed
         try:
-            result = await self.ctx.io(ipc.delete_gallery_images, self.folder, images)
+            result = await self.ctx.io(thumbs.moving_files, ipc.delete_gallery_images, self.folder, images)
         except Exception as exc:
             log.exception("gallery delete failed")
             self.ctx.say(f"Could not delete the images: {exc}")
             return removed
         result.deleted += removed
         if result.skipped:
-            self.note.value = f"{len(result.skipped)} image(s) were kept: " + "; ".join(
-                f"{image.file}: {reason}" for image, reason in result.skipped[:2])
-            self.note.visible = True
+            self._say(f"{len(result.skipped)} image(s) were kept: " + "; ".join(
+                f"{image.file}: {reason}" for image, reason in result.skipped[:2]))
         else:
-            self.note.visible = False
-        self.ctx.push(self.note)
-        self.selected = set()
-        self.selecting = False
+            self._say("")
+        self._clear_selection()
         await self.load()
         if result.deleted and self.on_changed is not None:
             try:
@@ -393,6 +600,14 @@ class ImagesGallery:
             except Exception:
                 log.debug("gallery on_changed failed", exc_info=True)
         return result.deleted
+
+    def _say(self, text: str, *, stop: bool = False) -> None:
+        """The note over the grid ('' hides it); ``stop``: with ⏹ Stop of the job it tells about."""
+        if (self.note.value, self.note.visible, self.stop_button.visible) == (text, bool(text), stop):
+            return
+        self.note.value, self.note.visible, self.stop_button.visible = text, bool(text), stop
+        self.note_row.visible = bool(text)
+        self.ctx.push(self.note_row)
 
     async def delete_selected(self) -> int:
         return await self.delete_images(self.selected_images())
@@ -410,93 +625,182 @@ class ImagesGallery:
             return None
         busy = self.pictures.busy()
         if busy:
-            self.note.value, self.note.visible = busy, True
-            self.ctx.push(self.note)
+            self._say(busy)
             return None
         done = await self.pictures.use_version(image.character, image.version)
         await self.load()
         return done
 
-    async def regenerate_image(self, image: Any) -> Any:
-        """**🔄 Regenerate image**: the chapter picture drawn again from its own prompt, ratio and references (the
-        Interactive Images job; the old picture is kept as a version). The poll reads the gallery again when it is
-        done, and the open viewer shows the new picture. None when it cannot start."""
-        if self._regenerate_image is None or not _is_chapter_picture(image) or getattr(image, "media", "") == "gif":
-            return None
+    def _can_redraw(self, submitter: Any, image: Any) -> bool:
+        """Whether a job on this chapter picture can start now (the note says why a busy book cannot)."""
+        if submitter is None or not _is_chapter_picture(image) or getattr(image, "media", "") == "gif":
+            return False
         busy = self.pictures.busy()
         if busy:
-            self.note.value, self.note.visible = busy, True
-            self.ctx.push(self.note)
+            self._say(busy)
+        return not busy
+
+    async def regenerate_image(self, image: Any) -> Any:
+        """**🔄 Regenerate image**: the chapter picture drawn again from its own prompt, ratio and references (the
+        Interactive Images job; the old picture is kept as a version). The gallery and the open viewer show the new
+        picture as soon as it is written. None when it cannot start."""
+        if not self._can_redraw(self._regenerate_image, image):
             return None
         job = await self._regenerate_image(image)
         if job:
-            self.note.value, self.note.visible = (f"🔄 Regenerating {image.file}… (the job list's Stop stops it)",
-                                                  True)
-            self.ctx.push(self.note)
+            self._say(f"🔄 Regenerating {image.file}… (the job list's Stop stops it)", stop=self._watch_job(job))
         return job
 
-    def fix_image(self, image: Any) -> Any:
-        """**🛠 Fix this image…**: the Fix sheet of a chapter picture (``fix_image.FixImageSheet``); its 🛠 Fix starts
-        the job (:meth:`start_fix`). None when it cannot open (no job, not a chapter picture, a GIF, busy)."""
+    def _show_fix(self, image: Any, start: Callable[..., Any], count: int = 1) -> Any:
         from glossarion_mobile.ui.library.fix_image import FixImageSheet
 
-        if self._fix_image is None or not _is_chapter_picture(image) or getattr(image, "media", "") == "gif":
-            return None
-        busy = self.pictures.busy()
-        if busy:
-            self.note.value, self.note.visible = busy, True
-            self.ctx.push(self.note)
-            return None
         sheet, self.fix_sheet = self.fix_sheet, None
         if sheet is not None:
             sheet.close()   # another picture's open sheet is replaced
-        self.fix_sheet = FixImageSheet(self.ctx, image, start=self.start_fix, key=f"{self.key}-fix")
+        self.fix_sheet = FixImageSheet(self.ctx, image, start=start, key=f"{self.key}-fix", count=count)
         page = self._page or getattr(self.ctx, "page", None)
         if page is not None:
             self.fix_sheet.show(page)
         return self.fix_sheet
 
+    def fix_image(self, image: Any) -> Any:
+        """**🛠 Fix this image…**: the Fix sheet of a chapter picture (``fix_image.FixImageSheet``); its 🛠 Fix starts
+        the job (:meth:`start_fix`). None when it cannot open (no job, not a chapter picture, a GIF, busy)."""
+        return self._show_fix(image, self.start_fix) if self._can_redraw(self._fix_image, image) else None
+
     async def start_fix(self, image: Any, prompt: str) -> Any:
         """The Fix sheet's 🛠 Fix: the Interactive Images job with ``prompt`` exactly as written (the desktop
-        ``start_fix``); the job list's Stop stops it. The gallery and the open viewer show the picture again when it
-        ends (the desktop gallery's ``_on_fix_finished``). The job id, None when it did not start."""
-        if self._fix_image is None or not _is_chapter_picture(image):
-            return None
-        busy = self.pictures.busy()
-        if busy:
-            self.note.value, self.note.visible = busy, True
-            self.ctx.push(self.note)
+        ``start_fix``). The gallery and the open viewer show the picture again when it is written. The job id, None
+        when it did not start."""
+        if not self._can_redraw(self._fix_image, image):
             return None
         job = await self._fix_image(image, prompt)
         if job:
-            self.note.value, self.note.visible = (f"🛠 Fixing {image.file}… (the job list's Stop stops it)", True)
-            self.ctx.push(self.note)
-            self._watch_fix(job, image.file)
+            self._say(f"🛠 Fixing {image.file}… (the job list's Stop stops it)", stop=self._watch_job(job))
         return job
 
-    def _watch_fix(self, job: Any, file: str) -> None:
+    # ---- several pictures at once ---------------------------------------------------------------------
+
+    def _take_selected(self) -> list:
+        """The ticked pictures a redraw can take; ``_left_out`` tells about the others."""
+        images = self.redrawable()
+        left = len(self.selected) - len(images)
+        self._left_out = (f" · {left} left out (only chapter pictures can be redrawn, not GIFs or character pictures)"
+                          if left else "")
+        return images if images and self._can_redraw(self._redraw_images, images[0]) else []
+
+    def fix_selected(self) -> Any:
+        """**🛠 Fix selected (N)…**: one Fix sheet whose text goes with every ticked picture."""
+        images = self._take_selected()
+
+        async def start(_image: Any, prompt: str) -> Any:
+            return await self._start_redraw(images, prompt)
+
+        return self._show_fix(images[0], start, len(images)) if images else None
+
+    async def regenerate_selected(self) -> Any:
+        """**🔄 Regenerate selected (N)** (asked first when it is more than one picture)."""
+        from glossarion_mobile.ui.glossary.common import ask
+
+        images = self._take_selected()
+        if not images:
+            return None
+        if len(images) > 1 and not await ask(
+                self.ctx, title="Regenerate Images", confirm="Regenerate", cancel="Cancel",
+                body=f"Draw {len(images)} pictures again? Each one is an image request to your provider. "
+                     "The old pictures are kept as versions."):
+            return None
+        return await self._start_redraw(images)
+
+    async def _start_redraw(self, images: list, prompt: Optional[str] = None) -> Any:
+        if not self._can_redraw(self._redraw_images, images[0]):
+            return None
+        job = await self._redraw_images(images, prompt)
+        if job:
+            self._say(self._redraw_text(0, len(images), prompt is not None), stop=self._watch_job(job))
+            self.exit_selection()
+        return job
+
+    def _redraw_text(self, done: int, total: int, fix: bool) -> str:
+        return f"{'🛠 Fixing' if fix else '🔄 Regenerating'}: {done} of {total} done{self._left_out}"
+
+    # ---- the book's jobs --------------------------------------------------------------------------------
+
+    def _watch_job(self, job: Any = None) -> bool:
+        """Follow ``job`` (None: just listen); False without a job service."""
         from glossarion_mobile.ui.tools.common import JobWatch
 
-        if getattr(self.ctx, "jobs", None) is None:
-            return
-        if self._fix_watch is None:
-            self._fix_watch = JobWatch(self.ctx, lambda snap: self.ctx.spawn(self.on_fix_finished(snap)))
-        self._fix_watch.watch(job)
+        jobs = getattr(self.ctx, "jobs", None)
+        if jobs is None:
+            return False
+        if self._watch is None:
+            self._watch = JobWatch(self.ctx, lambda snap: self.ctx.spawn(self.on_job_finished(snap)))
+            subscribe = getattr(jobs, "subscribe", None)   # (job progress is not a transition)
+            if callable(subscribe):
+                self._unfollow = subscribe(lambda _view: self._follow_progress())
+        self._watch.watch(job)
+        return True
 
-    async def on_fix_finished(self, snap: Any) -> None:
-        """A fix ended: the new picture (cards and the open viewer), or why it did not change."""
-        result = dict(getattr(snap, "result", None) or {}).get("fix_image") or {}
-        file = str(result.get("file") or getattr(getattr(snap, "spec", None), "params", {}).get(
-            "fix_image", {}).get("file", "") or "the picture")
+    def _adopt_jobs(self) -> None:
+        """Follow this book's jobs that were started elsewhere (the Images tab, a card, before the sheet opened)."""
+        from glossarion_mobile.ui.library.book_pictures import KIND, is_book_job
+
+        if self.folder and self._watch_job():
+            self._watch.adopt((KIND,), match=lambda snap: is_book_job(snap, self.folder))
+            self._follow_progress()
+
+    def _follow_progress(self) -> None:
+        """A followed job moved on: its count in the note, and the pictures it wrote."""
+        snap = self._watch.active() if self._watch is not None else None
+        if snap is None:
+            return
+        done, total = int(getattr(snap.progress, "completed", 0) or 0), int(getattr(snap.progress, "total", 0) or 0)
+        redraw = (getattr(snap.spec, "params", None) or {}).get("redraw_images")
+        if isinstance(redraw, dict):
+            files = list(redraw.get("files") or ())
+            self._say(self._redraw_text(done, total or len(files), redraw.get("prompt") is not None), stop=True)
+        if (snap.id, done) != self._progress_seen:
+            self._progress_seen = (snap.id, done)
+            if done:
+                self.ctx.spawn(self.poller.run_once())
+
+    def stop_job(self) -> bool:
+        """**⏹ Stop** beside the note: the followed job ends after the requests under way."""
+        snap = self._watch.active() if self._watch is not None else None
+        if snap is None:
+            return False
+        self.ctx.jobs.request_stop(snap.id)
+        self._say("Stopping after the pictures under way…")
+        return True
+
+    async def on_job_finished(self, snap: Any) -> None:
+        """A followed job ended: the new pictures (cards and the open viewer), or why they did not change."""
+        result = dict(getattr(snap, "result", None) or {})
+        params = getattr(getattr(snap, "spec", None), "params", None) or {}
         state = str(getattr(getattr(snap, "state", ""), "value", getattr(snap, "state", "")) or "")
-        if result.get("stopped") or state == "CANCELLED":
-            note = f"The fix of {file} was stopped; the picture is unchanged."
-        elif result.get("error") or state == "FAILED":
-            note = f"{file} was not fixed: {result.get('error') or getattr(snap, 'error', '') or 'failed'}"
+        note = ""
+        if "redraw_images" in params:
+            told = result.get("redraw_images") or {}
+            failed = [f"{file} ({error})" for file, error in told.get("failed") or ()]
+            if failed:
+                verb = "fixed" if told.get("fix") else "regenerated"
+                note = f"{told.get('done', 0)} of {told.get('total', 0)} pictures {verb}. Failed: " + ", ".join(failed)
+            else:
+                note = str(told.get("summary") or getattr(snap, "error", "") or "")
+            note += self._left_out if note else ""
+            self._left_out = ""
         else:
-            note = ""
-        self.note.value, self.note.visible = note, bool(note)
-        self.ctx.push(self.note)
+            for key, noun in (("fix_image", "fix"), ("regenerate_image", "regeneration")):
+                if key not in params and key not in result:
+                    continue
+                one = result.get(key) or {}
+                file = str(one.get("file") or (params.get(key) or {}).get("file", "") or "the picture")
+                if one.get("stopped") or state == "CANCELLED":
+                    note = f"The {noun} of {file} was stopped; the picture is unchanged."
+                elif one.get("error") or state == "FAILED":
+                    verb = "fixed" if key == "fix_image" else "regenerated"
+                    note = f"{file} was not {verb}: {one.get('error') or getattr(snap, 'error', '') or 'failed'}"
+        self._say(note)
         await self.load()
 
     async def step_picture_version(self, image: Any, delta: int) -> Any:
@@ -522,6 +826,7 @@ class ImagesGallery:
         viewer = ImageViewer(self.ctx, image, key=self.key, go_to_chapter=self.go_to_chapter if self.open_chapter else None,
                              delete=self.delete_images, export=True, items=self.viewer_items, characters=None,
                              pictures=self.pictures, after_change=self.load,
+                             thumb=lambda item: thumbs.cached(item.path, thumbs.file_stamp(item.path), THUMB_SIZE),
                              use_version=self.use_version if self.versions_of else None,
                              regenerate_image=self.regenerate_image if self._regenerate_image else None,
                              fix_image=self.fix_image if self._fix_image else None,
@@ -551,22 +856,27 @@ class ImagesGallery:
         return ft.Container(content=ft.Column([
             ft.Row([ft.Text("🖼 Gallery", theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600,
                             expand=True),
-                    self.count_text, ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Close", on_click=lambda e: self.close(), size_constraints=HIT_TARGET,
-                                                   key=f"{self.key}-close")],
-                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    self.count_text, self.select_button,
+                    ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Close", on_click=lambda e: self.close(),
+                                  size_constraints=HIT_TARGET, key=f"{self.key}-close")],
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=4),
             ft.Row([self.character_dd, self.chapter_dd], spacing=8),
-            self.hint, self.selection_bar, self.note,
-            self.empty_text, self.grid,
-        ], spacing=6, expand=True), padding=ft.Padding.symmetric(horizontal=12, vertical=8), height=height,
+            self.hint, self.selection_bar, self.note_row,
+            self.empty_text, self.loader, self.grid,
+        ], spacing=4, expand=True), padding=ft.Padding.only(left=12, right=12, bottom=8), height=height,
             key=f"{self.key}-sheet")
 
     def show(self, page: Any = None) -> "ImagesGallery":
         self._page = page or getattr(self.ctx, "page", None)
-        self.sheet = ft.BottomSheet(content=self.build(), scrollable=True, show_drag_handle=True,
+        self.closed = False
+        self.loader.visible, self.grid.visible = True, False
+        self.sheet = ft.BottomSheet(content=self.build(), scrollable=True,
+                                    size_constraints=ft.BoxConstraints(max_width=SHEET_WIDTH),
                                     bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, on_dismiss=self._dismissed)
         if self._page is not None:
             self._page.show_dialog(self.sheet)
-        self.ctx.spawn(self.load())
+        self._adopt_jobs()
+        self.ctx.spawn(self._first_load())
         self.poller.start()
         return self
 
@@ -574,22 +884,31 @@ class ImagesGallery:
         """Swiped down or tapped outside: the sheet is gone, and so is its poll."""
         if e is None or getattr(e, "control", None) is self.sheet:
             self.sheet = None
-            self.poller.stop()
+            self._stop()
 
-    def close(self) -> None:
+    def _stop(self) -> None:
+        self.closed = True
         self.poller.stop()
-        watch, self._fix_watch = self._fix_watch, None
+        watch, self._watch = self._watch, None
         if watch is not None:
             watch.stop()
+        unfollow, self._unfollow = self._unfollow, None
+        if unfollow is not None:
+            unfollow()
+
+    def close(self) -> None:
+        self._stop()
         sheet, self.sheet = self.sheet, None
         if sheet is not None and self._page is not None:
             close_dialog(self._page, sheet)
 
 
-#: the viewer's key hint (desktop ``VIEWER_HINT``; here a pinch zooms too)
-VIEWER_HINT = ("Pinch, the wheel or + / − zoom · drag to pan · double-tap or 0 fits · 1 = 100% · ← / → pictures · "
+#: the viewer's key hint, the zoom label's tooltip (desktop ``VIEWER_HINT``; here a pinch zooms too)
+VIEWER_HINT = ("Pinch, the wheel or + / − zoom · drag to pan · double-tap or 0 fits · 1 = 100%\n← / → pictures · "
                "↑ / ↓ characters · Esc closes")
-VIEWER_AREA = 0.6   # the picture's share of the window height
+#: what the viewer needs beside the picture: its rows above and below, its sides, and the narrowest it gets
+VIEWER_CHROME, VIEWER_SIDE, VIEWER_NARROW = 190, 16, 560
+VIEWER_PROMPT_HEIGHT = 96
 _LEFT, _RIGHT, _UP, _DOWN = ("arrow left", "left"), ("arrow right", "right"), ("arrow up", "up"), ("arrow down", "down")
 _ZOOM_IN_KEYS = ("+", "=", "equal", "plus", "add", "numpad add")
 _ZOOM_OUT_KEYS = ("-", "minus", "subtract", "numpad subtract", "−")
@@ -613,19 +932,23 @@ def _is_chapter_picture(image: Any) -> bool:
     return image is not None and getattr(image, "kind", "image") == "image"
 
 
-def _mtime(path: str) -> float:
+def _read_picture(path: str) -> tuple:
+    """Blocking: ``(bytes or None, (width, height))`` of the picture ((0, 0) when it cannot be read)."""
     try:
-        return os.path.getmtime(path)
-    except (OSError, TypeError):
-        return 0.0
+        data = thumbs.file_bytes(path)
+    except OSError:
+        return None, (0, 0)
+    size = _size_of(data)
+    return (data, size) if all(size) else (None, (0, 0))
 
 
-def _picture_size(path: str) -> tuple:
-    """``(width, height)`` of the picture (0, 0 when it cannot be read)."""
+def _size_of(data: Optional[bytes]) -> tuple:
     try:
+        from io import BytesIO
+
         from safe_image import open_image
 
-        with open_image(path) as picture:
+        with open_image(BytesIO(data)) as picture:
             return tuple(picture.size)
     except Exception:
         return 0, 0
@@ -634,7 +957,8 @@ def _picture_size(path: str) -> tuple:
 class ImageViewer:
     """The picture viewer (desktop ``ImageViewerDialog``): the gallery's pictures and the Characters cards' pictures.
 
-    The picture opens fitted to the sheet; a pinch, the wheel or − Fit 100% + zoom (5 % to 800 %, or 4 steps above
+    The sheet is as large as the picture (within the window) and its prompt is folded away. The picture's file is read
+    in the background (``thumb(image)``: a small copy to show meanwhile, or None). A pinch, the wheel or − Fit 100% + zoom (5 % to 800 %, or 4 steps above
     the fit size), a drag pans, a double tap or 0 fits it again, 1 shows it at its own size. ◀ ▶ (← / →) walk the set
     (``items(image)``: a card's pictures of that character in card order, the gallery's filtered list), ↑ / ↓ the
     characters (``characters()``: the cards' names with pictures; None = no ↑ / ↓), Esc closes. The title is
@@ -655,9 +979,16 @@ class ImageViewer:
                  use_version: Optional[Callable[[Any], Any]] = None,
                  regenerate_image: Optional[Callable[[Any], Any]] = None,
                  step_version: Optional[Callable[[Any, int], Any]] = None,
-                 fix_image: Optional[Callable[[Any], Any]] = None) -> None:
+                 fix_image: Optional[Callable[[Any], Any]] = None,
+                 thumb: Optional[Callable[[Any], Optional[bytes]]] = None) -> None:
         self.ctx = ctx
         self.key = key
+        self._thumb = thumb
+        #: the task reading the shown picture, and the state of the file it shows
+        self.loading: Any = None
+        self._load_serial = 0
+        self._stamp: Any = None
+        self._shown_path = ""
         self._delete = delete
         self._use_version = use_version
         self._regenerate_image = regenerate_image
@@ -679,83 +1010,97 @@ class ImageViewer:
         self.zoom = 1.0          # the InteractiveViewer's scale: 1.0 = fitted
         self._pinch = 1.0
         page = getattr(ctx, "page", None)
-        self.area = (max(240.0, float(getattr(page, "width", 0) or 720) - 48),
-                     max(220.0, float(getattr(page, "height", 0) or 760) * VIEWER_AREA))
+        room = float(getattr(page, "width", 0) or 720)
+        narrow = room < VIEWER_NARROW + 2 * VIEWER_SIDE   # a phone: a pinch zooms, no zoom buttons
+        self.area = (max(240.0, room - 2 * VIEWER_SIDE),
+                     max(220.0, float(getattr(page, "height", 0) or 760) - VIEWER_CHROME - (90 if narrow else 0)))
         muted = ft.Colors.ON_SURFACE_VARIANT
-        self.title = ft.Text("", weight=ft.FontWeight.W_600, expand=True, max_lines=2,
+        style = small_style()
+        self.title = ft.Text("", weight=ft.FontWeight.W_600, expand=True, max_lines=1,
                              overflow=ft.TextOverflow.ELLIPSIS, key=f"{key}-viewer-title")
-        self.prev_button = ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, tooltip="Previous picture (←)",
+        over = {"icon_color": ft.Colors.WHITE, "bgcolor": ft.Colors.with_opacity(0.4, ft.Colors.BLACK)}
+        self.prev_button = ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, tooltip="Previous picture (←)", **over,
                                          size_constraints=HIT_TARGET, key=f"{key}-viewer-prev",
                                          on_click=lambda e: self.step(-1))
-        self.next_button = ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, tooltip="Next picture (→)",
+        self.next_button = ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, tooltip="Next picture (→)", **over,
                                          size_constraints=HIT_TARGET, key=f"{key}-viewer-next",
                                          on_click=lambda e: self.step(1))
-        self.zoom_label = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, color=muted,
+        self.zoom_label = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, color=muted, tooltip=VIEWER_HINT,
                                   key=f"{key}-viewer-zoom")
         core = _core()
-        self.zoom_out_button = ft.TextButton(content="−", tooltip="Zoom out (−)", key=f"{key}-viewer-zoom-out",
+        self.zoom_out_button = ft.TextButton(content="−", style=style, width=32, visible=not narrow,
+                                             tooltip="Zoom out (−)", key=f"{key}-viewer-zoom-out",
                                              on_click=lambda e: self.zoom_by(1 / core.VIEWER_ZOOM_STEP))
-        self.fit_button = ft.TextButton(content="Fit", tooltip="Fit the picture (0 or double-tap)",
+        self.fit_button = ft.TextButton(content="Fit", style=style, width=44, visible=not narrow,
+                                        tooltip="Fit the picture (0 or double-tap)",
                                         key=f"{key}-viewer-fit", on_click=lambda e: self.fit())
-        self.actual_button = ft.TextButton(content="100%", tooltip="The picture at its own size (1)",
+        self.actual_button = ft.TextButton(content="100%", style=style, width=56, visible=not narrow,
+                                           tooltip="The picture at its own size (1)",
                                            key=f"{key}-viewer-actual", on_click=lambda e: self.set_zoom(1.0))
-        self.zoom_in_button = ft.TextButton(content="+", tooltip="Zoom in (+)", key=f"{key}-viewer-zoom-in",
+        self.zoom_in_button = ft.TextButton(content="+", style=style, width=32, visible=not narrow,
+                                            tooltip="Zoom in (+)", key=f"{key}-viewer-zoom-in",
                                             on_click=lambda e: self.zoom_by(core.VIEWER_ZOOM_STEP))
-        self.picture_box = ft.Container(height=self.area[1], alignment=ft.Alignment.CENTER,
-                                        border_radius=tokens.RADII["card"], clip_behavior=ft.ClipBehavior.HARD_EDGE,
-                                        key=f"{key}-viewer-box")
+        self.picture_box = ft.Container(alignment=ft.Alignment.CENTER, border_radius=tokens.RADII["chip"],
+                                        clip_behavior=ft.ClipBehavior.HARD_EDGE, key=f"{key}-viewer-box")
         self.interactive: Optional[ft.InteractiveViewer] = None
-        self.info = ft.Text("", weight=ft.FontWeight.W_600, key=f"{key}-viewer-info")
+        self.picture: Optional[ft.Image] = None
+        self.info = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=muted, expand=True, max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS, key=f"{key}-viewer-info")
         self.prompt = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True, color=muted,
                               key=f"{key}-viewer-prompt")
-        self.hint = ft.Text(VIEWER_HINT, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=muted,
-                            key=f"{key}-viewer-hint")
+        # the prompt is long: folded until asked for, and it scrolls on its own
+        self.prompt_open = False
+        self.prompt_box = ft.Container(content=ft.Column([self.prompt], scroll=ft.ScrollMode.AUTO),
+                                       height=VIEWER_PROMPT_HEIGHT, visible=False, key=f"{key}-viewer-prompt-box")
+        self.prompt_button = ft.TextButton(content="Prompt ▸", style=style, key=f"{key}-viewer-prompt-toggle",
+                                           tooltip="The text the picture was drawn from",
+                                           on_click=lambda e: self.show_prompt(not self.prompt_open))
         # a chapter picture
-        self.chapter_button = ft.TextButton(content="📄 Go to chapter", key=f"{key}-viewer-chapter",
+        self.chapter_button = ft.TextButton(content="📄 Go to chapter", style=style, key=f"{key}-viewer-chapter",
                                             on_click=lambda e: self.go_to_chapter())
-        self.fix_button = ft.TextButton(content=f"🛠 {FIX_LABEL}", tooltip=FIX_TOOLTIP, key=f"{key}-viewer-fix",
+        self.fix_button = ft.TextButton(content=f"🛠 {FIX_LABEL}", tooltip=FIX_TOOLTIP, style=style, key=f"{key}-viewer-fix",
                                         on_click=lambda e: self.fix_image())
-        self.export_video_button = ft.TextButton(content="🎬 Export video", key=f"{key}-viewer-export-video",
+        self.export_video_button = ft.TextButton(content="🎬 Export video", style=style, key=f"{key}-viewer-export-video",
                                                  on_click=lambda e: ctx.spawn(self.export(self.clip)))
-        self.export_gif_button = ft.TextButton(content="🎞 Export GIF", key=f"{key}-viewer-export-gif",
+        self.export_gif_button = ft.TextButton(content="🎞 Export GIF", style=style, key=f"{key}-viewer-export-gif",
                                                on_click=lambda e: ctx.spawn(self.export(self.image.path)))
         self.delete_button = ft.TextButton(content="🗑 Delete", key=f"{key}-viewer-delete",
-                                           style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                                           style=small_style(color=ft.Colors.ERROR),
                                            on_click=lambda e: ctx.spawn(self.delete()))
         # a character picture (reference sheet or your own image)
         self.regenerate_button = ft.TextButton(content=f"🔄 {core.REGENERATE_SHEET_LABEL}",
-                                               key=f"{key}-viewer-regenerate",
+                                               style=style, key=f"{key}-viewer-regenerate",
                                                on_click=lambda e: ctx.spawn(self.sheet_action("regenerate")))
         self.regenerate_from_button = ft.TextButton(content=core.REGENERATE_SHEET_FROM_LABEL,
-                                                    key=f"{key}-viewer-regenerate-from",
+                                                    style=style, key=f"{key}-viewer-regenerate-from",
                                                     on_click=lambda e: ctx.spawn(self.sheet_action("regenerate_from")))
-        self.rename_button = ft.TextButton(content=f"✏ {core.RENAME_SHEET_LABEL}", key=f"{key}-viewer-rename",
+        self.rename_button = ft.TextButton(content=f"✏ {core.RENAME_SHEET_LABEL}", style=style, key=f"{key}-viewer-rename",
                                            tooltip=core.RENAME_PICTURE_TIP,
                                            on_click=lambda e: ctx.spawn(self.sheet_action("rename")))
-        self.move_left_button = ft.TextButton(content=f"◀ {core.MOVE_LEFT_LABEL}", key=f"{key}-viewer-left",
+        self.move_left_button = ft.TextButton(content=f"◀ {core.MOVE_LEFT_LABEL}", style=style, key=f"{key}-viewer-left",
                                               tooltip="Move it left on the card (Alt+←)",
                                               on_click=lambda e: ctx.spawn(self.sheet_action("left")))
-        self.move_right_button = ft.TextButton(content=f"{core.MOVE_RIGHT_LABEL} ▶", key=f"{key}-viewer-right",
+        self.move_right_button = ft.TextButton(content=f"{core.MOVE_RIGHT_LABEL} ▶", style=style, key=f"{key}-viewer-right",
                                                tooltip="Move it right on the card (Alt+→)",
                                                on_click=lambda e: ctx.spawn(self.sheet_action("right")))
         self.delete_sheet_button = ft.TextButton(content=f"🗑 {core.DELETE_SHEET_LABEL}",
                                                  key=f"{key}-viewer-delete-sheet",
-                                                 style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                                                 style=small_style(color=ft.Colors.ERROR),
                                                  tooltip="Delete it (Delete key; ◀ Previous on the card brings it back)",
                                                  on_click=lambda e: ctx.spawn(self.sheet_action("delete")))
         self.regenerate_image_button = ft.TextButton(content=core.REGENERATE_IMAGE_LABEL,
                                                      tooltip=core.REGENERATE_IMAGE_TIP,
-                                                     key=f"{key}-viewer-regenerate-image",
+                                                     style=style, key=f"{key}-viewer-regenerate-image",
                                                      on_click=lambda e: ctx.spawn(self.regenerate_image()))
         # a regenerated chapter picture's versions (the old pictures are kept)
         self.previous_version_button = ft.TextButton(content=core.PREVIOUS_VERSION_LABEL,
-                                                     key=f"{key}-viewer-previous-version",
+                                                     style=style, key=f"{key}-viewer-previous-version",
                                                      on_click=lambda e: ctx.spawn(self.step_picture_version(-1)))
         self.picture_version_text = ft.Text("", weight=ft.FontWeight.W_600, key=f"{key}-viewer-version")
-        self.next_version_button = ft.TextButton(content=core.NEXT_VERSION_LABEL, key=f"{key}-viewer-next-version",
+        self.next_version_button = ft.TextButton(content=core.NEXT_VERSION_LABEL, style=style, key=f"{key}-viewer-next-version",
                                                  on_click=lambda e: ctx.spawn(self.step_picture_version(1)))
         self.version_row = ft.Row([self.previous_version_button, self.picture_version_text, self.next_version_button],
-                                  spacing=4, visible=False, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                  spacing=0, tight=True, visible=False, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                   key=f"{key}-viewer-versions")
         self.chapter_buttons = (self.chapter_button, self.fix_button, self.regenerate_image_button,
                                 self.export_video_button,
@@ -763,21 +1108,33 @@ class ImageViewer:
         self.sheet_buttons = (self.regenerate_button, self.regenerate_from_button, self.rename_button,
                               self.move_left_button, self.move_right_button, self.delete_sheet_button)
         # a picture of one of a character's art versions (View versions): it becomes the character's art
-        self.version_button = ft.FilledTonalButton(content=core.USE_VERSION_LABEL, key=f"{key}-viewer-use-version",
+        self.version_button = ft.FilledTonalButton(content=core.USE_VERSION_LABEL, style=style, key=f"{key}-viewer-use-version",
                                                    visible=False, on_click=lambda e: ctx.spawn(self.use_version()))
-        self.close_button = ft.TextButton(content="Close", key=f"{key}-viewer-close", on_click=lambda e: self.close())
+        self.close_button = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Close (Esc)", size_constraints=HIT_TARGET,
+                                          key=f"{key}-viewer-close", on_click=lambda e: self.close())
+        # the arrows lie on the picture's sides
+        arrow = {"top": 0, "bottom": 0, "width": 48, "alignment": ft.Alignment.CENTER}
+        self.stage = ft.Stack([self.picture_box, ft.Container(content=self.prev_button, left=6, **arrow),
+                               ft.Container(content=self.next_button, right=6, **arrow)],
+                              alignment=ft.Alignment.CENTER)
         self.column = ft.Column([
             # no ``wrap``: an expanding title inside a wrapping row is a Flutter layout error (the whole viewer
             # rendered as a grey box)
-            ft.Row([self.prev_button, self.next_button, self.title, self.zoom_label, self.zoom_out_button,
-                    self.fit_button, self.actual_button, self.zoom_in_button],
-                   spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            self.picture_box, self.info, self.version_row, self.prompt, self.hint,
-            ft.Row([*self.chapter_buttons, *self.sheet_buttons, self.version_button, self.close_button],
-                   alignment=ft.MainAxisAlignment.END, wrap=True, spacing=2, run_spacing=2),
-        ], tight=True, scroll=ft.ScrollMode.AUTO, spacing=8)
-        self.sheet = ft.BottomSheet(content=ft.Container(content=self.column, padding=16),
-                                    show_drag_handle=True, scrollable=True, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            ft.Row([self.title, self.zoom_out_button, self.zoom_label, self.zoom_in_button,
+                    self.fit_button, self.actual_button, self.close_button],
+                   spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self.stage,
+            ft.Row([self.version_row, self.info, self.prompt_button], spacing=8,
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self.prompt_box,
+            ft.Row([*self.chapter_buttons, *self.sheet_buttons, self.version_button],
+                   alignment=ft.MainAxisAlignment.CENTER, wrap=True, spacing=2, run_spacing=0),
+        ], tight=True, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+        self.body = ft.Container(content=self.column, padding=ft.Padding.only(left=VIEWER_SIDE, right=VIEWER_SIDE,
+                                                                              top=4, bottom=12))
+        self.narrowest = min(VIEWER_NARROW, self.area[0])
+        self.sheet = ft.BottomSheet(content=self.body, scrollable=True, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                    size_constraints=ft.BoxConstraints(max_width=max(640.0, room)),
                                     on_dismiss=self._dismissed)
         self.show_image(image, push=False)
 
@@ -828,10 +1185,10 @@ class ImageViewer:
         same_file = (found.path == self.image.path
                      and getattr(found, "picture_version", 0) == getattr(self.image, "picture_version", 0)
                      and getattr(found, "picture_versions", 1) == getattr(self.image, "picture_versions", 1)
-                     and _mtime(found.path) == self._mtime)   # a fixed picture: the same file, new bytes
+                     and thumbs.file_stamp(found.path) == self._stamp)   # a fixed picture: the same file, new bytes
         self.image, self.items = found, items
         if not same_file:
-            self._load_picture()
+            self._load_picture(keep=found.path == self._shown_path)
         self._show_details()
         self._push()
         return True
@@ -864,34 +1221,64 @@ class ImageViewer:
 
     # ---- the picture --------------------------------------------------------------------------------
 
-    def _load_picture(self) -> None:
+    def _load_picture(self, *, keep: bool = False) -> None:
+        """Show the picture: its small copy (``keep``: the picture shown now) until its file is read."""
         image = self.image
-        data = None
-        self._mtime = _mtime(image.path)
-        try:
-            with open(image.path, "rb") as handle:
-                data = handle.read()
-        except OSError:
-            data = None
-        self.size = _picture_size(image.path) if data else (0, 0)
-        width, height = self.size
-        self.fit_scale = min(self.area[0] / width, self.area[1] / height) if width and height else 1.0
-        self.zoom, self._pinch = 1.0, 1.0
+        self._load_serial += 1
+        self._stamp, self._shown_path = thumbs.file_stamp(image.path), image.path
+        if not (keep and self.picture is not None):
+            small = self._thumb(image) if self._thumb is not None and self._stamp else None
+            self._set_picture(small, _size_of(small) if small else (0, 0))
+        self.loading = self.ctx.spawn(self._read_file(image, self._load_serial))
+
+    async def _read_file(self, image: Any, serial: int) -> None:
+        data, size = await self.ctx.io(_read_picture, image.path)
+        if serial != self._load_serial:
+            return   # another picture is shown meanwhile
+        self._set_picture(data, size, final=True)
+        self._push()
+
+    def _set_picture(self, data: Optional[bytes], size: tuple, *, final: bool = False) -> None:
         core = _core()
+        width, height = self.size = size
+        self.fit_scale = min(self.area[0] / width, self.area[1] / height) if width and height else 1.0
         if data:
-            picture = ft.Image(src=data, fit=ft.BoxFit.CONTAIN, key=f"{self.key}-viewer-image")
-            # each picture its own InteractiveViewer: a new one starts fitted
-            self.interactive = ft.InteractiveViewer(
-                content=picture, min_scale=min(1.0, core.VIEWER_MIN_ZOOM / self.fit_scale),
-                max_scale=max(1.0, core.clamp_viewer_zoom(float("inf"), self.fit_scale) / self.fit_scale),
-                pan_enabled=True, scale_enabled=True, expand=True, key=f"{self.key}-viewer-zoomer-{_image_id(image)}",
-                on_interaction_update=self._on_interaction_update, on_interaction_end=self._on_interaction_end)
-            self.picture_box.content = ft.GestureDetector(content=self.interactive, expand=True,
-                                                          on_double_tap=lambda e: self.fit())
+            box = (max(1.0, width * self.fit_scale), max(1.0, height * self.fit_scale))
+            least = min(1.0, core.VIEWER_MIN_ZOOM / self.fit_scale)
+            most = max(1.0, core.clamp_viewer_zoom(float("inf"), self.fit_scale) / self.fit_scale)
+            key = f"{self.key}-viewer-zoomer-{_image_id(self.image)}"
+            if self.interactive is not None and self.interactive.key == key and self.picture is not None:
+                self.picture.src = data   # the same picture, sharper (or redrawn): its zoom stays
+                self.interactive.min_scale, self.interactive.max_scale = least, most
+            else:
+                self.zoom, self._pinch = 1.0, 1.0
+                self.picture = ft.Image(src=data, fit=ft.BoxFit.CONTAIN, gapless_playback=True,
+                                        key=f"{self.key}-viewer-image")
+                # each picture its own InteractiveViewer: a new one starts fitted
+                self.interactive = ft.InteractiveViewer(
+                    content=self.picture, min_scale=least, max_scale=most, pan_enabled=True, scale_enabled=True,
+                    expand=True, key=key, on_interaction_update=self._on_interaction_update,
+                    on_interaction_end=self._on_interaction_end)
+                self.picture_box.content = ft.GestureDetector(content=self.interactive, expand=True,
+                                                              on_double_tap=lambda e: self.fit())
         else:
-            self.interactive = None
-            self.picture_box.content = ft.Text("The image file could not be read.")
+            box = (self.narrowest, min(320.0, self.area[1]))
+            self.zoom, self._pinch = 1.0, 1.0
+            self.interactive = self.picture = None
+            self.picture_box.content = (ft.Text("The image file could not be read.") if final
+                                        else HalgakosLoader(text="Loading the picture…", column=True))
+        self.picture_box.width, self.picture_box.height = box
+        # the sheet is as wide as the picture, with room for the buttons
+        self.stage.width = max(box[0], self.narrowest)
+        self.body.width = self.stage.width + 2 * VIEWER_SIDE
         self._show_zoom()
+
+    def show_prompt(self, value: bool) -> None:
+        """**Prompt ▸**: the text the picture was drawn from, folded by default."""
+        self.prompt_open = bool(value)
+        self.prompt_button.content = "Prompt ▾" if value else "Prompt ▸"
+        self.prompt_box.visible = self.prompt_open and bool(self.prompt.value)
+        self._push(self.prompt_button, self.prompt_box)
 
     def scale(self) -> float:
         """The picture's scale now (1.0 = its own size)."""
@@ -1011,15 +1398,17 @@ class ImageViewer:
             self.prompt.value = ""
         else:
             file = str(getattr(image, "file", "") or "")
-            self.title.value = (f"{file} - " if file else "") + _caption(image) + position
-            details = [_caption(image)]
+            self.title.value = _caption(image) + position
+            details = [file] if file else []
             if getattr(image, "picture_version_text", ""):
                 details.append(image.picture_version_text)
             if getattr(image, "aspect_ratio", ""):
                 details.append(f"Ratio {image.aspect_ratio}")
-            self.info.value = " | ".join(details)
+            self.info.value = " · ".join(details)
             self.prompt.value = str(getattr(image, "prompt", "") or "")
-        self.prompt.visible = bool(self.prompt.value)
+        self.title.tooltip = self.title.value
+        self.prompt_button.visible = bool(self.prompt.value)
+        self.prompt_box.visible = self.prompt_open and bool(self.prompt.value)
         self.prev_button.disabled = self.index <= 0
         self.next_button.disabled = self.index >= count - 1
         self.prev_button.visible = self.next_button.visible = count > 1
@@ -1030,6 +1419,7 @@ class ImageViewer:
         version = _is_version(image)
         if version:
             self.info.value = f"v{image.version + 1}: {image.chapter_title}" + (" (current)" if image.current else "")
+        self.info.tooltip = self.info.value
         # Go to chapter: a chapter picture's; on a reference sheet (from the gallery) it shows why it cannot
         self.chapter_button.visible = self._go_to_chapter is not None and not other
         self.chapter_button.disabled = sheet
@@ -1048,6 +1438,9 @@ class ImageViewer:
                                                         "instead" if gif else _core().REGENERATE_IMAGE_TIP)
         count, at = int(getattr(image, "picture_versions", 1) or 1), int(getattr(image, "picture_version", 0) or 0)
         self.version_row.visible = chapter_picture and count > 1 and self._step_version is not None
+        if self.version_row.visible:   # (the row says it already)
+            self.info.value = " · ".join(part for part in self.info.value.split(" · ")
+                                         if part != image.picture_version_text)
         if self.version_row.visible:
             self.picture_version_text.value = image.picture_version_text
             self.previous_version_button.disabled = at <= 0 or bool(busy)
@@ -1189,7 +1582,7 @@ class PicturePicker:
     """Pick pictures from a list (desktop ``BookImagePicker``): Replace art › From the book's images… / From generated
     images…. A sheet with the gallery's tiles (``paths`` with ``labels``); a tap ticks a picture (one at a time
     unless ``multiple``), **Use** answers the ticked paths, Cancel or a swipe answers []. :meth:`choose` awaits it.
-    ``current``: the picture ticked when it opens (the one in use)."""
+    ``current``: the picture ticked when it opens (the one in use). It opens at once; the thumbnails follow."""
 
     def __init__(self, ctx: Any, paths: Sequence[str], *, title: str, labels: Optional[Sequence[str]] = None,
                  multiple: bool = True, key: str = "ix-pick", current: Optional[str] = None) -> None:
@@ -1200,7 +1593,8 @@ class PicturePicker:
         self.key = key
         self.picked: list = [p for p in self.paths if current and os.path.normcase(os.path.abspath(p))
                              == os.path.normcase(os.path.abspath(str(current)))][:1]
-        self.thumbs: dict = {}
+        self.tiles: list = []
+        self.filler = _ThumbFiller(ctx, lambda: self.tiles, lambda: self.sheet is not None)
         self._answer: Any = None
         self._page: Any = None
         self.title = ft.Text(title, theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600,
@@ -1208,46 +1602,23 @@ class PicturePicker:
         self.hint = ft.Text("Tap a picture to pick it" + (" (several are fine)" if multiple else ""),
                             theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                             key=f"{key}-hint")
-        self.grid = ft.GridView(max_extent=170, child_aspect_ratio=0.78, spacing=8, run_spacing=8, expand=True,
-                                key=f"{key}-grid")
+        self.grid = _grid(f"{key}-grid", on_scroll=self.filler.on_scroll, scroll_interval=150)
         self.use_button = ft.FilledButton(content="Use", key=f"{key}-use", disabled=not self.picked,
                                           on_click=lambda e: self._finish(list(self.picked)))
         self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel", on_click=lambda e: self._finish([]))
         self.sheet: Any = None
 
-    def _read(self) -> dict:
-        ipc = _ipc()
-        return {path: ipc.gallery_thumbnail(path, THUMB_SIZE) for path in self.paths if os.path.isfile(path)}
-
-    def _tile(self, index: int) -> ft.Control:
-        path, picked = self.paths[index], self.paths[index] in self.picked
-        data = self.thumbs.get(path)
-        picture: ft.Control = (ft.Image(src=data, fit=ft.BoxFit.COVER, expand=True, border_radius=tokens.RADII["card"])
-                               if data else ft.Container(content=ft.Icon(ft.Icons.IMAGE), expand=True,
-                                                         alignment=ft.Alignment.CENTER,
-                                                         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
-        mark = ft.Container(content=ft.Icon(ft.Icons.CHECK_CIRCLE if picked else ft.Icons.RADIO_BUTTON_UNCHECKED,
-                                            size=22, color=ft.Colors.PRIMARY if picked else ft.Colors.ON_SURFACE_VARIANT),
-                            alignment=ft.Alignment.TOP_RIGHT, padding=4)
-        return ft.Container(
-            content=ft.Column([ft.Stack([picture, mark], expand=True),
-                               ft.Text(self.labels[index], size=11, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
-                                       tooltip=self.labels[index])], spacing=2),
-            key=f"{self.key}-tile-{index}", padding=4, border_radius=tokens.RADII["card"],
-            bgcolor=ft.Colors.SECONDARY_CONTAINER if picked else ft.Colors.SURFACE_CONTAINER_LOW,
-            border=ft.Border.all(2, ft.Colors.PRIMARY) if picked else None,
-            on_click=lambda e, i=index: self.toggle(i), ink=True)
-
     def render(self) -> None:
-        self.grid.controls = [self._tile(i) for i in range(len(self.paths))]
+        if not self.tiles:
+            self.tiles = [_Tile(path, label, key=f"{self.key}-tile-{i}", on_click=lambda e, i=i: self.toggle(i))
+                          for i, (path, label) in enumerate(zip(self.paths, self.labels))]
+            self.grid.controls = [tile.control for tile in self.tiles]
+        for tile in self.tiles:
+            tile.select(True, tile.path in self.picked)
         self.use_button.disabled = not self.picked
         self.use_button.content = f"Use ({len(self.picked)})" if self.multiple and self.picked else "Use"
-        push = getattr(self.ctx, "push", None)
-        if callable(push) and self.sheet is not None:
-            try:
-                push(self.grid, self.use_button)
-            except Exception:
-                log.debug("the picker could not be redrawn", exc_info=True)
+        if self.sheet is not None:
+            self.ctx.push(self.use_button, *(tile.control for tile in self.tiles))
 
     def toggle(self, index: int) -> list:
         path = self.paths[index]
@@ -1280,17 +1651,20 @@ class PicturePicker:
 
     async def choose(self) -> list:
         """Show the sheet and answer the picked paths ([] = cancelled)."""
-        import asyncio
-
         self._page = getattr(self.ctx, "page", None)
-        self.thumbs = await self.ctx.io(self._read)
-        self._answer = asyncio.get_running_loop().create_future()
-        self.sheet = ft.BottomSheet(content=self.build(), scrollable=True, show_drag_handle=True,
-                                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-                                    on_dismiss=lambda e: self._finish([]) if self.sheet is not None else None)
+        self._answer = answer = asyncio.get_running_loop().create_future()
         self.render()
+        self.sheet = ft.BottomSheet(content=self.build(), scrollable=True,
+                                    size_constraints=ft.BoxConstraints(max_width=SHEET_WIDTH), bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                    on_dismiss=lambda e: self._finish([]) if self.sheet is not None else None)
         if self._page is not None:
             self._page.show_dialog(self.sheet)
+            stamps = await self.ctx.io(lambda: [thumbs.file_stamp(path) for path in self.paths])
+            for tile, stamp in zip(self.tiles, stamps):
+                tile.wanted = stamp
+            self.filler.from_memory()
+            self.ctx.push(*(tile.control for tile in self.tiles if tile.stamp is not None))
+            self.filler.start()
         else:
             self._finish([])
-        return await self._answer if self._answer is not None else []
+        return await answer

@@ -95,7 +95,7 @@ def test_cards_start_folded_and_a_tap_builds_the_open_part_once(tmp_path):
             assert find(row, "ix-ref-narrator-Mira") is not None
             assert "brass lamp" in find(row, "ix-ref-glossary-Mira").value
             # ... and nothing of the open part
-            for key in ("ix-ref-text-Mira", "ix-ref-pictures-Mira", "ix-ref-menu-Mira", "ix-ref-replace-Mira",
+            for key in ("ix-ref-text-Mira", "ix-ref-pictures-Mira", "ix-ref-delete-Mira", "ix-ref-replace-Mira",
                         "ix-ref-img-Mira"):
                 assert find(row, key) is None, key
             # Tomas: no picture yet, a box that says so
@@ -109,10 +109,10 @@ def test_cards_start_folded_and_a_tap_builds_the_open_part_once(tmp_path):
             details = mira.details
             assert details is not None and details.visible
             assert find(row, "ix-ref-text-Mira").value == "Tall, brass lamp, grey cloak."
-            for key in ("ix-ref-replace-Mira", "ix-ref-img-Mira", "ix-ref-menu-Mira"):
+            for key in ("ix-ref-replace-Mira", "ix-ref-img-Mira", "ix-ref-delete-Mira"):
                 assert find(row, key) is not None, key
             assert find(row, "ix-ref-save-Mira") is None   # no Save button: the profile saves itself
-            assert [i.key for i in mira.more_button.items] == ["ix-ref-clear-Mira"]
+            assert mira.delete_button.content == "🗑 Delete" and mira.delete_button.tooltip == ix.DELETE_CHARACTER_TIP
             assert len(find(row, "ix-ref-pictures-Mira").controls) == 1
             # folding hides it; opening again reuses it
             mira.row.on_click(None)
@@ -155,9 +155,8 @@ def test_a_re_render_keeps_the_cards_that_stay_and_which_are_open(tmp_path):
             other = tmp_path / "Other"
             other.mkdir()
             from glossarion_mobile.ui.tools import targets as tg
-            screen.target = tg.ToolTarget(title="Other", folder=str(other), bid="ba9876543210")
-            screen._render_refs()
-            assert screen.cards_open == set() and not mira.open
+            screen.set_target(tg.ToolTarget(title="Other", folder=str(other), bid="ba9876543210"))
+            assert screen.cards_open == set() and screen.cards == {}
         finally:
             screen.dispose()
 
@@ -170,13 +169,14 @@ def test_folded_pictures_load_off_the_ui_thread_and_are_cached_by_size_time_and_
     folder = _book(tmp_path)
     ix = _ix()
     reads: list = []
-    real = ipc.gallery_thumbnail
+    from glossarion_mobile.ui.library import thumbs
+    real = thumbs.file_bytes
 
-    def counted(path, size=256):
-        reads.append((Path(path).name, size))
-        return real(path, size)
+    def counted(path):
+        reads.append((Path(path).name,))
+        return real(path)
 
-    monkeypatch.setattr(ipc, "gallery_thumbnail", counted)
+    monkeypatch.setattr(thumbs, "file_bytes", counted)
 
     async def scenario():
         screen, _ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
@@ -234,17 +234,17 @@ def test_the_open_part_shows_every_picture_and_starts_disabled_during_a_job(tmp_
             job_id = await screen.card_generate("Tomas", "art")
             screen.set_card_open("Tomas", True)
             tomas = _card(screen, "Tomas")
-            assert tomas.replace_button.disabled and tomas.add_button.disabled and tomas.more_button.disabled
+            assert tomas.replace_button.disabled and tomas.add_button.disabled and tomas.delete_button.disabled
             # the profile box is read-only, never disabled: a disabled field hands its focus to another card's
             # field, which scrolls the list to it
             assert tomas.profile.read_only and not tomas.profile.disabled
             assert tomas.priority.disabled and mira.priority.disabled
             assert tomas.status.value == "working…" and tomas.status.visible
-            assert mira.more_button.disabled and not mira.profile.read_only   # Mira is not being worked on
+            assert mira.delete_button.disabled and not mira.profile.read_only   # Mira is not being worked on
             assert tomas.profile_button.disabled and tomas.profile_button.tooltip == "Interactive Images is running"
             jobs.finish(job_id, result={"references": {}})
             await asyncio.sleep(0.2)
-            assert not tomas.more_button.disabled and not tomas.profile.read_only and not tomas.status.visible
+            assert not tomas.delete_button.disabled and not tomas.profile.read_only and not tomas.status.visible
             assert not tomas.priority.disabled
         finally:
             screen.dispose()
@@ -257,10 +257,10 @@ def test_pick_characters_shows_the_gender_and_filters_by_it(tmp_path):
 
     async def scenario():
         screen, ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             editor = screen.open_pick()
+            await screen.pick_task
             assert [box.label for box in editor.boxes.values()] == ["Mira (Female)", "Tomas (Male)", "Hana (Female)"]
             dropdown = editor.group_dropdown
             assert dropdown.key == "ix-pick-group"
@@ -297,10 +297,10 @@ def test_pick_characters_counts_the_entries_without_a_gender_as_unknown(tmp_path
 
     async def scenario():
         screen, ctx, _store, _jobs = _chars()._screen(tmp_path, folder)
-        ctx.show_dialog = lambda dialog: None
         try:
             await screen.load_references()
             editor = screen.open_pick()
+            await screen.pick_task
             assert [box.label for box in editor.boxes.values()] == ["Mira (Female)", "Tomas (Male)", "Greyhaven"]
             assert [o.text for o in editor.group_dropdown.options] == ["All genders (3)", "Female (1)", "Male (1)",
                                                                        "Unknown (1)"]

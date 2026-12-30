@@ -245,8 +245,10 @@ class JobWatch:
             log.debug("reading the job queue failed", exc_info=True)
             return []
         found = []
-        for snap in (getattr(view, "active", None), *tuple(getattr(view, "queue", ()) or ())):
-            if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") not in kinds:
+        for snap in (getattr(view, "active", None), *tuple(getattr(view, "running", ()) or ()),
+                     *tuple(getattr(view, "queue", ()) or ())):
+            if snap is None or getattr(snap, "is_terminal", True) or getattr(snap, "kind", "") not in kinds \
+                    or any(snap.id == other.id for other in found):
                 continue
             if match is not None:
                 try:
