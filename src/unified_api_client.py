@@ -6898,6 +6898,16 @@ class UnifiedClient:
         current = self._thread_key_index()
         return any(i != current for i in self._available_key_indexes())
 
+    def _leaves_refinement_pool(self, error) -> bool:
+        """True when the Refinement pool _send_core put this request on has no key left: the error goes up
+        to _send_core, which moves on to the next eligible keys. Anywhere else the request keeps its own
+        error and backs off."""
+        return (
+            getattr(error, 'error_type', None) == 'no_keys'
+            and getattr(self, '_active_key_pool_scope', None) == 'GlossaryRefinementKey'
+            and bool(getattr(self._get_thread_local_client(), 'can_leave_glossary_refinement_pool', False))
+        )
+
     def _rotate_key_after_server_error(self, tried_keys: set, error_code: Optional[int] = None) -> bool:
         """Multi-key: move this request to a key it has not tried yet, at once and without resting
         the failed key (a server error is no rate limit). ``tried_keys`` holds the keys that
@@ -9291,7 +9301,7 @@ class UnifiedClient:
         _vision_override_lock_acquired = False
         _glossary_override_lock_acquired = False
         def _retry_without_glossary_refinement_pool(reason: str):
-            nonlocal _glossary_refinement_overridden, _dedicated_pool_state
+            nonlocal _glossary_refinement_overridden, _dedicated_pool_state, _serialize_send
             try:
                 print(f"[REFINEMENT KEYS] {reason}; falling back to the next eligible pool")
             except Exception:
@@ -9300,6 +9310,11 @@ class UnifiedClient:
             _dedicated_pool_state = None
             _glossary_refinement_overridden = False
             tls = self._get_thread_local_client()
+            tls.can_leave_glossary_refinement_pool = False
+            if _serialize_send:
+                # The request goes through _send_core again, which takes this (non-reentrant) lock itself
+                _serialize_send = False
+                self._sequential_send_lock.release()
             had_skip_flag = hasattr(tls, 'skip_glossary_refinement_pool_for_request')
             previous_skip = getattr(tls, 'skip_glossary_refinement_pool_for_request', False)
             tls.skip_glossary_refinement_pool_for_request = True
@@ -9892,6 +9907,7 @@ class UnifiedClient:
                                 print("[REFINEMENT KEYS] Enabled, but no available refinement keys; falling back to the next eligible pool")
                             if _dedicated_pool_state:
                                 _glossary_refinement_overridden = True
+                                self._get_thread_local_client().can_leave_glossary_refinement_pool = True
                                 _original_api_key = _dedicated_pool_state['api_key']
                                 _original_model = _dedicated_pool_state['model']
                                 _original_multi_key_mode = _dedicated_pool_state['multi_key_mode']
@@ -10085,6 +10101,8 @@ class UnifiedClient:
                     
                     except UnifiedClientError as e:
                         last_error = e
+                        if e.error_type == "no_keys" and _glossary_refinement_overridden:
+                            return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
                         
                         # Handle rate limit errors with key rotation
                         if e.error_type == "rate_limit" or self._is_rate_limit_error(e):
@@ -10166,6 +10184,8 @@ class UnifiedClient:
                 else:
                     return self._send_image_internal(messages, image_data, temperature, max_tokens, max_completion_tokens, context, retry_reason=None, request_id=request_id)
         finally:
+            if _glossary_refinement_overridden:
+                self._get_thread_local_client().can_leave_glossary_refinement_pool = False
             # Restore original key/model and pool if we overrode them for a dedicated context
             if _glossary_overridden or _glossary_refinement_overridden or _qa_scan_overridden or _inpainter_overridden or _rolling_summary_overridden:
                 if _original_api_key is not None:
@@ -13280,8 +13300,8 @@ class UnifiedClient:
                     if not getattr(e, "sign_in_reported", False):
                         print(f"UnifiedClient error: {e}")
                     raise
-                if e.error_type == "no_keys" and _glossary_refinement_overridden:
-                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                if self._leaves_refinement_pool(e):
+                    raise  # _send_core sends it again with the next eligible keys
                 
                 # For usage-limit messages, show without the "UnifiedClient error:" prefix.
                 # For all other errors (including other AuthGPT errors), keep the prefix.
@@ -13563,12 +13583,8 @@ class UnifiedClient:
                                 print(f"🔄 Server error ({http_status or 'API error'}) - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during server error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Exponential backoff with jitter
@@ -13827,12 +13843,8 @@ class UnifiedClient:
                                 print(f"🔄 Unexpected server error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during unexpected server error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Exponential backoff with jitter
@@ -13862,12 +13874,8 @@ class UnifiedClient:
                                 print(f"🔄 Transient error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during transient error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Use a slightly less aggressive backoff for transient errors
@@ -13908,12 +13916,8 @@ class UnifiedClient:
                             print(f"🔄 Other error - every key failed this request, backing off")
                         except Exception as rotation_error:
                             print(f"❌ Key rotation failed during other error: {rotation_error}")
-                            if (
-                                _glossary_refinement_overridden
-                                and isinstance(rotation_error, UnifiedClientError)
-                                and getattr(rotation_error, "error_type", None) == "no_keys"
-                            ):
-                                return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                            if self._leaves_refinement_pool(rotation_error):
+                                raise  # _send_core sends it again with the next eligible keys
                             # Fall back to normal exponential backoff
                     
                     # For other unexpected errors, try again with a short delay

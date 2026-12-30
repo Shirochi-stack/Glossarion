@@ -254,6 +254,7 @@ jobs:
           tests/test_glossary_placeholder_texts.py \
           tests/test_placeholder_conditions.py \
           tests/test_placeholder_links.py \
+          tests/test_key_rotation_no_keys.py \
           tests/test_refinement_relations_linking.py \
           tests/test_refinement_enhanced_prompts.py \
           tests/test_same_character_links.py \
