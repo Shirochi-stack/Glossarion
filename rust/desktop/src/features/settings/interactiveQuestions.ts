@@ -1,12 +1,37 @@
 /** The questions before Interactive Images' paid work (the texts of interactive_images_core.py, the same in every GUI). */
 export const EXPAND_STYLE_LABEL = "✨ Expand Art style reference";
 export const EXPAND_STYLE_TIP =
-  "Draw one picture with over 8 new characters in the art style of the selected picture and use it as the art style reference";
+  "Draw one picture with over 8 new characters in the art style of the selected picture and add it to your expanded references";
 export const EXPAND_STYLE_TITLE = "Expand Art style reference";
 export const EXPAND_STYLE_QUESTION =
   "Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-  + "This sends 1 image request to your image model. The new picture becomes the art style reference; the current one is kept and can be picked again.";
+  + "This sends 1 image request to your image model. The new picture is added to your expanded references, which take turns as the art style.";
 export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
+
+export const CREATE_SHEET_LABEL = "📋 Create Reference sheet";
+export const CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references";
+export const CREATE_SHEET_TITLE = "Create Reference sheet";
+export const createSheetQuestion = (file: string): string =>
+  `Create a reference sheet of the character in this picture?\n\n${file}\n\n`
+  + "This sends 1 image request to your image model. The sheet is added to your expanded references.";
+export const CREATE_SHEET_WORKING = "📋 Drawing the reference sheet…";
+/** `alone`: it is the only expanded reference, so it is ticked already. */
+export const createSheetDone = (alone: boolean): string =>
+  `The reference sheet is in your expanded references${alone ? ", in rotation." : ". Tick it there to use it in the rotation."}`;
+
+/** 📋 Create reference sheet… of a card's own pictures (its menu, the viewer, after Replace art). */
+export const CARD_SHEET_LABEL = "📋 Create reference sheet…";
+export const CARD_SHEET_TIP = "Draw a reference sheet from this picture; it takes the picture's place (◀ Previous brings it back)";
+export const CARD_SHEET_TITLE = "Create reference sheet";
+export const cardSheetQuestion = (name: string, count: number): string => (count === 1
+  ? `Create a reference sheet from this picture of ${name}?\n\n`
+    + "This sends 1 image request to your image model. The sheet replaces the picture; ◀ Previous brings it back."
+  : `Create a reference sheet from each of these ${count} pictures of ${name}?\n\n`
+    + `This sends ${count} image requests to your image model. The sheets replace the pictures; ◀ Previous brings them back.`);
+export const CARD_SHEET_CROP_TITLE = "Crop the picture";
+export const CARD_SHEET_CROP_HINT = "Crop the picture first, or keep all of it.";
+
+export const EXPAND_STYLE_DONE = "The new picture is in your expanded references, in rotation.";
 
 export const GENERATE_REFERENCES_TITLE = "Generate references";
 export type ReferenceChoice = "profile" | "art" | "both";

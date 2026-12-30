@@ -5,6 +5,7 @@ import { SelectDropdown } from "../../components/controls";
 import type { Api, InteractiveGallery, InteractiveGalleryItem } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 import { HalgakosLoading } from "../progress/UpdateEpubTab";
+import { MENU_ITEM, SAVE_IMAGE_LABEL, savePicture, type SaveResult } from "./InteractivePictureViewer";
 
 /**
  * The Interactive Images gallery (PySide6 InteractiveImagesGalleryDialog): the book's chapter pictures, and under the
@@ -106,7 +107,7 @@ const GalleryTile = memo(function GalleryTile({ item, src, selected, working, ti
   const ratio = tileRatio(item);
   return (
     <div data-testid={`gallery-tile-${item.id}`} data-stamp={item.stamp ?? ""} style={{ flex: `${ratio} 1 ${Math.round(ratio * ROW_HEIGHT)}px` }}
-      onContextMenu={(e) => { if (item.kind !== "sheet") return; e.preventDefault(); onMenu(item, e.clientX, e.clientY); }}>
+      onContextMenu={(e) => { e.preventDefault(); onMenu(item, e.clientX, e.clientY); }}>
       <div className={`relative overflow-hidden rounded-[7px] bg-card ${selected ? "ring-2 ring-accent" : ""}`} style={{ aspectRatio: `${ratio}` }}>
         <img key={src} src={src} alt={item.caption} title={item.caption} loading="lazy" decoding="async"
           className="h-full w-full cursor-pointer object-cover" onClick={() => onOpen(item.id)} />
@@ -176,6 +177,7 @@ export function InteractiveGalleryModal({ api, bookRef, refresh, onItems, onOpen
   const [character, setCharacter] = useState("");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [menu, setMenu] = useState<{ item: InteractiveGalleryItem; x: number; y: number } | null>(null);
+  const [saved, setSaved] = useState<SaveResult>(null);
   const itemsRef = useRef(onItems);
   itemsRef.current = onItems;
   // one reading at a time, the last asked for wins, and an unchanged list changes nothing on screen
@@ -261,9 +263,9 @@ export function InteractiveGalleryModal({ api, bookRef, refresh, onItems, onOpen
   const picked = shown.filter((i) => selected.has(i.id));
   const redraw = redrawable(picked);
   const leftOut = picked.length - redraw.length;
-  const pic = (item: InteractiveGalleryItem) => (item.kind === "version"
-    ? api.interactiveVersionPictureUrl(bookRef, versionsOf || item.characters[0], item.file, item.stamp ?? "", TILE_THUMB)
-    : api.interactivePictureUrl(bookRef, item.file, false, item.stamp ?? "", TILE_THUMB));
+  const pic = (item: InteractiveGalleryItem, thumb = TILE_THUMB) => (item.kind === "version"
+    ? api.interactiveVersionPictureUrl(bookRef, versionsOf || item.characters[0], item.file, item.stamp ?? "", thumb)
+    : api.interactivePictureUrl(bookRef, item.file, false, item.stamp ?? "", thumb));
   const useLabel = gallery?.use_version_label ?? GALLERY_USE_VERSION_LABEL;
   const versionCount = versionsOf && gallery ? (gallery.version_count ?? 1) : 0;
   const latest = useRef({ shown, onOpen, onUseVersion });
@@ -342,6 +344,7 @@ export function InteractiveGalleryModal({ api, bookRef, refresh, onItems, onOpen
         </div>
       )}
       {(error || notice) && <p className="mt-1.5 text-[12px] whitespace-pre-line text-danger" role="alert" data-testid="gallery-notice">{error || notice}</p>}
+      {saved && <p className={`mt-1.5 truncate text-[12px] ${saved.ok ? "text-muted" : "text-danger"}`} title={saved.text} role={saved.ok ? "status" : "alert"} data-testid="gallery-saved">{saved.text}</p>}
       <div className="mt-2.5 min-h-0 flex-1 overflow-y-auto pr-1" data-testid="gallery-tiles">
         {!gallery && !error && <HalgakosLoading text="Loading pictures…" />}
         {gallery && shown.length === 0 && <p className="text-[12.5px] text-muted">No pictures here.</p>}
@@ -360,14 +363,20 @@ export function InteractiveGalleryModal({ api, bookRef, refresh, onItems, onOpen
         <div className="fixed inset-0 z-40" onMouseDown={() => setMenu(null)}>
           <div role="menu" className="absolute w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]"
             style={{ left: menu.x, top: menu.y }} onMouseDown={(e) => e.stopPropagation()}>
-            <button type="button" role="menuitem" className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+            <button type="button" role="menuitem" className={MENU_ITEM}
               onClick={() => { const i = shown.findIndex((s) => s.id === menu.item.id); setMenu(null); onOpen(shown, Math.max(0, i)); }}>
               🔍 Open
             </button>
-            <button type="button" role="menuitem" className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
-              onClick={() => { const it = menu.item; setMenu(null); onRename(it); }}>
-              ✏ Rename sheet…
+            <button type="button" role="menuitem" className={MENU_ITEM}
+              onClick={() => { const it = menu.item; setMenu(null); setSaved(null); void savePicture(api, { src: pic(it, 0) }).then(setSaved); }}>
+              {SAVE_IMAGE_LABEL}
             </button>
+            {menu.item.kind === "sheet" && (
+              <button type="button" role="menuitem" className={MENU_ITEM}
+                onClick={() => { const it = menu.item; setMenu(null); onRename(it); }}>
+                ✏ Rename sheet…
+              </button>
+            )}
           </div>
         </div>
       )}
