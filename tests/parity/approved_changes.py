@@ -9998,6 +9998,26 @@ APPROVED = (
         "source": {"src/async_api_processor.py": _ASYNC_GEMINI_BUDGET},
         "values": {},
     },
+    {
+        "date": "2026-12-31",
+        "what": "Tooltips that name a tag in plain text (<title>, <p>, <li>) are escaped: Qt took them for rich text and "
+                "showed only the part before the tag",
+        "source": {
+            "src/QA_Scanner_GUI.py": [(
+                """            sdlxliff_min_source_paragraph_spinbox.setToolTip(
+                "Skips this SDLXLIFF tag-count check when the source file contains fewer "
+                "non-empty <p> and <li> text-unit tags than this value."
+            )
+""",
+                """            sdlxliff_min_source_paragraph_spinbox.setToolTip(_wrapped_tooltip_html(
+                "Skips this SDLXLIFF tag-count check when the source file contains fewer "
+                "non-empty <p> and <li> text-unit tags than this value."
+            ))
+""",
+            )],
+        },
+        "values": {},
+    },
 )
 
 

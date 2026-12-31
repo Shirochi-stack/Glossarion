@@ -231,16 +231,16 @@ def test_another_format_back_is_re_encoded_so_the_chapter_keeps_its_file_name(bo
 
 def test_reference_list_sends_the_pictures_references_first_and_the_picture_last(book):
     folder = book / core.INTERACTIVE_FOLDER
-    urls = [runner._data_url(str(folder / 'refs' / 'mira.png')), runner._data_url(str(folder / 'refs' / 'style.png')),
+    urls = [runner._data_url(str(folder / 'refs' / 'mira.png')),   # the art-style image stays out beside it
             runner._data_url(str(folder / IMAGE))]                         # the picture as it was before the fix
     painter = Painter()
     text = core.fix_preset_text({}, 'Match the character references')
     result = _fix(book, painter, text)
-    assert result.ok and result.references == 2
+    assert result.ok and result.references == 1
     content = painter.sent[0]['messages'][-1]['content']
     assert content[0] == {'type': 'text', 'text': (
         'Redraw the characters in the last image so they look like their reference images:\n'
-        'Image 1: Mira\nImage 2: ' + core.placeholder_text({}, 'style_reference') + '\n'
+        'Image 1: Mira\n'
         'Keep the scene, pose and composition the same.')}
     assert [part['image_url']['url'] for part in content[1:]] == urls
     # no {reference_list} in the text: no reference goes with it

@@ -322,9 +322,10 @@ input[type="number"] {
   appearance: textfield;
 }
 
+/* the height of a setting with a short line under its label (SettingRow) */
 .row-cv {
   content-visibility: auto;
-  contain-intrinsic-size: auto 60px;
+  contain-intrinsic-size: auto 44px;
 }
 
 .progress-gradient {

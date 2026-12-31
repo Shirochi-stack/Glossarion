@@ -141,12 +141,13 @@ def test_the_page_is_two_columns_settings_left_cards_right_and_remembers_the_wid
     for widget in (editor.types_row, editor.pick_btn, editor.max_chars_spin, editor.sheets_sent_spin, editor.auto_cb,
                    editor.style_ref_combo, editor.style_ref_thumb, editor.style_list):
         assert left.widget().isAncestorOf(widget)
-    for widget in (editor.generate_split, editor.redraw_btn, editor.status, editor.name_edit, editor.add_char_btn,
+    for widget in (editor.generate_split, editor.redraw_btn, editor.status, editor.search_edit, editor.add_char_btn,
                    editor.scroll):
         assert right.isAncestorOf(widget)
     assert not editor.splitter.isAncestorOf(editor.book_combo) and not splitter.isAncestorOf(editor.glossary_label)
     # the cards take the whole height of their column under the toolbar
-    assert editor.scroll.height() > right.height() - editor.generate_split.height() - editor.selection_bar.height() - 40
+    assert editor.scroll.height() > right.height() - editor.generate_split.height() - editor.selection_bar.height() - \
+        editor.add_char_btn.height() - 50
     assert left.width() >= 380 and right.width() > left.width()
     splitter.moveSplitter(520, 1)
     _settle()
@@ -213,5 +214,194 @@ def test_a_card_growing_above_the_view_keeps_the_visible_card_in_place(book):
     assert above.height() > height + 50
     assert _top_in_view(editor, card) == where
     editor._running = None
+    editor.hide()
+    editor.deleteLater()
+
+
+# ---- the character search (owner: "we need a character search bar here") -------------------------------------------
+
+def _visible(editor):
+    return [name for name in editor._card_names if name in editor._cards and not editor._cards[name].isHidden()]
+
+
+def _find(editor, text):
+    editor.search_edit.setText(text)
+    editor._apply_search()   # (the pause after the last key)
+    _settle()
+
+
+def _named(monkeypatch, name, ok=True):
+    from PySide6.QtWidgets import QInputDialog
+    monkeypatch.setattr(QInputDialog, 'getText', staticmethod(lambda *_a, **_k: (name, ok)))
+
+
+def test_the_search_matches_every_word_in_the_shown_and_the_original_name_only():
+    entries = [{'translated_name': 'Tomas Vale', 'raw_name': '\ud1a0\ub9c8\uc2a4', 'description': 'a knight', 'aliases': ['Tom']},
+               {'translated_name': '', 'raw_name': '\ubbf8\ub77c'}]
+    names = ['Tomas Vale', '\ubbf8\ub77c', 'Zed']
+    for query, found in (('vale TOMAS', names[:1]), ('\ub9c8\uc2a4 vale', names[:1]), ('knight', []), ('tomas zed', []),
+                         ('\ubbf8', names[1:2]), ('ZE', names[2:]), ('  ', names)):
+        assert core.characters_matching(entries, names, query) == found, query
+
+
+def test_typing_filters_the_cards_after_a_pause_and_keeps_them_and_their_drafts(book):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    _owner_, editor = _shown_editor(book)
+    everyone, cards = list(editor._card_names), dict(editor._cards)
+    bar = editor.scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    cards['Mira'].set_expanded(True)
+    cards['Mira'].profile.setPlainText('typed, not saved yet')
+    editor.hide()                                                              # the keys need the active window
+    editor.setAttribute(Qt.WA_DontShowOnScreen, False)
+    editor.show()
+    editor.activateWindow()
+    _settle()
+    QTest.keyClick(editor, Qt.Key_F, Qt.ControlModifier)
+    assert editor.window().focusWidget() is editor.search_edit
+    QTest.keyClicks(editor.search_edit, 'DAL')
+    assert _visible(editor) == everyone                                        # still typing
+    QTest.qWait(250)
+    assert _visible(editor) == ['Dalia'] and bar.value() == 0
+    assert editor.search_count.text() == f'1 of {len(everyone)}' and not editor.search_count.isHidden()
+    editor._render()                                                           # a refresh keeps the filter
+    assert _visible(editor) == ['Dalia'] and editor._cards == cards
+    assert cards['Mira'].profile.toPlainText() == 'typed, not saved yet'
+    _find(editor, 'zzz')
+    assert _visible(editor) == [] and editor.empty_label.text() == 'No character matches "zzz"'
+    assert not editor.empty_label.isHidden() and not editor.clear_search_btn.isHidden()
+    assert editor.generate_split.isEnabled() and not editor.select_all_btn.isEnabled()
+    editor.clear_search_btn.click()
+    assert _visible(editor) == everyone and editor.empty_label.isHidden() and editor.clear_search_btn.isHidden()
+    _find(editor, 'mira')
+    QTest.keyClick(editor.search_edit, Qt.Key_Escape)
+    assert editor.search_edit.text() == '' and _visible(editor) == everyone and editor.search_count.isHidden()
+    assert editor._cards == cards and editor.isVisible()
+    editor.hide()
+    editor.deleteLater()
+
+
+def test_the_ticks_survive_the_search_and_select_all_takes_the_shown_ones(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _owner_, editor = _shown_editor(book)
+    editor.card_clicked('Mira', False)
+    editor.card_clicked('Halde', False)
+    _find(editor, 'en')                                                        # Brenna, Fenna
+    assert _visible(editor) == ['Brenna', 'Fenna'] and editor.selection_label.text() == '2 selected (2 hidden)'
+    editor.card_clicked('Brenna', True)                                        # its start is hidden: this card only
+    editor.card_clicked('Fenna', True)                                         # the range of the shown order
+    assert editor.selection_label.text() == '4 selected (2 hidden)' and not editor.select_all_btn.isEnabled()
+    assert editor.selected_names() == ['Mira', 'Brenna', 'Fenna', 'Halde']
+    asked, started = [], []
+    monkeypatch.setattr(ixg, '_ask', lambda _p, _t, text: asked.append(text) or True)
+    monkeypatch.setattr(editor, '_start', lambda names, *_a, **_k: started.append(names) or True)
+    assert editor.regenerate_art_btn.text() == 'Regenerate art (4)'
+    editor.regenerate_art_btn.click()
+    assert 'the 4 selected' in asked[0] and started == [['Mira', 'Brenna', 'Fenna', 'Halde']]
+    editor.select_none_btn.click()
+    assert editor.selection_label.text() == '0 selected' and editor.selected_names() == []
+    editor.select_all_btn.click()
+    editor.clear_search()
+    assert editor.selected_names() == ['Brenna', 'Fenna'] and editor.selection_label.text() == '2 selected'
+    editor.hide()
+    editor.deleteLater()
+
+
+def test_add_character_shows_the_new_card_or_goes_to_the_one_there(book, monkeypatch):
+    _owner_, editor = _shown_editor(book)
+    before = list(editor._card_names)
+    _named(monkeypatch, 'ignored', ok=False)
+    editor.add_char_btn.click()
+    assert editor._card_names == before
+    _find(editor, 'mira')
+    _named(monkeypatch, '  gareth ')                                           # there, hidden by the search
+    editor.add_char_btn.click()
+    _settle()
+    assert editor._card_names == before and editor.search_edit.text() == ''
+    view = editor.scroll.viewport()
+    assert 0 <= _top_in_view(editor, editor._cards['Gareth']) < view.height()
+    _find(editor, 'mira')
+    _named(monkeypatch, 'Zed  Marrow')
+    editor.add_char_btn.click()
+    _settle()
+    assert 'Zed Marrow' in core.load_references(str(book))['characters'] and _visible(editor) == before + ['Zed Marrow']
+    assert 0 <= _top_in_view(editor, editor._cards['Zed Marrow']) < view.height()
+    editor.hide()
+    editor.deleteLater()
+
+
+def test_the_searched_cards_are_made_first_and_the_search_stays_lazy(book, monkeypatch):
+    """500 characters in the settings window (cards made a few at a time): a search shows its card at once."""
+    from PySide6.QtTest import QTest
+    import interactive_images_gui as ixg
+
+    refs = core.load_references(str(book))
+    core.add_reference_names(refs, [f'Person {i:03d}' for i in range(500)])
+    core.save_references(str(book), refs)
+    owner, _first = _editor(book)
+    editor = ixg.ReferencesEditor(owner, output_dir=str(book), defer_load=True)
+    editor.setAttribute(ixg.Qt.WA_DontShowOnScreen, True)
+    editor.resize(1100, 800)
+    editor.show()
+    for _ in range(500):
+        QTest.qWait(10)
+        if editor._cards:
+            break
+    editor._cards_timer.stop()
+    assert 0 < len(editor._cards) < 400
+    editor.search_edit.setText('499')
+    editor._apply_search()
+    editor._cards_timer.stop()
+    assert editor._cards_todo[0] == 'Person 499' and editor.empty_label.text() == 'Loading characters… (0 of 1)'
+    editor._continue_cards()
+    editor._cards_timer.stop()
+    assert _visible(editor) == ['Person 499'] and editor.empty_label.isHidden()
+    assert len(editor._cards) < 450
+    editor.clear_search()
+    editor.go_to_card('Person 480')
+    editor._cards_timer.stop()
+    assert 'Person 480' in editor._cards and not editor._cards['Person 480'].isHidden()
+    editor.hide()
+    editor.deleteLater()
+
+
+@pytest.mark.parametrize('typed, card', [
+    ('Hana', 'Hana'),               # also an alias of Tomas: the shown name comes first
+    ('\ud1a0\ub9c8\uc2a4', 'Tomas'), ('tom', 'Tomas'), ('HANNIE', 'Hana')])
+def test_add_character_goes_to_the_character_of_an_original_name_or_alias_in_any_case(book, monkeypatch, typed, card):
+    _owner_, editor = _shown_editor(book)
+    for entry in editor._entries:
+        entry['aliases'] = {'Tomas': ['Tom', 'Hana'], 'Hana': ['Hannie']}.get(entry['translated_name'], [])
+    before, went = list(editor._card_names), []
+    monkeypatch.setattr(editor, 'go_to_card', went.append)
+    _named(monkeypatch, typed)
+    editor.add_char_btn.click()
+    assert went == [card] and editor._card_names == before
+    assert typed not in core.load_references(str(book))['characters'] or typed == card
+    editor.hide()
+    editor.deleteLater()
+
+
+def test_the_page_shows_what_another_job_drew_and_never_saves_over_it(book):
+    """Progress Manager > Generate references with the Characters page open: its old copy is not saved again."""
+    from types import SimpleNamespace
+    import interactive_images_gui as ixg
+
+    owner, editor = _shown_editor(book)
+    owner._interactive_images_run = {'thread': SimpleNamespace(is_alive=lambda: True), 'kind': 'references'}
+    ixg.notify_run_state(owner)
+    refs = core.load_references(str(book))
+    drawn = core.add_generated_image(str(book), refs, 'Hana', _png(), 'png')
+    refs[core.STYLE_TURN_KEY] = 5
+    core.save_references(str(book), refs)
+    owner._interactive_images_run['done'] = True
+    ixg.notify_run_state(owner)
+    editor.set_priority('Mira', 3)
+    refs = core.load_references(str(book))
+    assert refs['characters']['Hana'] == [drawn] and refs[core.STYLE_TURN_KEY] == 5
+    assert core.character_priority(refs, 'Mira') == 3
     editor.hide()
     editor.deleteLater()

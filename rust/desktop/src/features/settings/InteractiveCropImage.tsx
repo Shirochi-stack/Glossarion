@@ -4,7 +4,8 @@ import type { CropBox } from "../../lib/api";
 
 /**
  * **✂ Crop…** of the Art style reference: the picture with a selection to drag (its corners, its sides, or the whole of
- * it). Only the selected part is sent as the art style; the picture file is not changed.
+ * it). Only the selected part is sent as the art style; the picture file is not changed. Create reference sheet asks with
+ * the same window which part of the picture to send.
  */
 
 export const CROP_LABEL = "✂ Crop…";
@@ -41,13 +42,16 @@ const HANDLES: Array<[string, string]> = [
 const BTN =
   "rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
 
-export function CropImageModal({ src, name, width = 0, height = 0, box, onSave, onClose }: {
+export function CropImageModal({ src, name, width = 0, height = 0, box, label = "Crop the art style picture", hint = "", saveLabel = "💾 Save", onSave, onClose }: {
   src: string;
   name: string;
   width?: number;
   height?: number;
   /** The stored crop (null = the whole picture). */
   box: CropBox | null;
+  label?: string;
+  hint?: string;
+  saveLabel?: string;
   /** Store the selection (null = the whole picture); resolves to an error message ('' = stored). */
   onSave: (box: CropBox | null) => Promise<string>;
   onClose: () => void;
@@ -58,7 +62,6 @@ export function CropImageModal({ src, name, width = 0, height = 0, box, onSave, 
   const [saving, setSaving] = useState(false);
   const frame = useRef<HTMLDivElement>(null);
   const drag = useRef<{ handle: string; x: number; y: number; from: CropBox } | null>(null);
-  const label = "Crop the art style picture";
   useEscape(label, onClose);
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -101,6 +104,7 @@ export function CropImageModal({ src, name, width = 0, height = 0, box, onSave, 
         <h3 className="text-[14px] font-semibold tracking-[-0.015em] whitespace-nowrap text-fg">{label}</h3>
         <span className="w-0 flex-1 truncate text-[12px] text-muted" title={name}>{name}</span>
       </div>
+      {hint && <p className="mt-1 text-[12px] text-muted">{hint}</p>}
       <div className="mt-3 flex min-w-[380px] justify-center p-1.5">
         <div ref={frame} className="relative touch-none select-none overflow-visible" data-testid="crop-frame"
           style={{ aspectRatio: `${ratio}`, width: `min(820px, 86vw, ${(ratio * 70).toFixed(2)}vh)` }}>
@@ -128,7 +132,7 @@ export function CropImageModal({ src, name, width = 0, height = 0, box, onSave, 
         <button type="button" className={BTN} onClick={onClose}>Cancel</button>
         <button type="button" disabled={saving} onClick={() => void save()}
           className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40">
-          💾 Save
+          {saveLabel}
         </button>
       </div>
     </Modal>

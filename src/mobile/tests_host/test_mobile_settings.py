@@ -725,6 +725,7 @@ def test_model_summaries_masks_and_windows():
         "Files shorter than this are flagged.\n0 disables & skips.")
     assert model.help_line(_spec("qa_scanner_settings.min_file_length")) == "Files shorter than this are flagged."
     assert model.plain_text("a < b and c > d") == "a < b and c > d"
+    assert model.plain_text("the <title> tag, headings (<h1>-<h6>)") == "the <title> tag, headings (<h1>-<h6>)"
     assert model.plain_text("<ul><li>One</li><li>Two</li></ul>") == "• One\n• Two"
     assert model.group_title("main.model", "main") == "Models & keys"
     assert model.group_title("other.context", "other_settings") == "Translation"

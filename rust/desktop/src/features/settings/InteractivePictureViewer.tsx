@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { Modal } from "../../components/Modal";
+import type { Api } from "../../lib/api";
+import { isTauri, pickSavePath } from "../../lib/platform";
 
 /**
  * The Interactive Images picture viewer (PySide6 ImageViewerDialog): one viewer for a card's pictures and the
  * gallery's "Open full size". It opens fitted to the window; Ctrl+wheel or + / − zoom (the wheel alone zooms
  * while the picture fits; zoomed, it scrolls), drag pans, 0 or a double-click fits, 1 shows 100 %. ← / → go
  * through the set, ↑ / ↓ to the previous / next character (from a card), Esc closes; every new picture starts
- * fitted. The window takes the picture's shape, up to the size of the screen.
+ * fitted. The window takes the picture's shape, up to the size of the screen. 💾 Save image… (Ctrl+S) copies the
+ * picture's file to a place of your choice.
  */
 
 /** The ⓘ tooltip (PySide6 VIEWER_HINT, verbatim). */
 export const VIEWER_HINT =
   "Ctrl+wheel or + / − zoom (the wheel alone zooms while the picture fits) · drag to pan · 0 or double-click fits · " +
-  "1 = 100% · ← / → pictures · ↑ / ↓ characters · Esc closes";
+  "1 = 100% · ← / → pictures · ↑ / ↓ characters · Ctrl+S saves · Esc closes";
 /** One zoom step (PySide6: 1.25x). */
 export const ZOOM_STEP = 1.25;
 const MIN_ZOOM = 0.05;
@@ -42,6 +45,38 @@ export interface ViewerItem {
   width?: number;
   height?: number;
   thumb?: string;
+  /** The file's own name, when `src` does not hold it (`rel`). */
+  file?: string;
+}
+
+export const SAVE_IMAGE_LABEL = "💾 Save image…";
+export const SAVE_IMAGE_TIP = "Save a copy of this picture's file (Ctrl+S)";
+/** How a save ended; null = cancelled. */
+export type SaveResult = { ok: boolean; text: string } | null;
+
+/** 💾 Save image…: the original file behind `src` (whole, not its crop or its reduced copy), its bytes unchanged. */
+export async function savePicture(api: Api, { src, file }: Pick<ViewerItem, "src" | "file">): Promise<SaveResult> {
+  try {
+    const url = new URL(src);
+    const name = file || (url.searchParams.get("rel") ?? "").split("/").pop() || "picture.png";
+    if (isTauri()) {
+      const target = await pickSavePath({ title: "Save image", defaultPath: name, filters: [{ name: "Image", extensions: [name.split(".").pop() ?? "png"] }] });
+      if (!target) return null;
+      return { ok: true, text: `Saved as ${(await api.interactiveSavePicture(src, target)).path}` };
+    }
+    // a browser tab: its own download
+    for (const reduced of ["thumb", "crop"]) url.searchParams.delete(reduced);
+    const answer = await fetch(url);
+    if (!answer.ok) throw new Error("No such picture");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await answer.blob());
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    return { ok: true, text: `Saved as ${name}` };
+  } catch (e) {
+    return { ok: false, text: `The picture was not saved: ${e instanceof Error ? e.message : String(e)}` };
+  }
 }
 
 /** A viewer button (or a card picture menu item); `items` makes it a submenu (Regenerate sheet from…). */
@@ -56,8 +91,15 @@ export interface PictureAction {
   text?: boolean;
 }
 
+/** An action that cannot be used: greyed text and icon, no hover highlight. */
+const OFF = "enabled:hover:bg-card-hover disabled:cursor-default disabled:text-muted disabled:opacity-40 disabled:grayscale";
 const BTN =
-  "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2 py-1 text-[11.5px] font-medium whitespace-nowrap text-fg hover:bg-card-hover disabled:opacity-40";
+  `flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2 py-1 text-[11.5px] font-medium whitespace-nowrap text-fg ${OFF}`;
+/** An entry of a picture's or a card's menu. */
+export const MENU_ITEM = `block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg ${OFF}`;
+/** An action's own classes: Delete in red, ◀ / ▶ as text (greyed like the words when off). */
+export const actionClass = (a: PictureAction): string =>
+  `${a.danger ? " enabled:text-danger" : ""}${/[◀▶]/.test(a.label) ? " [font-variant-emoji:text]" : ""}`;
 /** The window around the picture: its padding, border and gaps, and across also ◀ / ▶. */
 const CHROME_W = 88;
 const CHROME_H = 40;
@@ -77,7 +119,7 @@ function SubmenuButton({ action }: { action: PictureAction }) {
         <div role="menu" className="absolute bottom-full left-0 z-30 mb-1 min-w-48 rounded-[10px] border border-[var(--hairline-strong)] bg-popover p-1.5 shadow-[var(--shadow)]">
           {(action.items ?? []).map((item) => (
             <button key={item.label} type="button" role="menuitem"
-              className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-card-hover"
+              className={MENU_ITEM}
               onClick={() => { setOpen(false); item.onClick(); }}>
               {item.label}
             </button>
@@ -88,7 +130,7 @@ function SubmenuButton({ action }: { action: PictureAction }) {
   );
 }
 
-export function PictureViewer({ items, index, onIndex, onGroup, actions = [], onKey, paused = false, status = "", onClose }: {
+export function PictureViewer({ items, index, onIndex, onGroup, actions = [], onKey, onSave, paused = false, status = "", onClose }: {
   items: ViewerItem[];
   index: number;
   onIndex: (index: number) => void;
@@ -98,6 +140,8 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
   actions?: PictureAction[];
   /** A key of the current picture's own (Alt+← / Alt+→, Delete); true = handled. */
   onKey?: (e: KeyboardEvent) => boolean;
+  /** 💾 Save image… / Ctrl+S on the current picture ([savePicture]). */
+  onSave: (item: ViewerItem) => Promise<SaveResult>;
   /** A dialog is open over the viewer: its keys are left alone. */
   paused?: boolean;
   /** What the current picture's job is doing (🔄 Regenerate image: "Drawing this picture again…"). */
@@ -112,7 +156,9 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
   const [room, setRoom] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   // null = fitted (a new picture starts fitted)
   const [zoom, setZoom] = useState<number | null>(null);
-  useEffect(() => { setZoom(null); setNatural(null); }, [item?.id, item?.src]);
+  const [saved, setSaved] = useState<SaveResult>(null);
+  useEffect(() => { setZoom(null); setNatural(null); setSaved(null); }, [item?.id, item?.src]);
+  const save = () => { setSaved(null); if (item) void onSave(item).then(setSaved); };
   useLayoutEffect(() => {
     const el = box.current;
     const panel = el?.closest<HTMLElement>(".modal-panel");
@@ -142,8 +188,8 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
   }, [index, items.length, onIndex]);
 
   // the keys (a dialog over the viewer, or a box being typed in, keeps its own)
-  const latest = useRef({ go, zoomBy, onGroup, onKey, onClose, paused });
-  latest.current = { go, zoomBy, onGroup, onKey, onClose, paused };
+  const latest = useRef({ go, zoomBy, onGroup, onKey, onClose, paused, save });
+  latest.current = { go, zoomBy, onGroup, onKey, onClose, paused, save };
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const l = latest.current;
@@ -151,6 +197,11 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
       if (e.key === "Escape") { e.preventDefault(); l.onClose(); return; }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (!e.repeat) l.save();
+        return;
+      }
       if (l.onKey?.(e)) { e.preventDefault(); return; }
       if (e.altKey || e.metaKey) return;
       const keys: Record<string, () => void> = {
@@ -249,11 +300,18 @@ export function PictureViewer({ items, index, onIndex, onGroup, actions = [], on
           : a.items
           ? <SubmenuButton key={a.label} action={a} />
           : (
-            <button key={a.label} type="button" className={`${BTN}${a.danger ? " text-danger" : ""}${/[◀▶]/.test(a.label) ? " [font-variant-emoji:text]" : ""}`} disabled={a.disabled} title={a.title}
+            <button key={a.label} type="button" className={`${BTN}${actionClass(a)}`} disabled={a.disabled} title={a.title}
               onClick={a.onClick}>
               {a.label}
             </button>
           ))}
+        <button type="button" className={BTN} title={SAVE_IMAGE_TIP} onClick={save}>{SAVE_IMAGE_LABEL}</button>
+        {saved && (
+          <span className={`ml-1 max-w-72 truncate text-[11.5px] ${saved.ok ? "text-muted" : "text-danger"}`} title={saved.text}
+            role={saved.ok ? "status" : "alert"} data-testid="viewer-saved">
+            {saved.text}
+          </span>
+        )}
         {status && (
           <span className="ml-1 flex items-center gap-1.5 text-[11.5px] font-medium whitespace-nowrap text-accent" role="status" data-testid="viewer-status">
             <span className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden />

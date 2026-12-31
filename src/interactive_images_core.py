@@ -542,7 +542,7 @@ def character_names(entries, refs=None):
 
 
 def hand_added_names(refs, entries):
-    """The characters of ``refs['characters']`` (typed with "+ Character", or given images) that the glossary does
+    """The characters of ``refs['characters']`` (typed with "+ Add character…", or given images) that the glossary does
     not have under any spelling (translated name, raw name, alias), in the order ``refs`` lists them."""
     out, seen = [], set()
     for name in (refs or {}).get('characters') or ():
@@ -1090,6 +1090,8 @@ def load_references(output_dir):
         refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
     if isinstance(data.get(STYLE_GENERATED_KEY), str) and data[STYLE_GENERATED_KEY]:
         refs[STYLE_GENERATED_KEY] = data[STYLE_GENERATED_KEY]   # the "Generated image" picture (absent = the first)
+    if (_int(data.get(STYLE_TURN_KEY)) or 0) > 0:
+        refs[STYLE_TURN_KEY] = _int(data[STYLE_TURN_KEY])   # whose turn it is of the expanded references
     if isinstance(data.get(NARRATOR_KEY), str) and data[NARRATOR_KEY].strip():
         refs[NARRATOR_KEY] = data[NARRATOR_KEY].strip()   # the character who tells the story ("I")
     if isinstance(data.get(PICKED_KEY), list):
@@ -1390,6 +1392,8 @@ def set_book_style_image(output_dir, refs, path):
 
 #: references.json: the picture the "Generated image" art style uses (relative to the output folder)
 STYLE_GENERATED_KEY = 'style_generated'
+#: references.json: how many turns of the expanded references were given out (:func:`take_style_references`)
+STYLE_TURN_KEY = 'style_turn'
 
 
 def generated_style_images(output_dir, refs=None):
@@ -2077,6 +2081,15 @@ ART_STEP_DELETE = "Delete sheet"
 ART_STEP_REORDER = "Reorder pictures"
 ART_STEP_RENAME = "Rename sheet"
 ART_STEP_ADD_OWN = "Add own image"
+ART_STEP_CREATE_SHEET = "Create reference sheet"
+#: **Create reference sheet…** on a character's own picture (its menu, the viewer, and after Replace art)
+PICTURE_SHEET_LABEL = "📋 Create reference sheet…"
+PICTURE_SHEET_TIP = "Draw a reference sheet from this picture; it takes the picture's place (◀ Previous brings it back)"
+PICTURE_SHEET_TITLE = "Create reference sheet"
+#: the crop dialog's hint after the question was answered with Yes
+PICTURE_SHEET_CROP_HINT = "Crop the picture first, or keep all of it."
+#: the picture name of a sheet made this way
+PICTURE_SHEET_NAME = "Reference sheet"
 #: the longest picture name kept
 MAX_PICTURE_NAME = 120
 
@@ -2153,6 +2166,44 @@ def replace_picture(refs, name, old, new):
     names = refs.get(PICTURE_NAMES_KEY) or {}
     if old in names:
         names[new] = names.pop(old)
+
+
+def place_picture_sheets(output_dir, refs, name, sheets, now=None):
+    """**Create reference sheet** on pictures of ``name``: each drawn sheet (``sheets``: ``[(picture, data, ext)]``)
+    takes its picture's place on the card, all of them as one art version (◀ Previous brings the pictures back). A
+    sheet is the character's own picture, not one Glossarion redraws, and is named :data:`PICTURE_SHEET_NAME`. A
+    picture that is no longer on the card (removed, or another version was picked): its sheet is filed as a version at
+    the end, not the current one. Returns ``[(sheet's relative path, took the picture's place)]`` in order (``refs``
+    mutated; the caller saves)."""
+    key = _char_key(refs, name)
+    placed = {}
+
+    def place():
+        for rel, data, ext in sheets:
+            paths = (refs.get('characters') or {}).get(key) or []
+            if rel not in paths or rel in placed:
+                continue
+            shown = [p for p, _drawn in character_pictures(refs, key)]
+            index = paths.index(rel)
+            new = add_reference_image(output_dir, refs, None, key, data=data, ext='.' + str(ext).lstrip('.'))
+            paths.insert(index, paths.pop())
+            retire_picture(output_dir, refs, rel, key)
+            set_picture_order(refs, key, [new if p == rel else p for p in shown])
+            rename_picture(refs, new, PICTURE_SHEET_NAME)
+            placed[rel] = new
+    art_change(output_dir, refs, key, ART_STEP_CREATE_SHEET, place, now)
+    apart = {'characters': {}}
+    out = []
+    for rel, data, ext in sheets:
+        if rel in placed:
+            out.append((placed[rel], True))
+            continue
+        new = add_reference_image(output_dir, apart, None, key, data=data, ext='.' + str(ext).lstrip('.'))
+        rename_picture(apart, new, PICTURE_SHEET_NAME)
+        out.append((new, False))
+    if apart['characters']:
+        add_art_version(output_dir, refs, key, art_state(apart, key), ART_STEP_CREATE_SHEET, now)
+    return out
 
 
 def can_move_picture(refs, name, rel, delta):
@@ -2726,6 +2777,40 @@ def picture_state(refs, name, rel, busy=''):
             'label': picture_display_label(refs, rel), 'name': picture_name(refs, rel), 'busy': busy or ''}
 
 
+def picture_sheet_tooltip(state):
+    """The **Create reference sheet…** tooltip of a :func:`picture_state` (offered for your own pictures: not
+    ``state['drawn']``; off while ``state['busy']``)."""
+    return state['busy'] or PICTURE_SHEET_TIP
+
+
+def picture_sheet_question(name, count=1):
+    """The question before ``count`` of ``name``'s pictures become reference sheets (:data:`PICTURE_SHEET_TITLE`)."""
+    if count == 1:
+        return (f"Create a reference sheet from this picture of {name}?\n\nThis sends 1 image request to your image "
+                f"model. The sheet replaces the picture; {PREVIOUS_VERSION_LABEL} brings it back.")
+    return (f"Create a reference sheet from each of these {count} pictures of {name}?\n\nThis sends {count} image "
+            f"requests to your image model. The sheets replace the pictures; {PREVIOUS_VERSION_LABEL} brings them back.")
+
+
+def picture_sheet_note(images, failed=0, stopped=False, error='', as_version=0):
+    """The status line after the job (``interactive_images_runner.create_picture_sheets``; the numbers of its result,
+    ``error``: why nothing was drawn or the first failure)."""
+    parts = []
+    if images - as_version > 0:
+        parts.append(f"✅ {images - as_version} reference sheet(s) created; {PREVIOUS_VERSION_LABEL} brings the "
+                     "old art back.")
+    if as_version:
+        parts.append(f"{as_version} reference sheet(s) kept as another version: the picture is no longer on the card.")
+    if failed or (error and not stopped):
+        reason = f": {error.rstrip('.')}" if error else ''
+        parts.append(f"{failed} reference sheets were not created{reason}. Their pictures are unchanged." if failed > 1
+                     else f"The reference sheet was not created{reason}. The picture is unchanged.")
+    elif stopped:
+        parts.append("Stopped; the pictures without a sheet are unchanged." if images else
+                     "Stopped; the picture is unchanged.")
+    return ' '.join(parts)
+
+
 def picture_noun(state):
     """"sheet" for a drawn picture, "image" for your own (the menu texts: Rename sheet… / Rename image…)."""
     return "sheet" if state.get('drawn') else "image"
@@ -2761,8 +2846,9 @@ def clamp_viewer_zoom(scale, fit_scale):
 def select_references(refs, scene_characters, max_refs, sheets_sent=None, extra=()):
     """``[(name, relative path)]`` for one image: the first image of each scene character (plan order), then
     each one's second image, and so on up to ``max_refs``; then the ``extra`` pictures (``[(name, path)]``: the
-    gallery pictures of objects, :func:`gallery_picture`) in the slots left; the remaining slots take the style
-    references in order (name ``None``).
+    gallery pictures of objects, :func:`gallery_picture`) in the slots left; without any character picture the
+    remaining slots take the style references in order (name ``None``). A character's picture shows the art style
+    already, and a style picture beside it could give the scene one of its own characters twice or not at all.
 
     A character's images are in its card's order (:func:`character_pictures`: the order you set, else your own
     images then the reference sheets Glossarion drew in their plan order), with at most ``sheets_sent`` of the drawn
@@ -2797,12 +2883,13 @@ def select_references(refs, scene_characters, max_refs, sheets_sent=None, extra=
             if depth < len(paths) and len(picked) < max_refs:
                 picked.append(paths[depth])
         depth += 1
+    styles = () if picked else (refs or {}).get('style') or ()
     for name, path in extra or ():
         if len(picked) >= max_refs:
             break
         if path not in [rel for _n, rel in picked]:
             picked.append((name, path))
-    for path in (refs or {}).get('style') or ():
+    for path in styles:
         if len(picked) >= max_refs:
             break
         picked.append((None, path))
@@ -2896,10 +2983,19 @@ STYLE_REFERENCE_BOOK = 'book'
 #: one of the pictures Interactive Images made for the book (the Gallery's; the first unless one was picked:
 #: :func:`generated_style_image`)
 STYLE_REFERENCE_GENERATED = 'generated'
-#: the picture **Expand Art style reference** drew (:data:`STYLE_REFERENCE_EXPANDED_PATH_KEY`; the dropdown lists it
-#: once there is one)
+#: the pictures of the **Expanded references** gallery (:data:`STYLE_REFERENCE_EXPANDED_KEY`): the ticked ones take
+#: turns, one per character (the dropdown lists the choice once there is a picture)
 STYLE_REFERENCE_EXPANDED = 'expanded'
+#: the gallery's pictures, ``[{'path', 'on' (in rotation), 'kind'}]``, newest last (:func:`expanded_references`)
+STYLE_REFERENCE_EXPANDED_KEY = 'interactive_images_style_reference_expanded'
+#: the one picture of versions without the gallery: the list when there is none, and kept as its first in rotation
 STYLE_REFERENCE_EXPANDED_PATH_KEY = 'interactive_images_style_reference_expanded_path'
+#: where a gallery picture comes from -> its label: Expand Art style reference, Create Reference sheet, your own file
+EXPANDED_KIND = 'expanded'
+EXPANDED_KIND_SHEET = 'sheet'
+EXPANDED_KIND_OWN = 'own'
+EXPANDED_KIND_LABELS = {EXPANDED_KIND: 'Expanded', EXPANDED_KIND_SHEET: 'Reference sheet',
+                        EXPANDED_KIND_OWN: 'Your picture'}
 STYLE_REFERENCE_DEFAULT = 'halgakos_human'
 #: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
 #: ``[data].files`` ship it)
@@ -2951,19 +3047,30 @@ def builtin_style_reference_path(value):
 
 
 def style_reference_options(config):
-    """The dropdown's ``(stored value, label)`` rows for ``config``: Expanded reference only once one was drawn."""
-    expanded = str((config or {}).get(STYLE_REFERENCE_EXPANDED_PATH_KEY) or '').strip()
+    """The dropdown's ``(stored value, label)`` rows for ``config``: Expanded reference only once there is one."""
+    expanded = expanded_references(config)
     return tuple(row for row in STYLE_REFERENCE_OPTIONS if row[0] != STYLE_REFERENCE_EXPANDED or expanded)
 
 
 #: the Yes / No questions of the buttons that send requests (all three apps)
 EXPAND_STYLE_LABEL = "✨ Expand Art style reference"
-EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and use it as "
-                    "the art style reference")
+EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and add it "
+                    "to your expanded references")
 EXPAND_STYLE_TITLE = "Expand Art style reference"
 EXPAND_STYLE_QUESTION = ("Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-                         "This sends 1 image request to your image model. The new picture becomes the art style "
-                         "reference; the current one is kept and can be picked again.")
+                         "This sends 1 image request to your image model. The new picture is added to your "
+                         "expanded references, which take turns as the art style.")
+CREATE_SHEET_LABEL = "📋 Create Reference sheet"
+CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references"
+CREATE_SHEET_TITLE = "Create Reference sheet"
+CREATE_SHEET_DRAWING = "📋 Drawing the reference sheet…"
+#: the Expanded references gallery
+EXPANDED_GALLERY_TITLE = "Expanded references"
+EXPANDED_GALLERY_LABEL = "🖼 Expanded references…"
+EXPANDED_GALLERY_HINT = ("The ticked pictures take turns, one per character, so the drawings do not copy a single "
+                         "character.")
+EXPANDED_ROTATION_LABEL = "Use in rotation"
+EXPANDED_ADD_LABEL = "📁 Add pictures…"
 GENERATE_REFERENCES_TITLE = "Generate references"
 GENERATE_REFERENCES_QUESTION = ("Write the missing character profiles and draw the missing reference pictures of this "
                                 "book?\n\nThis sends text and image requests to your models. Your own art and written "
@@ -2976,6 +3083,27 @@ _GENERATE_REFERENCES_ONE_STEP = {
             "own art is kept."),
 }
 BUILD_PENDING_TITLE = "Build pending"
+
+
+def create_reference_sheet_question(path):
+    """The **Create Reference sheet** question for the picked picture ``path``."""
+    return ("Create a reference sheet of the character in this picture?\n\n"
+            f"{os.path.basename(str(path))}\n\nThis sends 1 image request to your image model. The sheet is added to "
+            "your expanded references.")
+
+
+def expanded_removed_note(kind):
+    """The note after **Remove** took a picture of ``kind`` off the gallery."""
+    return ("Removed from the list. Your file stays where it is." if kind == EXPANDED_KIND_OWN else
+            "Removed from the list. The file stays in the book's folder.")
+
+
+def reference_sheet_added_note(config, path):
+    """The note under the buttons once the new sheet ``path`` is in the gallery (:func:`add_reference_sheet`)."""
+    key = _picture_key(path)
+    if any(row['on'] for row in expanded_references(config) if _picture_key(row['path']) == key):
+        return "The reference sheet is in your expanded references, in rotation."
+    return "The reference sheet is in your expanded references. Tick it there to use it in the rotation."
 
 
 def build_pending_question(chapters, characters=0):
@@ -3020,10 +3148,123 @@ def regenerate_selected_question(steps, names, edited=(), versions=1):
     return title, '\n\n'.join(lines)
 
 
+def _picture_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def coerce_expanded_references(value, old_path=''):
+    """The gallery's rows ``[{'path', 'on', 'kind'}]`` of a stored list: rows without a path and repeats of a picture
+    are dropped, a missing ``on`` is ticked, an unknown ``kind`` is Expanded. A missing or empty list is the one
+    picture ``old_path`` of an earlier version, ticked."""
+    rows, seen = [], set()
+    for row in value if isinstance(value, (list, tuple)) else ():
+        path = row.get('path') if isinstance(row, dict) else None
+        path = path.strip() if isinstance(path, str) else ''
+        if not path or _picture_key(path) in seen:
+            continue
+        seen.add(_picture_key(path))
+        kind = row.get('kind')
+        rows.append({'path': path, 'on': _bool(row.get('on', True)),
+                     'kind': kind if isinstance(kind, str) and kind in EXPANDED_KIND_LABELS else EXPANDED_KIND})
+    old_path = str(old_path or '').strip()
+    if not rows and old_path:
+        rows.append({'path': old_path, 'on': True, 'kind': EXPANDED_KIND})
+    return rows
+
+
+def expanded_references(source):
+    """The Expanded references gallery's rows, in order (a copy; ``source``: an owner config or
+    :class:`InteractiveImagesSettings`). The files may be missing."""
+    if isinstance(source, InteractiveImagesSettings):
+        return [dict(row) for row in source.style_reference_expanded]
+    return coerce_expanded_references(_cfg(source, STYLE_REFERENCE_EXPANDED_KEY),
+                                      _cfg(source, STYLE_REFERENCE_EXPANDED_PATH_KEY))
+
+
+def store_expanded_references(config, rows):
+    """Put the gallery's ``rows`` in ``config``, with the old one-picture key as its first picture in rotation (else
+    its first). An empty gallery cannot stay the art style: the choice goes back to the default."""
+    rows = coerce_expanded_references(rows)
+    config[STYLE_REFERENCE_EXPANDED_KEY] = rows
+    config[STYLE_REFERENCE_EXPANDED_PATH_KEY] = next((row['path'] for row in rows if row['on']),
+                                                     rows[0]['path'] if rows else '')
+    if not rows and coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)) == STYLE_REFERENCE_EXPANDED:
+        config[STYLE_REFERENCE_KEY] = STYLE_REFERENCE_DEFAULT
+    return rows
+
+
+def expanded_reference_values(config):
+    """The settings a change of the gallery may have written in ``config``, to save them (an app whose store takes
+    ``{key: value}``): the list, the old one-picture key and the dropdown's choice."""
+    return {key: _cfg(config, key) for key in (STYLE_REFERENCE_EXPANDED_KEY, STYLE_REFERENCE_EXPANDED_PATH_KEY,
+                                               STYLE_REFERENCE_KEY)}
+
+
+def add_expanded_references(config, paths, kind=EXPANDED_KIND_OWN, on=True):
+    """Append the pictures ``paths`` to the gallery; one that is listed already keeps its place (and is ticked when
+    ``on``). Returns how many are new."""
+    rows = expanded_references(config)
+    known = {_picture_key(row['path']): row for row in rows}
+    before = len(rows)
+    for path in paths:
+        row = known.get(_picture_key(path))
+        if row is None:
+            row = known[_picture_key(path)] = {'path': os.path.abspath(str(path)), 'on': bool(on), 'kind': kind}
+            rows.append(row)
+        elif on:
+            row['on'] = True
+    store_expanded_references(config, rows)
+    return len(rows) - before
+
+
+def set_expanded_reference_on(config, path, on):
+    """Tick or untick **Use in rotation** of the picture ``path`` (None = Select all / none)."""
+    rows = expanded_references(config)
+    key = None if path is None else _picture_key(path)
+    for row in rows:
+        if key is None or _picture_key(row['path']) == key:
+            row['on'] = bool(on)
+    return store_expanded_references(config, rows)
+
+
+def remove_expanded_reference(config, path):
+    """Take the picture ``path`` off the gallery (its file stays). Returns True when it was listed."""
+    rows = expanded_references(config)
+    kept = [row for row in rows if _picture_key(row['path']) != _picture_key(path)]
+    store_expanded_references(config, kept)
+    return len(kept) < len(rows)
+
+
+def expanded_references_count(source):
+    """``'3 pictures, 2 in rotation'``."""
+    rows = expanded_references(source)
+    if not rows:
+        return "No pictures"
+    return f"{len(rows)} picture{'' if len(rows) == 1 else 's'}, {sum(row['on'] for row in rows)} in rotation"
+
+
 def set_expanded_style_reference(config, path):
-    """The picture **Expand Art style reference** drew becomes the art style (the other choices keep theirs)."""
-    config[STYLE_REFERENCE_EXPANDED_PATH_KEY] = str(path)
+    """The picture **Expand Art style reference** drew joins the gallery, in rotation, and the expanded references
+    become the art style (nothing is replaced)."""
+    add_expanded_references(config, [path], EXPANDED_KIND)
     config[STYLE_REFERENCE_KEY] = STYLE_REFERENCE_EXPANDED
+
+
+def add_reference_sheet(config, path):
+    """The sheet **Create Reference sheet** drew joins the gallery; the dropdown's choice stays. It is not ticked (it
+    shows one character only) unless it is the only picture."""
+    add_expanded_references(config, [path], EXPANDED_KIND_SHEET, on=not expanded_references(config))
+
+
+def expanded_rotation(source):
+    """The gallery pictures that take turns, in order: the ticked ones whose file is there and is an image; when there
+    is none, the first picture that is; [] when no picture can be used."""
+    rows = expanded_references(source)
+
+    def usable(path):
+        return os.path.isfile(path) and is_reference_image(path)
+    ticked = [row['path'] for row in rows if row['on'] and usable(row['path'])]
+    return ticked or [row['path'] for row in rows if usable(row['path'])][:1]
 
 
 def style_reference_choice_path(value, own_path='', output_dir=None, refs=None, expanded_path=''):
@@ -3132,22 +3373,50 @@ def style_reference_file(source, output_dir=None, refs=None):
     Book's own image needs the book's ``output_dir`` (and its ``refs``, read from disk when not given). A cropped
     picture (:func:`style_reference_crop`) gives its cropped copy."""
     if isinstance(source, dict) or source is None:
-        crops = _cfg(source, STYLE_REFERENCE_CROPS_KEY)
         value = _cfg(source, STYLE_REFERENCE_KEY)
         own = _cfg(source, STYLE_REFERENCE_PATH_KEY)
-        expanded = _cfg(source, STYLE_REFERENCE_EXPANDED_PATH_KEY)
     else:
-        crops = getattr(source, 'style_reference_crops', None)
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
-        expanded = getattr(source, 'style_reference_expanded_path', '')
-    path = style_reference_choice_path(value, own, output_dir, refs, expanded)
+    if coerce_style_reference(value) == STYLE_REFERENCE_EXPANDED:   # where one is needed: the first in rotation
+        return _style_file(source, next(iter(expanded_rotation(source)), None))
+    return _style_file(source, style_reference_choice_path(value, own, output_dir, refs))
+
+
+def _style_file(source, path):
+    """The file to attach for the art style picture ``path``: its cropped copy when it has a crop; None when it is
+    missing or not an image."""
+    crops = (_cfg(source, STYLE_REFERENCE_CROPS_KEY) if isinstance(source, dict) or source is None else
+             getattr(source, 'style_reference_crops', None))
     # absolute: callers join it onto the Interactive_Images folder, and a relative book folder (the desktop app opens
     # books relative to its working folder) would point the join at a file that does not exist
     if not (path and os.path.isfile(path) and is_reference_image(path)):
         return None
     path = os.path.abspath(path)
     return cropped_style_reference(path, style_reference_crop(crops, path))
+
+
+def take_style_references(source, output_dir, refs, count):
+    """The art style pictures of the next ``count`` characters to draw: ``[(picture's file name, file to attach)]``
+    (None: nothing to attach). With Expanded reference the pictures of :func:`expanded_rotation` take turns, and the
+    turn goes on in ``refs`` (:data:`STYLE_TURN_KEY`, mutated; the caller saves it), so the next run starts with the
+    next picture. Every other choice is the same picture for all. A book's own art-style images take the setting's
+    place: None for all, and no turn is used."""
+    if count <= 0 or refs.get('style'):
+        return [None] * max(0, count)
+    value = coerce_style_reference(source.style_reference if isinstance(source, InteractiveImagesSettings)
+                                   else _cfg(source, STYLE_REFERENCE_KEY))
+    if value != STYLE_REFERENCE_EXPANDED:
+        path = style_reference_file(source, output_dir, refs)
+        return [(os.path.basename(path), path) if path else None] * count
+    pictures = expanded_rotation(source)
+    if not pictures:
+        return [None] * count
+    turn = max(0, _int(refs.get(STYLE_TURN_KEY)) or 0)
+    refs[STYLE_TURN_KEY] = turn + count
+    files = {path: (os.path.basename(path), _style_file(source, path))
+             for path in {pictures[(turn + i) % len(pictures)] for i in range(count)}}
+    return [files[pictures[(turn + i) % len(pictures)]] for i in range(count)]
 
 
 def store_style_reference_image(source, folder, *, data=None, ext=None):
@@ -3245,7 +3514,8 @@ DEFAULTS = {
     # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
     'interactive_images_style_reference': 'halgakos_human',
     'interactive_images_style_reference_path': '',
-    'interactive_images_style_reference_expanded_path': '',
+    'interactive_images_style_reference_expanded': [],   # the Expanded references gallery (expanded_references)
+    'interactive_images_style_reference_expanded_path': '',   # its first picture in rotation, for older versions
     'interactive_images_style_reference_crops': {},   # the ✂ Crop… of each picture
     'interactive_css_enabled': False,
     'interactive_css_preset': 'Classic Book',
@@ -3311,6 +3581,7 @@ def settings_values(config):
         'interactive_images_video_model': s.video_model,
         STYLE_REFERENCE_KEY: s.style_reference,
         STYLE_REFERENCE_PATH_KEY: s.style_reference_path,
+        STYLE_REFERENCE_EXPANDED_KEY: expanded_references(s),
         STYLE_REFERENCE_EXPANDED_PATH_KEY: s.style_reference_expanded_path,
         STYLE_REFERENCE_CROPS_KEY: dict(s.style_reference_crops),
     }
@@ -3415,6 +3686,8 @@ def coerce_setting(key, value):
         return coerce_aspect_choices(value)
     if key == STYLE_REFERENCE_KEY:
         return coerce_style_reference(value)
+    if key == STYLE_REFERENCE_EXPANDED_KEY:
+        return coerce_expanded_references(value)
     if key == STYLE_REFERENCE_CROPS_KEY:
         return dict(value) if isinstance(value, dict) else {}
     return str(value or '').strip()
@@ -3698,7 +3971,8 @@ class InteractiveImagesSettings:
     video_resolution: str = '480p'   # clip resolution (the Video output mode's key)
     style_reference: str = STYLE_REFERENCE_DEFAULT   # the Art style reference choice (STYLE_REFERENCE_OPTIONS)
     style_reference_path: str = ''   # the "Your own image" file
-    style_reference_expanded_path: str = ''   # the picture Expand Art style reference drew
+    style_reference_expanded: List[dict] = field(default_factory=list)   # the gallery (expanded_references)
+    style_reference_expanded_path: str = ''   # its first picture in rotation (all an older version knows)
     style_reference_crops: Dict[str, dict] = field(default_factory=dict)   # the crops (style_reference_crop)
 
 
@@ -3962,12 +4236,20 @@ def upgrade_sheet_outfit_bare(text):
 #: 2026-12-20: the ``style_reference`` placeholder text's old default (draw in exactly this picture's style, which
 #: made the model copy the reference sheet's character) becomes the art-style-only one
 STYLE_REFERENCE_ART_ONLY_MIGRATION = 'style_reference_art_only'
+#: 2026-12-31: the art-style-only default ("like this picture's character only where the description matches") becomes
+#: the one that reuses none of the picture's characters
+STYLE_REFERENCE_NO_REUSE_MIGRATION = 'style_reference_no_reuse'
 
 
 def upgrade_style_reference_text(text):
-    """A stored ``style_reference`` text that is exactly the old default becomes the new default; an edited text
+    """A stored ``style_reference`` text that is exactly an old default becomes the new default; an edited text
     stays."""
-    return _STYLE_REFERENCE_TEXT if text == OLD_STYLE_REFERENCE_TEXT else text
+    return _STYLE_REFERENCE_TEXT if text in (OLD_STYLE_REFERENCE_TEXT, ART_ONLY_STYLE_REFERENCE_TEXT) else text
+
+
+#: 2026-12-31: the ``expand_style_reference`` default that said nothing about the layout (the model framed one character
+#: in the center) becomes the one with all characters at the same size
+EXPAND_STYLE_NO_CENTER_MIGRATION = 'expand_style_no_center'
 
 
 def _placeholder_text_migrations():
@@ -3976,13 +4258,19 @@ def _placeholder_text_migrations():
              ART_STYLE_SHEET_OUTFIT_BARE_TEXT),
             (SHEET_ATTACHED_PICTURES_MIGRATION, 'sheet_outfit_bare', ART_STYLE_SHEET_OUTFIT_BARE_TEXT,
              _SHEET_OUTFIT_BARE_TEXT),
-            (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT, _STYLE_REFERENCE_TEXT)]
+            (STYLE_REFERENCE_ART_ONLY_MIGRATION, 'style_reference', OLD_STYLE_REFERENCE_TEXT,
+             ART_ONLY_STYLE_REFERENCE_TEXT),
+            (STYLE_REFERENCE_NO_REUSE_MIGRATION, 'style_reference', ART_ONLY_STYLE_REFERENCE_TEXT,
+             _STYLE_REFERENCE_TEXT),
+            (EXPAND_STYLE_NO_CENTER_MIGRATION, 'expand_style_reference', OLD_EXPAND_STYLE_TEXT, _EXPAND_STYLE_TEXT)]
 
 
 def migrate_placeholder_texts(config):
     """The one-time placeholder text migrations (:data:`SHEET_ACCESSORIES_MIGRATION`,
-    :data:`SHEET_ATTACHED_PICTURES_MIGRATION`, :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`): a stored text equal to the old default is replaced by the new
-    default, then the migration is marked done (a later copy of the old text, typed by you, stays). Idempotent.
+    :data:`SHEET_ATTACHED_PICTURES_MIGRATION`, :data:`STYLE_REFERENCE_ART_ONLY_MIGRATION`,
+    :data:`STYLE_REFERENCE_NO_REUSE_MIGRATION`, :data:`EXPAND_STYLE_NO_CENTER_MIGRATION`): a stored text equal to the
+    old default is replaced by the new default, then the migration is marked done (a later copy of the old text, typed
+    by you, stays). Idempotent.
     Returns True when a stored text changed."""
     if not isinstance(config, dict):
         return False
@@ -4197,6 +4485,7 @@ def settings_from_config(config):
         video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
         style_reference=coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)),
         style_reference_path=str(_cfg(config, STYLE_REFERENCE_PATH_KEY) or '').strip(),
+        style_reference_expanded=expanded_references(config),
         style_reference_expanded_path=str(_cfg(config, STYLE_REFERENCE_EXPANDED_PATH_KEY) or '').strip(),
         style_reference_crops=dict(_cfg(config, STYLE_REFERENCE_CROPS_KEY) or {})
         if isinstance(_cfg(config, STYLE_REFERENCE_CROPS_KEY), dict) else {},
@@ -4246,14 +4535,23 @@ ART_STYLE_SHEET_OUTFIT_BARE_TEXT = ('{outfit}, with only the accessories this ch
                                     'art-style pictures: no other mask, goggles, glasses, headband, hat or jewellery.')
 #: the ``sheet_outfit_bare`` default before 2026-12-18 (:data:`SHEET_ACCESSORIES_MIGRATION` replaces a stored copy)
 OLD_SHEET_OUTFIT_BARE_TEXT = '{outfit}, with no accessories: no mask, goggles, glasses, headband, hat or jewellery.'
-# owner-approved wording (2026-12-20): the art-style picture is for the style only; the character is drawn as
-# described and copies the picture's character only where the description matches it
-_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and colours), "
-                         "not its character: draw the character as described, like this picture's character only "
-                         "where the description matches")
-#: the ``style_reference`` default before 2026-12-20 (:data:`STYLE_REFERENCE_ART_ONLY_MIGRATION` replaces a stored copy)
+# owner-approved wording (2026-12-31): the art-style picture is for the style only; none of its characters is drawn again
+_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and colours). "
+                         "Do not reuse any of its characters: draw the character as described")
+#: the ``style_reference`` default before 2026-12-31 (:data:`STYLE_REFERENCE_NO_REUSE_MIGRATION` replaces a stored copy)
+ART_ONLY_STYLE_REFERENCE_TEXT = ("art style reference: use only its art style (line weight, eye style, shading and "
+                                 "colours), not its character: draw the character as described, like this picture's "
+                                 "character only where the description matches")
+# owner-approved wording (2026-12-31)
 _EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same art style as the attached art style "
-                      "reference, excluding the characters seen in the reference.")
+                      "reference, excluding the characters seen in the reference. Show all the characters at the same "
+                      "size, spread evenly across the image, with no single character in the center.")
+#: the ``expand_style_reference`` default before 2026-12-31 (:data:`EXPAND_STYLE_NO_CENTER_MIGRATION` replaces a stored
+#: copy)
+OLD_EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same art style as the attached art style "
+                         "reference, excluding the characters seen in the reference.")
+_CREATE_SHEET_TEXT = 'Create a character reference sheet of the character in the attached image, in the same art style.'
+#: the ``style_reference`` default before 2026-12-20 (:data:`STYLE_REFERENCE_ART_ONLY_MIGRATION` replaces a stored copy)
 OLD_STYLE_REFERENCE_TEXT = ("art style reference: draw in exactly this picture's art style, with the same line "
                             "weight, eye style, shading and colours")
 _SHEET_OUTFIT_WITH_TEXT = '{outfit}, wearing {accessories}.'
@@ -4289,6 +4587,8 @@ def placeholder_text_defs():
          'note': "{name} in a reference line for an art-style image (a character image uses the character's name)."},
         {'name': 'expand_style_reference', 'default': _EXPAND_STYLE_TEXT,
          'note': "The whole request of Expand Art style reference, sent with the selected art style picture."},
+        {'name': 'create_reference_sheet', 'default': _CREATE_SHEET_TEXT,
+         'note': "The whole request of Create Reference sheet, sent with your picture."},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
                   "Tokens: {n} (1, 2, ...), {name}.")},
@@ -5913,6 +6213,55 @@ def selection_in_order(order, selected):
             seen.add(folded)
             out.append(name)
     return out
+
+
+#: the Characters page's search field and its **+ Add character…** button (every GUI)
+CHARACTER_SEARCH_HINT = "🔍 Search characters…"
+CLEAR_SEARCH_LABEL = "Clear search"
+ADD_CHARACTER_LABEL = "+ Add character…"
+ADD_CHARACTER_TIP = "Add a character that is not in the glossary"
+ADD_CHARACTER_TITLE = "Add character"
+
+
+def characters_matching(entries, names, query):
+    """The character search: the ``names`` (cards, in their order) that have every word of ``query``, in any order and
+    case, in the shown name or the original (raw) name of their glossary entry. An empty ``query`` keeps them all."""
+    words = str(query or '').casefold().split()
+    if not words:
+        return list(names or ())
+    raws = {}
+    for entry in entries or ():
+        raw = _norm_space(entry.get('raw_name'))
+        raws.setdefault((_norm_space(entry.get('translated_name')) or raw).casefold(), []).append(raw)
+    out = []
+    for name in names or ():
+        text = '\n'.join([name, *raws.get(_norm_space(name).casefold(), ())]).casefold()
+        if all(word in text for word in words):
+            out.append(name)
+    return out
+
+
+def character_to_add(entries, names, typed):
+    """**+ Add character…** with the name ``typed``: ``(name, its card)``. ``names`` are the cards; a shown name comes
+    first, then an original (raw) name or alias of a glossary character stands for that character, in any case. The
+    card is None when there is none yet: ``name`` is then the one to add."""
+    names = names or ()
+    there = lookup_name(names, typed)
+    if there is None:
+        spellings = glossary_name_map(entries)
+        spelling = lookup_name(spellings, typed)
+        typed = spellings[spelling] if spelling is not None else typed
+        there = lookup_name(names, typed)
+    return there or typed, there
+
+
+def no_character_match_text(query):
+    return f'No character matches "{query}"'
+
+
+def selection_count_text(count, hidden=0):
+    """"5 selected", with "(2 hidden)" for the ticked cards the search does not show."""
+    return f"{count} selected" + (f" ({hidden} hidden)" if hidden else '')
 
 
 def range_selection(order, anchor, target):

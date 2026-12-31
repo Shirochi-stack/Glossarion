@@ -3,6 +3,7 @@ picture (``interactive_images_core.coerce_crop_box``); the picture file is never
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any, Callable, Optional
@@ -72,13 +73,15 @@ class CropBox:
 
 class CropSheet:
     """The crop dialog of picture ``path``, starting from ``box`` (None = the whole picture). ``on_save(box)`` (async)
-    gets the new box, None for the whole picture."""
+    gets the new box, None for the whole picture; :meth:`choose` waits for the answer instead. ``hint``: a line under the
+    title; ``save``: the Save button's text."""
 
-    def __init__(self, ctx: Any, path: str, box: Any = None, *, on_save: Callable[[Any], Any], title: str = "Crop",
-                 key: str = "ix-crop") -> None:
+    def __init__(self, ctx: Any, path: str, box: Any = None, *, on_save: Optional[Callable[[Any], Any]] = None,
+                 title: str = "Crop", key: str = "ix-crop", hint: str = "", save: str = "Save") -> None:
         self.ctx, self.path, self.key = ctx, str(path), key
         self.start_box = tuple(box) if box else None
         self._on_save = on_save
+        self._answer: Any = None   # what :meth:`choose` waits for
         self._page: Any = None
         self.size = (0, 0)
         self.crop: Optional[CropBox] = None
@@ -90,7 +93,7 @@ class CropSheet:
                                  alignment=ft.Alignment.CENTER, key=f"{key}-picture")
         self.reset_button = ft.TextButton(content="Reset", tooltip="The whole picture", disabled=True,
                                           key=f"{key}-reset", on_click=lambda e: self.reset())
-        self.save_button = ft.FilledButton(content="Save", disabled=True, key=f"{key}-save",
+        self.save_button = ft.FilledButton(content=save, disabled=True, key=f"{key}-save",
                                            on_click=lambda e: ctx.spawn(self.save()))
         self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel", on_click=lambda e: self.close())
         page = getattr(ctx, "page", None)
@@ -99,13 +102,15 @@ class CropSheet:
         self.column = ft.Column([
             ft.Row([ft.Text(f"✂ {title}", theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600),
                     self.size_text], spacing=12, run_spacing=0, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            *([ft.Text(hint, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                       key=f"{key}-hint")] if hint else []),
             self.host,
             ft.Row([self.reset_button, self.cancel_button, self.save_button], tight=True, spacing=6),
         ], tight=True, spacing=6, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
         self.sheet = ft.BottomSheet(
             content=ft.Container(content=self.column, padding=ft.Padding.only(left=12, right=12, top=12, bottom=12)),
             scrollable=True, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            size_constraints=ft.BoxConstraints(max_width=1000), on_dismiss=lambda e: setattr(self, "_page", None))
+            size_constraints=ft.BoxConstraints(max_width=1000), on_dismiss=lambda e: self._dismissed())
 
     # ---- the picture --------------------------------------------------------------------------------
 
@@ -199,9 +204,25 @@ class CropSheet:
         if self.crop is None:
             return None
         box = core.coerce_crop_box(self.crop.fractions())
+        self._reply((box,))
         self.close()
-        await self._on_save(box)
+        if self._on_save is not None:
+            await self._on_save(box)
         return box
+
+    async def choose(self, page: Any) -> Optional[tuple]:
+        """Show the dialog and wait: ``(box,)`` (box None: the whole picture), or None when it was cancelled."""
+        self._answer = asyncio.get_running_loop().create_future()
+        self.show(page)
+        return await self._answer
+
+    def _reply(self, answer: Optional[tuple]) -> None:
+        if self._answer is not None and not self._answer.done():
+            self._answer.set_result(answer)
+
+    def _dismissed(self) -> None:
+        self._page = None
+        self._reply(None)
 
     def _push(self, *controls: Any) -> None:
         if self._page is not None:
@@ -215,6 +236,7 @@ class CropSheet:
         return self
 
     def close(self) -> None:
+        self._reply(None)
         page, self._page = self._page, None
         if page is not None:
             close_dialog(page, self.sheet)

@@ -202,9 +202,9 @@ def test_the_request_carries_the_scene_the_paragraphs_the_glossary_the_profile_a
     assert PICS[0] in text and PICS[1] in text
     import re
     assert not re.findall(r'\{[A-Za-z_]+\}', text)                       # no placeholder is left over
-    # the two references (Mira's art, the style image) first, then the two pictures, in the listed order
+    # the reference (Mira's art only: no style image beside it) first, then the two pictures, in the listed order
     images = [part for part in content if part['type'] == 'image_url']
-    assert len(images) == 4 and request.references == 2
+    assert len(images) == 3 and request.references == 1
     assert [p.file for p in request.pictures] == list(PICS)
 
 
@@ -293,7 +293,7 @@ def test_a_failed_picture_is_redone_once_and_the_chapter_is_whole_again(book):
     assert len(painter.sent) == 1                                                       # redone ONCE
     request = painter.sent[0]['messages'][-1]['content']
     assert 'hair is short, the profile says long' in request[0]['text']
-    assert [part['type'] for part in request] == ['text', 'image_url', 'image_url', 'image_url']   # 2 refs + the picture
+    assert [part['type'] for part in request] == ['text', 'image_url', 'image_url']   # 1 ref + the picture
     entry = _entry(book)
     assert entry['status'] == 'completed' and entry['error'] == ''
     assert entry['images'][0]['qa']['status'] == 'fixed' and entry['images'][1]['qa']['status'] == 'passed'

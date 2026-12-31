@@ -154,10 +154,10 @@ def test_the_viewer_shows_fix_this_image_in_the_desktop_order(tmp_path):
         first = next(i for i in gallery.visible() if i.kind == "image")
         viewer = gallery.open_viewer(first)
         row = [c for c in viewer.column.controls[-1].controls if c.visible]
-        # Go to chapter, Fix this image…, Regenerate image, Delete … Close (the desktop ImageViewerDialog)
+        # Go to chapter, Fix this image…, Regenerate image, Delete … Save image…, Close (the desktop ImageViewerDialog)
         assert row[:4] == [viewer.chapter_button, viewer.fix_button, viewer.regenerate_image_button,
                            viewer.delete_button]
-        assert row[-1] is viewer.delete_button and viewer.column.controls[0].controls[-1] is viewer.close_button
+        assert row[-1] is viewer.save_button and viewer.column.controls[0].controls[-1] is viewer.close_button
         assert viewer.fix_button.content == "🛠 Fix this image…" and not viewer.fix_button.disabled
         sheet = viewer.fix_image()
         assert sheet is gallery.fix_sheet and sheet.file == first.file

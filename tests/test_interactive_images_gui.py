@@ -566,7 +566,7 @@ def test_references_list_the_translation_glossary_automatically_with_no_load_but
     assert names() == ['Mira', 'Tomas'] and str(glossary) in editor.glossary_label.text()
     texts = [button.text().lower() for button in editor.findChildren(QPushButton)]
     assert not [text for text in texts if 'glossary' in text and 'missing' not in text]
-    assert any('+ character' in text for text in texts)
+    assert any('+ add character…' in text for text in texts)
     editor.refs['characters']['Tomas'] = ['references/tomas_1.png']
     editor.show()
     glossary.write_text('type,raw_name,translated_name\ncharacter,a,Mira\n', encoding='utf-8')

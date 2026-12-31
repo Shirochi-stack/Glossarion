@@ -13,7 +13,8 @@ a build). With ``css_request`` instead (Styles › New from prompt): the profile
 text model (``interactive_images_runner.generate_stylesheet``) and the scoped stylesheet is the job's result
 (``interactive_css``); no book is needed. With ``references`` (Tools › Interactive Images › Characters:
 ``{"names": [...] | None, "steps": ["profile", "art"] | ["additional_art"] | ["sheet"], "regenerate": bool}``, with
-``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet) the book's character profiles and
+``"sheets": {character: {picture: parent picture or None}}`` for Regenerate sheet and ``"pictures": [[picture, crop box
+or None]]`` of the one name for Create reference sheet: ``create_picture_sheets``) the book's character profiles and
 reference art are made without a translation (``interactive_images_runner.build_character_references``); the
 counts are the job's ``references`` result. With ``regenerate_image`` (``{"file": <picture>}``: the Gallery viewer's
 Regenerate image) one chapter picture is drawn again (``interactive_images_runner.regenerate_image``); the old picture
@@ -22,7 +23,9 @@ back to the image model with the prompt as written and replaced (``interactive_i
 ``redraw_images`` (``{"files": [...], "prompt": str | None}``: the Gallery's Fix selected / Regenerate selected) several
 pictures are redrawn at the same time (``interactive_images_runner.redraw_images``; None = regenerate). With
 ``expand_style_reference`` (Characters › Expand Art style reference) one new picture is drawn in the selected art style
-and becomes the art style reference in the app's settings (``interactive_images_runner.expand_style_reference``).
+and joins the Expanded references in the app's settings (``interactive_images_runner.expand_style_reference``). With
+``create_reference_sheet`` (a picture's path: Characters › Create Reference sheet) a reference sheet of the character in
+it is drawn and joins them too (``interactive_images_runner.create_reference_sheet``).
 """
 
 from __future__ import annotations
@@ -96,6 +99,9 @@ def run(ctx: Any) -> dict:
                                   several.get("prompt"))
     if ctx.params.get("expand_style_reference"):
         return _run_expand_style(ctx, core, runner, owner, config, folder)
+    picture = ctx.params.get("create_reference_sheet")
+    if picture:
+        return _run_expand_style(ctx, core, runner, owner, config, folder, str(picture))
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     if ctx.params.get("tts_only"):
@@ -223,21 +229,26 @@ def _run_redraw_images(ctx: Any, core: Any, runner: Any, owner: Any, config: Any
     return {"ok": True, "outputs": []}
 
 
-def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str) -> dict:
-    """The new picture is stored as the art style here, not by the screen, which may be closed by then."""
-    ctx.phase("Expanding the art style reference")
-    result = runner.expand_style_reference(config, folder, stop_event=_CtxStop(ctx), log=ctx.log,
-                                           batch=runner.batch_settings_from_owner(owner))
+def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any, folder: str,
+                      picture: str = "") -> dict:
+    """Expand Art style reference, or Create Reference sheet of ``picture``. The new picture joins the Expanded
+    references here, not in the screen, which may be closed by then."""
+    ctx.phase("Creating the reference sheet" if picture else "Expanding the art style reference")
+    options = {"stop_event": _CtxStop(ctx), "log": ctx.log, "batch": runner.batch_settings_from_owner(owner)}
+    result = (runner.create_reference_sheet(config, folder, picture, **options) if picture
+              else runner.expand_style_reference(config, folder, **options))
     store = getattr(getattr(ctx, "service", None), "config_store", None)
     if result.ok and store is not None:
-        values: dict = {}
-        core.set_expanded_style_reference(values, result.path)
-        store.set_many(values)
+        # the gallery as it is saved now: the settings may have changed while the picture was drawn
+        values = {key: store.get(key) for key in (core.STYLE_REFERENCE_EXPANDED_KEY,
+                                                  core.STYLE_REFERENCE_EXPANDED_PATH_KEY, core.STYLE_REFERENCE_KEY)}
+        (core.add_reference_sheet if picture else core.set_expanded_style_reference)(values, result.path)
+        store.set_many({key: value for key, value in values.items() if value is not None})
         store.flush()
-    ctx.set_result(expand_style_reference={"path": result.path if result.ok else "", "stopped": result.stopped,
-                                           "error": result.error})
+    ctx.set_result(**{"create_reference_sheet" if picture else "expand_style_reference": {
+        "path": result.path if result.ok else "", "stopped": result.stopped, "error": result.error}})
     if result.ok:
-        ctx.phase("Art style reference expanded")
+        ctx.phase("Reference sheet created" if picture else "Art style reference expanded")
         return {"ok": True, "outputs": []}
     if result.stopped or ctx.stop_requested():
         return {"ok": None, "outputs": []}
@@ -263,6 +274,7 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
         versions = max(1, int(references.get("versions") or 1))
     except (TypeError, ValueError):
         versions = 1
+    pictures = references.get("pictures")   # Create reference sheet: [[picture of names[0], crop box or None]]
     rules = ipc.glossary_skip_rules(config, owner)
     glossary = core.find_book_glossary(folder, owner) or ""
     if names is not None:
@@ -283,6 +295,20 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
             ctx.set_result(references_finished=list(finished))   # these cards stop saying "working…"
             ctx.host.emit("progress", label="Character references", completed=min(len(set(finished)), max(total, 1)),
                           total=total)
+
+    if pictures:
+        result = runner.create_picture_sheets(config, folder, names[0], pictures, stop_event=_CtxStop(ctx), log=ctx.log,
+                                              on_progress=on_progress, batch=runner.batch_settings_from_owner(owner))
+        note = core.picture_sheet_note(result.images, result.failed, result.stopped,
+                                       result.no_image_model or (result.errors or [""])[0], result.as_version)
+        ctx.set_result(references={"images": result.images, "failed": result.failed, "stopped": result.stopped,
+                                   "note": note})
+        if result.stopped or ctx.stop_requested():
+            return {"ok": None, "outputs": []}
+        if not result.images:
+            return {"ok": False, "outputs": [], "error": note}
+        ctx.phase(note)
+        return {"ok": True, "outputs": []}
 
     result = runner.build_character_references(
         config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,

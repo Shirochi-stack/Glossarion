@@ -18,16 +18,18 @@ imports ``epub_library`` (Lite builds exclude it and Qt WebEngine).
 
 import bisect
 import os
+import shutil
 import sys
 import threading
 import time
 import traceback
 from collections import deque
+from dataclasses import replace
 
 from PySide6.QtCore import (QEvent, QFileSystemWatcher, QPoint, QPointF, QItemSelectionModel, QObject, QRect, QRectF,
-                            QSize, QSizeF, Qt, QTimer, Signal)
-from PySide6.QtGui import (QColor, QCursor, QFont, QIcon, QImageIOHandler, QImageReader, QPainter, QPainterPath, QPen,
-                           QPixmap)
+                            QSize, QSizeF, QStandardPaths, Qt, QTimer, Signal)
+from PySide6.QtGui import (QColor, QCursor, QFont, QIcon, QImageIOHandler, QImageReader, QKeySequence, QPainter,
+                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
@@ -39,7 +41,7 @@ from qt_widget_helpers import FlowRow
 import interactive_images_core as core
 import interactive_images_media as iim
 import interactive_images_progress_core as ipc
-from qt_widget_helpers import (HalgakosLoadingWidget, install_wrapped_tooltips, link_placeholders,
+from qt_widget_helpers import (MENU_DISABLED_STYLE, HalgakosLoadingWidget, flash_saved, install_wrapped_tooltips, link_placeholders,
                                link_placeholders_in_label, paint_check_box)
 
 # Qt WebEngine for the style preview (animations, hover, <details>); Lite builds have none.
@@ -206,7 +208,8 @@ def _button_style(kind='default', compact=False):
     return (f"QPushButton {{ background-color: {background}; color: white; border: 1px solid {border}; "
             f"border-radius: 4px; padding: {'3px 7px' if compact else '4px 10px'}; font-weight: bold;"
             f"{' font-size: 8pt;' if compact else ''} }} "
-            f"QPushButton:hover {{ background-color: {hover}; }} QPushButton:disabled {{ color: #888888; }}")
+            f"QPushButton:hover {{ background-color: {hover}; }} "
+            f"QPushButton:disabled {{ color: #888888; background-color: {background}; }}")
 
 
 def _button(text, kind='default', tooltip='', compact=False):
@@ -373,8 +376,7 @@ def _placeholder_menu(editor, names, owner=None):
     placeholders to (gender, image subjects, reference lines ...)."""
     def show_menu(pos):
         menu = editor.createStandardContextMenu()
-        menu.setStyleSheet("QMenu { background-color: #2b2b2b; color: white; } "
-                           "QMenu::item:selected { background-color: #17a2b8; }")
+        menu.setStyleSheet(CARD_MENU_STYLE)
         if names:
             sub = menu.addMenu("Available placeholders")
             for name in names:
@@ -2164,6 +2166,8 @@ class InteractiveImagesDialog(QDialog):
 
 #: The size a character's reference image shows at in its card (portrait, like the 3:4 art Glossarion draws).
 PORTRAIT = (96, 128)
+#: The jobs of the Art style section: ✨ Expand Art style reference and 📋 Create Reference sheet
+STYLE_JOBS = ('expand', 'sheet')
 #: The Art style reference thumbnail (the built-in pictures are wide turnarounds)
 STYLE_REFERENCE_THUMB = (176, 92)
 #: The art slot of a card that has no image at all.
@@ -2177,6 +2181,10 @@ AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it
                        "book that shows it is attached. Pictures drawn at the same time that need the same entry "
                        "wait for it and make it once.")
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
+#: A card's status line while a job works on it.
+CARD_WORKING = "working…"
+#: The character search waits this long after the last key before it filters the cards (ms).
+SEARCH_DELAY_MS = 150
 #: A card's profile box is saved this long after the typing stops (ms).
 PROFILE_AUTOSAVE_MS = 800
 PROFILE_BOX_TOOLTIP = ("Saved as your own a moment after you stop typing (the model will not overwrite it unless you "
@@ -2185,9 +2193,10 @@ PRIORITY_TOOLTIP = ("Priority 0-5 (this book): the planner lists higher-priority
                     "show those above 0 in more pictures; Auto keeps them first when its limit cuts the mentioned "
                     "characters.")
 CARD_MENU_STYLE = ("QMenu { background-color: #2b2b2b; color: white; } "
-                   "QMenu::item:selected { background-color: #17a2b8; }")
-#: A folded card's picture (width, height): the first of its pictures.
-COMPACT_THUMB = (48, 64)
+                   "QMenu::item:selected { background-color: #17a2b8; } " + MENU_DISABLED_STYLE)
+#: A folded card's picture (width, height): the first of its pictures. As wide as a 16:9 reference sheet; its frame
+#: (1 px) goes around it.
+COMPACT_THUMB = (114, 64)
 #: The Characters page's two columns: the settings column's narrowest width, its first width (about 40% of the
 #: window) and the config key that remembers the widths [settings, cards] the splitter was dragged to.
 SETTINGS_COLUMN_MIN = 380
@@ -2624,8 +2633,21 @@ class BookPictures:
         return label
 
     def regenerate(self, name, rel, parent_rel=None, anchor=None):
-        """**Regenerate sheet** / **Regenerate sheet from…**: the card's job path on the book's Characters page
-        (opened on the book when it is not open). Returns True when the job started."""
+        """**Regenerate sheet** / **Regenerate sheet from…**: the card's job path on the book's Characters page.
+        Returns True when the job started."""
+        editor = self._page(anchor)
+        return editor.regenerate_sheet(name, rel, parent_rel) if editor is not None else False
+
+    def create_sheets(self, name, rels, anchor=None):
+        """**Create reference sheet…** from ``name``'s own pictures ``rels``, asked over ``anchor``: the card's job path
+        on the book's Characters page. Returns True when the job started."""
+        if self.busy():
+            return False
+        editor = self._page(anchor)
+        return editor.create_picture_sheets(name, rels, anchor) if editor is not None else False
+
+    def _page(self, anchor=None):
+        """The book's Characters page (opened on the book when it is not open), or None."""
         editor = _book_editor(self.output_dir)
         if editor is None:
             window = open_settings_dialog(self.owner, anchor or self.parent, self.output_dir, focus='characters')
@@ -2633,14 +2655,14 @@ class BookPictures:
             if editor is not None:
                 editor.ensure_loaded(cards=False)
             if editor is None or not _same_dir(editor.output_dir, self.output_dir):
-                return False
-        return editor.regenerate_sheet(name, rel, parent_rel)
+                return None
+        return editor
 
 
 def build_picture_menu(parent, state, *, open_text="🔍 Open"):
     """The right-click menu of one character picture (its card strip; the viewer has the same actions as buttons):
-    ``(menu, {action: (what, argument)})``; ``what`` is 'open', 'regenerate', 'regenerate_from' (argument: the
-    parent picture), 'rename', 'left', 'right' or 'delete'."""
+    ``(menu, {action: (what, argument)})``; ``what`` is 'open', 'create_sheet' (your own pictures), 'regenerate',
+    'regenerate_from' (argument: the parent picture), 'rename', 'left', 'right' or 'delete'."""
     menu = QMenu(parent)
     menu.setStyleSheet(CARD_MENU_STYLE)
     menu.setToolTipsVisible(True)
@@ -2666,6 +2688,11 @@ def build_picture_menu(parent, state, *, open_text="🔍 Open"):
         sub.menuAction().setEnabled(bool(state['choices']) and not busy)
         sub.menuAction().setToolTip(busy or (FIRST_SHEET_NOTE if state['first'] else "" if state['choices']
                                              else NO_OTHER_SHEET_NOTE))
+    else:
+        create = menu.addAction(core.PICTURE_SHEET_LABEL)
+        create.setToolTip(core.picture_sheet_tooltip(state))
+        create.setEnabled(not busy)
+        actions[create] = ('create_sheet', None)
     rename = menu.addAction(f"✏ Rename {noun}…")
     rename.setToolTip(core.RENAME_PICTURE_TIP)
     rename.setEnabled(not busy)
@@ -2688,6 +2715,8 @@ def run_picture_action(pictures, name, rel, what, argument=None, *, opener=None,
     """Do the picture menu's (or viewer's) ``what`` on ``rel`` of ``name`` with ``pictures`` (:class:`BookPictures`)."""
     if what == 'open':
         return opener(name, rel) if opener is not None else None
+    if what == 'create_sheet':
+        return pictures.create_sheets(name, [rel], anchor)
     if what == 'regenerate':
         return pictures.regenerate(name, rel, None, anchor)
     if what == 'regenerate_from':
@@ -2820,7 +2849,7 @@ class CharacterCard(QFrame):
         self.chevron.setCursor(Qt.PointingHandCursor)
         row.addWidget(self.chevron, 0, Qt.AlignVCenter)
         self.thumb = QLabel()
-        self.thumb.setFixedSize(*COMPACT_THUMB)
+        self.thumb.setFixedSize(COMPACT_THUMB[0] + 2, COMPACT_THUMB[1] + 2)
         self.thumb.setAlignment(Qt.AlignCenter)
         self.thumb.setWordWrap(True)
         row.addWidget(self.thumb, 0, Qt.AlignTop)
@@ -3343,7 +3372,9 @@ class CharacterCard(QFrame):
                 item.setToolTip((f"Reference sheet: {sheet}\n" if sheet and generated else
                                  f"Name: {sheet}\n" if sheet else "") + f"{rel}\n"
                                 + ("drawn by Glossarion" if generated else "your image")
-                                + "\nClick to open; drag to reorder; right-click to regenerate, rename, move or delete")
+                                + "\nClick to open; drag to reorder; right-click to "
+                                + ("regenerate" if generated else "create a reference sheet")
+                                + ", rename, move or delete")
                 strip.addItem(item)
         finally:
             strip.blockSignals(blocked)
@@ -3497,14 +3528,18 @@ class CropSelection(QWidget):
 
 class CropPictureDialog(QDialog):
     """✂ Crop… of the Art style reference: the picture with a :class:`CropSelection` on it (starting from the stored
-    crop), Reset (the whole picture), 💾 Save and Cancel. ``box()`` is the chosen part, None = the whole picture."""
+    crop), Reset (the whole picture), 💾 Save and Cancel. ``box()`` is the chosen part, None = the whole picture.
+    ``sheet_of`` (Create reference sheet): the title's text about the picture; its crop is for one request, so the
+    button is OK, not Save."""
 
-    def __init__(self, path, box=None, parent=None):
+    def __init__(self, path, box=None, parent=None, sheet_of=''):
         super().__init__(parent)
-        self.setWindowTitle("Crop the art style picture")
+        self._once = bool(sheet_of)
+        self.setWindowTitle(f"Crop the picture: {sheet_of}" if sheet_of else "Crop the art style picture")
         self.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(self)
-        hint = QLabel("Only the part inside the frame is sent as the art style. Drag the frame or its handles, or draw "
+        hint = QLabel(core.PICTURE_SHEET_CROP_HINT if sheet_of else
+                      "Only the part inside the frame is sent as the art style. Drag the frame or its handles, or draw "
                       "a new one; the picture file is not changed.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
@@ -3517,8 +3552,9 @@ class CropPictureDialog(QDialog):
         self.reset_btn = _button("Reset", 'default', "The whole picture")
         self.size_label = QLabel("")
         self.size_label.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
-        self.save_btn = _button("💾 Save", 'primary', "Use this part of the picture as the art style")
-        self.cancel_btn = _button("Cancel")
+        self.save_btn = (_button("OK", 'primary', "Send the part inside the frame") if sheet_of else
+                         _button("💾 Save", 'primary', "Use this part of the picture as the art style"))
+        self.cancel_btn = _button("Cancel", tooltip="Send nothing" if sheet_of else '')
         row.addWidget(self.reset_btn)
         row.addWidget(self.size_label, 1)
         row.addWidget(self.save_btn)
@@ -3541,12 +3577,217 @@ class CropPictureDialog(QDialog):
         self.reset_btn.setEnabled(self.box() is not None)
 
     def _save(self):
-        try:
-            from qt_widget_helpers import flash_saved
-            flash_saved(self.save_btn)
-        except Exception:
-            pass
+        if not self._once:
+            try:
+                from qt_widget_helpers import flash_saved
+                flash_saved(self.save_btn)
+            except Exception:
+                pass
         self.accept()
+
+
+class _ExpandedTile(QFrame):
+    """One picture of the Expanded references: the picture (a click opens the viewer), its name and kind, Use in
+    rotation, Crop and Remove."""
+
+    PICTURE = (240, 135)
+
+    def __init__(self, gallery, path):
+        super().__init__()
+        self.path, self.key = path, None
+        self.setObjectName('expanded_tile')
+        column = QVBoxLayout(self)
+        column.setContentsMargins(8, 8, 8, 8)
+        column.setSpacing(6)
+        self.picture = QLabel("…")
+        self.picture.setObjectName('expanded_picture')
+        self.picture.setFixedSize(self.PICTURE[0] + 2, self.PICTURE[1] + 2)   # its frame goes around the picture
+        self.picture.setAlignment(Qt.AlignCenter)
+        self.picture.setCursor(Qt.PointingHandCursor)
+        self.picture.setToolTip(path + "\nClick to open")
+        self.picture.mouseReleaseEvent = lambda event: (gallery.open_picture(path)
+                                                        if event.button() == Qt.LeftButton else None)
+        column.addWidget(self.picture)
+        line = QHBoxLayout()
+        name = _ShortLabel("color: #e2e8f0; background: transparent;")
+        name.setText(os.path.basename(path))
+        name.setToolTip(path)
+        self.kind = QLabel("")
+        self.kind.setStyleSheet("color: #9aa0a6; font-size: 9pt; background: transparent;")
+        line.addWidget(name, 1)
+        line.addWidget(self.kind)
+        column.addLayout(line)
+        self.on_cb = _create_styled_checkbox(gallery.owner, core.EXPANDED_ROTATION_LABEL)
+        self.on_cb.toggled.connect(lambda checked: gallery.set_on(path, checked))
+        column.addWidget(self.on_cb)
+        buttons = QHBoxLayout()
+        self.crop_btn = _button("✂ Crop…", 'default', "Send only a part of this picture as the art style (the picture "
+                                                       "file itself is never changed)", compact=True)
+        self.crop_btn.clicked.connect(lambda: gallery.editor.crop_style_reference(path, gallery))
+        self.remove_btn = _button("Remove", 'default', "Take it off this list (the file stays)", compact=True)
+        self.remove_btn.clicked.connect(lambda: gallery.remove(path))
+        buttons.addWidget(self.crop_btn)
+        buttons.addWidget(self.remove_btn)
+        buttons.addStretch(1)
+        column.addLayout(buttons)
+
+    def show_row(self, row):
+        self.kind.setText(core.EXPANDED_KIND_LABELS[row['kind']])
+        blocked = self.on_cb.blockSignals(True)
+        self.on_cb.setChecked(row['on'])
+        self.on_cb.blockSignals(blocked)
+        if hasattr(self.on_cb, '_update_checkmark'):   # its ✓ follows a signal, blocked here (Select all / none)
+            self.on_cb._update_checkmark()
+
+    def show_picture(self):
+        """The picture ``key`` (:func:`_portrait_key`; None: no file), once it is read."""
+        pixmap = _PORTRAIT_CACHE.get(self.key) if self.key is not None else None
+        self.crop_btn.setEnabled(pixmap is not None)
+        if pixmap is not None:
+            self.picture.setPixmap(pixmap)
+        else:
+            self.picture.setPixmap(QPixmap())
+            self.picture.setText("Image not found" if self.key is None else
+                                 "Cannot be read" if self.key in _PORTRAIT_CACHE else "…")
+
+
+class ExpandedReferencesDialog(QDialog):
+    """🖼 Expanded references: the pictures that take turns as the art style (:func:`core.expanded_references`), one
+    tile each. Every change is saved at once (:func:`change_expanded_references`). It hosts its own picture viewer
+    (:class:`ImageViewerDialog`) over the whole pictures; a tile shows what is sent (the crop)."""
+
+    def __init__(self, editor, parent=None):
+        super().__init__(parent)
+        self.editor, self.owner = editor, editor.owner
+        self.setWindowTitle(core.EXPANDED_GALLERY_TITLE)
+        self.setStyleSheet(DIALOG_STYLE + "QFrame#expanded_tile { background-color: #2a2d33; border: 1px solid #3a4555; "
+                           "border-radius: 4px; } QLabel#expanded_picture { background-color: #1e1e1e; color: #6b7280; "
+                           "border: 1px solid #3a4555; border-radius: 3px; }")
+        self._wrapped_tooltips = install_wrapped_tooltips(self)
+        self.resize(860, 620)
+        self.tiles, self._viewers, self._number = {}, [], 0
+        layout = QVBoxLayout(self)
+        head = FlowRow(horizontal_spacing=8, vertical_spacing=4)
+        self.add_btn = _button(core.EXPANDED_ADD_LABEL, 'primary', "Add picture files of your own, in rotation")
+        self.all_btn = _button("Select all", 'default', "Use every picture in rotation")
+        self.none_btn = _button("Select none", 'default', "Take every picture out of the rotation")
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: #5a9fd4;")
+        for widget in (self.add_btn, self.all_btn, self.none_btn, self.count_label):
+            head.flow.addWidget(widget)
+        layout.addWidget(head)
+        hint = QLabel(core.EXPANDED_GALLERY_HINT)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        layout.addWidget(hint)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea { border: 1px solid #3a4555; background-color: #1e1e1e; }")
+        host = QWidget()
+        host.setObjectName('expanded_host')
+        host.setStyleSheet("QWidget#expanded_host { background-color: #1e1e1e; }")
+        host_layout = QVBoxLayout(host)
+        self.tiles_row = FlowRow(horizontal_spacing=8, vertical_spacing=8)
+        host_layout.addWidget(self.tiles_row)
+        host_layout.addStretch(1)
+        self.scroll.setWidget(host)
+        layout.addWidget(self.scroll, 1)
+        row = QHBoxLayout()
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
+        close_btn = _button("Close")
+        row.addWidget(self.note, 1)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.add_btn.clicked.connect(self.add_pictures)
+        self.all_btn.clicked.connect(lambda: self.set_on(None, True))
+        self.none_btn.clicked.connect(lambda: self.set_on(None, False))
+        close_btn.clicked.connect(self.close)
+        _picture_loader().ready.connect(self._on_ready)
+        self.refresh()
+
+    def refresh(self):
+        """Show the list as it is saved now; the tiles that stay are kept."""
+        rows = core.expanded_references(_config(self.owner))
+        self.count_label.setText(core.expanded_references_count(_config(self.owner)))
+        for button in (self.all_btn, self.none_btn):
+            button.setEnabled(bool(rows))
+        if [row['path'] for row in rows] != list(self.tiles):
+            old, self.tiles = self.tiles, {}
+            for row in rows:
+                self.tiles[row['path']] = old.pop(row['path'], None) or _ExpandedTile(self, row['path'])
+            while self.tiles_row.flow.count():
+                self.tiles_row.flow.takeAt(0)
+            for tile in old.values():
+                tile.hide()
+                tile.deleteLater()
+            for tile in self.tiles.values():
+                self.tiles_row.flow.addWidget(tile)
+            self.tiles_row.updateGeometry()
+        for row in rows:
+            self.tiles[row['path']].show_row(row)
+        self._read_pictures()
+        for viewer in list(self._viewers):
+            viewer.refresh_items()
+
+    def _read_pictures(self):
+        """The tiles' pictures: the cropped copies are made, then the pictures read, off the GUI thread."""
+        self._number += 1
+        number, crops, paths, ratio = self._number, dict(self.editor.style_ref_crops), list(self.tiles), _screen_ratio()
+
+        def look(_stop):
+            return {path: _portrait_key(core.cropped_style_reference(path, core.style_reference_crop(crops, path)),
+                                        _ExpandedTile.PICTURE, ratio) for path in paths}
+
+        def found(keys):
+            if number != self._number or isinstance(keys, Exception):   # the list changed meanwhile: read again
+                return
+            for path, key in keys.items():
+                self.tiles[path].key = key
+                self.tiles[path].show_picture()
+            _picture_loader().want(id(self), list(keys.values()))
+        _work_for_dialog(self, look, found, 'expanded')
+
+    def _on_ready(self, key):
+        for tile in self.tiles.values():
+            if tile.key == key:
+                tile.show_picture()
+
+    # ---- changes: each is saved at once and comes back through refresh() -------------------------------
+    def set_on(self, path, on):
+        """Use in rotation of one picture; ``path`` None: Select all / none."""
+        change_expanded_references(self.owner, lambda config: core.set_expanded_reference_on(config, path, on))
+
+    def add_pictures(self):
+        paths = self.editor._pick_images()
+        if paths:
+            self.note.setText("")
+            change_expanded_references(self.owner, lambda config: core.add_expanded_references(config, paths))
+
+    def remove(self, path):
+        kind = next((row['kind'] for row in core.expanded_references(_config(self.owner)) if row['path'] == path), '')
+        change_expanded_references(self.owner, lambda config: core.remove_expanded_reference(config, path))
+        self.note.setText(core.expanded_removed_note(kind))
+
+    # ---- the picture viewer's host ---------------------------------------------------------------------
+    def viewer_items(self, _image=None):
+        return [ipc.viewer_picture(row['path'], core.EXPANDED_KIND_LABELS[row['kind']])
+                for row in core.expanded_references(_config(self.owner)) if os.path.isfile(row['path'])]
+
+    def viewer_characters(self):
+        return None
+
+    def open_picture(self, path):
+        image = next((item for item in self.viewer_items() if item.path == path), None)
+        if image is None:
+            return None
+        viewer = ImageViewerDialog(self, image, self)
+        viewer.setAttribute(Qt.WA_DeleteOnClose, True)
+        viewer.destroyed.connect(lambda *_a, v=viewer: self._viewers.remove(v) if v in self._viewers else None)
+        self._viewers.append(viewer)
+        viewer.show()
+        return viewer
 
 
 class _CharacterBridge(QObject):
@@ -3587,6 +3828,8 @@ class ReferencesEditor(QWidget):
         self._cards = {}
         self.card_button_widths = None   # the cards' Generate profile / Generate art buttons (the first card's)
         self._card_names = None
+        self._search = ''           # what the search field filters the cards by now
+        self._shown_names = []      # the cards the search shows (all of _card_names without one)
         self._selected_names = []   # the cards ticked for a batch action (Ctrl / Shift click), in the order ticked
         self._select_anchor = None  # the card a Shift click extends from
         self._expanded = set()   # the unfolded cards, by name (forgotten when the book changes)
@@ -3616,6 +3859,7 @@ class ReferencesEditor(QWidget):
         self._viewers = []
         _EDITORS.add(self)
         # a translation / glossary / QA job or a Progress Manager run starting or ending: the Generate buttons
+        self._others_ran = self._others_running()   # another job worked when this page last looked (_sync_idle)
         run_bridge(owner).state_changed.connect(self._sync_idle)
         config = _config(owner)
         # the entry-types row and the minimum-length slider are the Emergency Glossary Compliance widgets, with
@@ -3808,17 +4052,40 @@ class ReferencesEditor(QWidget):
         # wraps: a long "Done: …" line must not widen the cards column (and the window) past its size
         self.status.setWordWrap(True)
         actions.addWidget(self.status, 1)
-        self.name_edit = _line(placeholder="Character name")
-        self.name_edit.setMaximumWidth(220)
-        self.add_char_btn = _button("+ Character", 'success')
-        self.add_char_btn.clicked.connect(self._add_character)
-        actions.addWidget(self.name_edit)
-        actions.addWidget(self.add_char_btn)
         cards_column_layout.addLayout(actions)
+        # the character search (a line of its own: beside the buttons it did not fit a narrow window)
+        search_row = QHBoxLayout()
+        self.search_edit = _line(placeholder=core.CHARACTER_SEARCH_HINT)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setToolTip("Show only the characters with these words in their name or original name (Ctrl+F; "
+                                    "Esc clears it)")
+        self.search_edit.setMinimumWidth(150)
+        self.search_edit.setMaximumWidth(420)
+        self.search_count = QLabel("")
+        self.search_count.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        self.search_count.hide()
+        self.add_char_btn = _button(core.ADD_CHARACTER_LABEL, 'success', core.ADD_CHARACTER_TIP)
+        self.add_char_btn.clicked.connect(self._add_character)
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.search_count)
+        search_row.addWidget(self.add_char_btn)
+        search_row.addStretch(0)
+        cards_column_layout.addLayout(search_row)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DELAY_MS)
+        self._search_timer.timeout.connect(self._apply_search)
+        find = QShortcut(QKeySequence(Qt.CTRL | Qt.Key_F), self)   # the window's, while this page shows
+        find.activated.connect(self._focus_search)
+        self._search_esc = QShortcut(QKeySequence(Qt.Key_Escape), self.search_edit)
+        self._search_esc.setContext(Qt.WidgetShortcut)
+        self._search_esc.setEnabled(False)   # nothing typed: Esc closes the window as everywhere
+        self._search_esc.activated.connect(self.clear_search)
+        self.search_edit.textChanged.connect(self._search_typed)
         # the batch selection: a card's box (or Ctrl click) ticks it, Shift click ticks a range; these buttons, and
         # Generate profile / Generate art on a ticked card, work on every ticked card in one job
         self.selection_bar = FlowRow(horizontal_spacing=8, vertical_spacing=4)
-        self.select_all_btn = _button("Select all", 'default', "Select every character in the list", compact=True)
+        self.select_all_btn = _button("Select all", 'default', "Select every character the list shows", compact=True)
         self.select_all_btn.clicked.connect(self.select_all)
         self.select_none_btn = _button("Select none", 'default', "Untick every selected card", compact=True)
         self.select_none_btn.clicked.connect(self.clear_selection)
@@ -3854,6 +4121,9 @@ class ReferencesEditor(QWidget):
         self.empty_label = QLabel("")
         self.empty_label.setWordWrap(True)
         self.empty_label.setStyleSheet("color: #9aa0a6; background: transparent;")
+        self.clear_search_btn = _button(core.CLEAR_SEARCH_LABEL, 'default', "Show every character", compact=True)
+        self.clear_search_btn.clicked.connect(self.clear_search)
+        self.clear_search_btn.hide()
         self.scroll.setWidget(self.cards_host)
         cards_column_layout.addWidget(self.scroll, 1)
         self.loading_view = HalgakosLoadingWidget("Loading characters…")
@@ -3866,7 +4136,7 @@ class ReferencesEditor(QWidget):
         preset_row = QHBoxLayout()
         preset_row.addWidget(QLabel("Art style reference:"))
         self.style_ref_combo = _house_combo(QComboBox())
-        self.style_ref_expanded_path = str(config.get('interactive_images_style_reference_expanded_path', '') or '')
+        self._expanded_gallery = None   # the open Expanded references window
         self._fill_style_choices()
         self.style_ref_combo.setMinimumWidth(160)   # the narrow column: it shares the line with its label
         self.style_ref_combo.setToolTip(core.STYLE_REFERENCE_HINT)
@@ -3897,7 +4167,7 @@ class ReferencesEditor(QWidget):
         thumb_column.addWidget(self.style_ref_thumb)
         self.style_ref_crop = _button("✂ Crop…", 'default', "Send only a part of this picture as the art style (the "
                                                              "picture file itself is never changed)")
-        self.style_ref_crop.clicked.connect(self.crop_style_reference)
+        self.style_ref_crop.clicked.connect(lambda: self.crop_style_reference())
         thumb_column.addWidget(self.style_ref_crop, 0, Qt.AlignLeft)
         thumb_column.addStretch(1)
         preset_row.addLayout(thumb_column)
@@ -3906,14 +4176,30 @@ class ReferencesEditor(QWidget):
         preset_hint.setStyleSheet("color: gray; font-size: 9pt;")
         preset_row.addWidget(preset_hint, 1)
         style_layout.addLayout(preset_row)
+        draw_row = FlowRow(horizontal_spacing=8, vertical_spacing=4)
+        self.sheet_btn = _button(core.CREATE_SHEET_LABEL, 'accent', core.CREATE_SHEET_TIP)
+        self.sheet_stop = RunStopButton(self.sheet_btn, 'accent', "⏹ Stop creating")
+        self.sheet_btn.clicked.connect(lambda: self._style_job_clicked(self.sheet_stop, self.create_reference_sheet))
+        draw_row.flow.addWidget(self.sheet_btn)
         self.expand_btn = _button(core.EXPAND_STYLE_LABEL, 'accent', core.EXPAND_STYLE_TIP)
         self.expand_stop = RunStopButton(self.expand_btn, 'accent', "⏹ Stop expanding")
-        self.expand_btn.clicked.connect(self._expand_clicked)
-        style_layout.addWidget(self.expand_btn)
+        self.expand_btn.clicked.connect(lambda: self._style_job_clicked(self.expand_stop, self.expand_style_reference))
+        draw_row.flow.addWidget(self.expand_btn)
+        style_layout.addWidget(draw_row)
         self.expand_note = QLabel("")
         self.expand_note.setWordWrap(True)
         self.expand_note.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         self.expand_note.hide()
+        self.expand_note.linkActivated.connect(lambda _href: self.open_expanded_gallery(toggle=False))
+        # the gallery: while Expanded reference is chosen, the button beside the dropdown opens it
+        expanded_row = QHBoxLayout()
+        self.expanded_count = QLabel("")
+        self.expanded_count.setStyleSheet("color: gray; font-size: 9pt;")
+        self.expanded_btn = _button(core.EXPANDED_GALLERY_LABEL, 'default', core.EXPANDED_GALLERY_HINT)
+        self.expanded_btn.clicked.connect(self.open_expanded_gallery)
+        expanded_row.addWidget(self.expanded_btn)
+        expanded_row.addWidget(self.expanded_count, 1)
+        style_layout.addLayout(expanded_row)
         style_layout.addWidget(self.expand_note)
         # the last expansion's outcome says nothing about another picture or another book
         self.style_ref_combo.currentIndexChanged.connect(self._clear_expand_note)
@@ -3994,6 +4280,8 @@ class ReferencesEditor(QWidget):
     # ---- the filter ---------------------------------------------------------------------------------
     def scope_config(self):
         """The Characters settings as this menu shows them now, as config keys."""
+        config = _config(self.owner)   # the expanded references are saved at each change: this page has no copy
+        old_expanded = str(config.get('interactive_images_style_reference_expanded_path', '') or '')
         return {
             'interactive_images_reference_mode': str(self.interactive_images_reference_mode_var).lower(),
             'interactive_images_reference_custom_types': list(self.interactive_images_reference_custom_types_var),
@@ -4009,7 +4297,9 @@ class ReferencesEditor(QWidget):
             'interactive_images_auto_expand_custom_types': list(self.interactive_images_auto_expand_custom_types_var),
             'interactive_images_style_reference': self.style_reference_value(),
             'interactive_images_style_reference_path': self.style_ref_path,
-            'interactive_images_style_reference_expanded_path': self.style_ref_expanded_path,
+            'interactive_images_style_reference_expanded': core.coerce_expanded_references(
+                config.get('interactive_images_style_reference_expanded', []), old_expanded),
+            'interactive_images_style_reference_expanded_path': old_expanded,
             'interactive_images_style_reference_crops': dict(self.style_ref_crops),
         }
 
@@ -4018,39 +4308,51 @@ class ReferencesEditor(QWidget):
         return core.coerce_style_reference(self.style_ref_combo.currentData())
 
     def _fill_style_choices(self):
-        """The dropdown's rows; Expanded reference is added once there is one (the shown choice stays)."""
-        rows = core.style_reference_options({core.STYLE_REFERENCE_EXPANDED_PATH_KEY: self.style_ref_expanded_path})
+        """The dropdown's rows; Expanded reference is there while the gallery has a picture (the shown choice stays)."""
+        rows, combo = core.style_reference_options(_config(self.owner)), self.style_ref_combo
         for value, label in rows:
-            if self.style_ref_combo.findData(value) < 0:
-                self.style_ref_combo.addItem(label, value)
+            if combo.findData(value) < 0:
+                combo.addItem(label, value)
+        index = combo.findData(core.STYLE_REFERENCE_EXPANDED)
+        if index >= 0 and core.STYLE_REFERENCE_EXPANDED not in dict(rows):   # its last picture was removed
+            if combo.currentIndex() == index:
+                combo.setCurrentIndex(combo.findData(core.STYLE_REFERENCE_DEFAULT))
+            combo.removeItem(index)
+
+    def _style_job(self):
+        """The kind of the art style job that runs ('expand' / 'sheet'), else ''."""
+        kind = (self._running or {}).get('kind')
+        return kind if kind in STYLE_JOBS else ''
 
     def _sync_expand(self):
-        """✨ Expand Art style reference: ready with a book, a usable picture and no job; its Stop while it draws."""
-        run = self._running
-        drawing = bool(run and run.get('kind') == 'expand')
-        self.expand_stop.set_running(drawing, stopping=bool(drawing and run.get('stopping')))
-        if not drawing:
-            self.expand_btn.setEnabled(bool(
-                self.output_dir and not self.loading() and self._style_ref_source and not run
-                and not self._others_running()))
+        """📋 Create Reference sheet and ✨ Expand Art style reference: ready with a book and no job (Expand also needs
+        a usable picture); the one that draws is its Stop."""
+        run, drawing = self._running, self._style_job()
+        ready = bool(self.output_dir and not self.loading() and not run and not self._others_running())
+        for kind, stop, can in (('sheet', self.sheet_stop, ready),
+                                ('expand', self.expand_stop, ready and bool(self._style_ref_source))):
+            stop.set_running(kind == drawing, stopping=bool(kind == drawing and run.get('stopping')))
+            if kind != drawing:
+                stop.button.setEnabled(can)
 
     def _expand_note(self, text):
         self.expand_note.setText(text)
         self.expand_note.setVisible(bool(text))
 
     def _clear_expand_note(self, *_args):
-        if (self._running or {}).get('kind') != 'expand':
+        if not self._style_job():
             self._expand_note("")
 
-    def _expand_clicked(self):
-        if self.expand_stop.running:
+    def _style_job_clicked(self, stop, start):
+        if stop.running:
             self.request_stop()
         else:
-            self.expand_style_reference()
+            start()
 
     def expand_style_reference(self):
         """Ask, then draw a picture with over 8 new characters in the style of the picture shown here
-        (``interactive_images_runner.expand_style_reference``); it becomes the art style (:func:`_style_expanded`)."""
+        (``interactive_images_runner.expand_style_reference``); it joins the expanded references, which become the
+        art style (:func:`_style_expanded`)."""
         refused = self._refusal()
         if refused or not self._style_ref_source:
             self._expand_note(refused)
@@ -4059,34 +4361,69 @@ class ReferencesEditor(QWidget):
             return False
         from interactive_images_runner import expand_style_reference
 
-        owner_bridge, factory = run_bridge(self.owner), self.client_factory
+        # Your own image not saved yet: stored too, so it can be picked again
+        own = self.style_ref_path if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM else ''
+        drawn = run_bridge(self.owner).style_expanded
+        return self._draw_style_picture('expand', "✨ Drawing the expanded art style reference…",
+                                        expand_style_reference, lambda path: drawn.emit(path, own))
+
+    def create_reference_sheet(self):
+        """Pick a picture and ask, then draw a reference sheet of the character in it
+        (``interactive_images_runner.create_reference_sheet``); it joins the expanded references
+        (:func:`_sheet_created`)."""
+        refused = self._refusal()
+        if refused:
+            self._expand_note(refused)
+            return False
+        picture = self._pick_image("Select a picture of the character", core.CREATE_SHEET_TITLE)
+        if not picture or not _ask(self, core.CREATE_SHEET_TITLE, core.create_reference_sheet_question(picture)):
+            return False
+        from interactive_images_runner import create_reference_sheet
+
+        def draw(config, output_dir, **kwargs):
+            return create_reference_sheet(config, output_dir, picture, **kwargs)
+        return self._draw_style_picture('sheet', core.CREATE_SHEET_DRAWING, draw,
+                                        run_bridge(self.owner).sheet_created.emit)
+
+    def _draw_style_picture(self, kind, drawing, draw, drawn):
+        """Run ``draw`` (a runner function that makes one picture) as this page's job; ``drawn(path)`` tells the app,
+        not this page, about the picture: its window may be closed by then."""
+        factory = self.client_factory
 
         def prepare(config, output_dir, stop, log, batch):
-            # Your own image not saved yet: stored too, so it can be picked again
-            own = self.style_ref_path if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM else ''
-
             def work():
-                result = expand_style_reference(config, output_dir, stop_event=stop, log=log, client_factory=factory,
-                                                batch=batch)
-                if result.ok:   # kept by the app, not by this page: its window may be closed by now
-                    owner_bridge.style_expanded.emit(result.path, own)
+                result = draw(config, output_dir, stop_event=stop, log=log, client_factory=factory, batch=batch)
+                if result.ok:
+                    drawn(result.path)
                 return result
             return work
-        if not self._launch(prepare, 'expand'):
+        if not self._launch(prepare, kind):
             self._expand_note(self._refusal())
             return False
-        self._expand_note("✨ Drawing the expanded art style reference…")
+        self._expand_note(drawing)
         return True
 
-    def show_expanded_reference(self, path):
-        """A new expanded reference was stored: the dropdown lists and selects it, with its picture."""
-        self.style_ref_expanded_path = str(path)
+    def expanded_references_changed(self, select=False):
+        """The gallery's list changed (and is saved): the dropdown (``select``: on Expanded reference), its picture and
+        the open gallery show it."""
+        combo = self.style_ref_combo
         self._fill_style_choices()
-        index = self.style_ref_combo.findData(core.STYLE_REFERENCE_EXPANDED)
-        if self.style_ref_combo.currentIndex() != index:
-            self.style_ref_combo.setCurrentIndex(index)   # shows its picture
+        index = combo.findData(core.STYLE_REFERENCE_EXPANDED) if select else combo.currentIndex()
+        if combo.currentIndex() != index:
+            combo.setCurrentIndex(index)   # shows its picture
         else:
             self._sync_style_reference()
+        if self._expanded_gallery is not None:
+            self._expanded_gallery.refresh()
+
+    def open_expanded_gallery(self, _checked=False, toggle=True):
+        """🖼 Expanded references…: the gallery (:class:`ExpandedReferencesDialog`); a second click closes it (``toggle``
+        False: the open one comes to the front)."""
+        if not toggle and self._expanded_gallery is not None and self._expanded_gallery.isVisible():
+            self._expanded_gallery.raise_()
+            self._expanded_gallery.activateWindow()
+            return self._expanded_gallery
+        return toggle_window(self, '_expanded_gallery', lambda: ExpandedReferencesDialog(self, self.window()))
 
     def _sync_style_reference(self):
         """The thumbnail of the chosen picture and the Choose button (Your own image: a file; Book's own image:
@@ -4097,13 +4434,20 @@ class ReferencesEditor(QWidget):
         custom = value == core.STYLE_REFERENCE_CUSTOM
         book = value == core.STYLE_REFERENCE_BOOK
         generated = value == core.STYLE_REFERENCE_GENERATED
-        self.style_ref_pick.setText("🖼 Choose picture…" if book or generated else "📁 Choose image…")
+        expanded = value == core.STYLE_REFERENCE_EXPANDED
+        listed = core.expanded_references(_config(self.owner))
+        self.expanded_count.setText(core.expanded_references_count(_config(self.owner)))
+        self.expanded_count.setVisible(bool(listed))
+        self.expanded_btn.setVisible(bool(listed) and not expanded)
+        self.style_ref_pick.setText(core.EXPANDED_GALLERY_LABEL if expanded else
+                                    "🖼 Choose picture…" if book or generated else "📁 Choose image…")
         self.style_ref_pick.setToolTip(
+            core.EXPANDED_GALLERY_HINT if expanded else
             "Pick which of the book's own pictures is the art style (the first one, usually the cover, until you "
             "pick)" if book else
             "Pick which of the pictures Interactive Images made for this book is the art style (the first one "
             "until you pick)" if generated else "Pick your own art style picture (PNG, JPEG or WebP)")
-        if custom:
+        if custom or expanded:
             self.style_ref_pick.show()
         elif not (book or generated):
             self.style_ref_pick.hide()
@@ -4117,7 +4461,7 @@ class ReferencesEditor(QWidget):
         self.style_ref_crop.setEnabled(False)   # until this choice's picture is there (_on_style_picture)
         self._style_ref_source = None
         self._sync_expand()
-        if not self._background or not (custom or book or generated or self.style_ref_crops):
+        if not self._background or not (custom or book or generated or expanded or self.style_ref_crops):
             self._on_style_picture(number, look())
             return
 
@@ -4136,13 +4480,15 @@ class ReferencesEditor(QWidget):
         """A callable (any thread may call it) that gives the picture of choice ``value``: ``(value, the picture, the
         file to show and send (its cropped copy), its small QImage, whether there are others to choose)``."""
         output_dir, refs, own, crops = self.output_dir, self.refs, self.style_ref_path, self.style_ref_crops
-        expanded = self.style_ref_expanded_path
+        listed = dict(_config(self.owner)) if value == core.STYLE_REFERENCE_EXPANDED else {}
         ratio = _screen_ratio()
 
         def look():
             others = (len(self.book_images()) > 1 if value == core.STYLE_REFERENCE_BOOK else
                       bool(self.generated_images()) if value == core.STYLE_REFERENCE_GENERATED else None)
-            path = core.style_reference_choice_path(value, own, output_dir, refs, expanded)
+            # the expanded references: the first one in rotation (they take turns)
+            path = core.style_reference_choice_path(value, own, output_dir, refs,
+                                                    next(iter(core.expanded_rotation(listed)), ''))
             if not (path and os.path.isfile(path)):
                 return value, path, None, None, others
             shown = core.cropped_style_reference(path, core.style_reference_crop(crops, path))
@@ -4181,15 +4527,19 @@ class ReferencesEditor(QWidget):
         if not path or not os.path.isfile(path):
             return None
         label = f"Art style reference: {core.style_reference_label(self.style_reference_value())}"
-        return self._show_viewer(ipc.viewer_picture(path, label))
+        image = ipc.viewer_picture(path, label)
+        if path != self._style_ref_source:   # the cropped copy has no name of its own
+            image = replace(image, file=os.path.splitext(os.path.basename(self._style_ref_source))[0] + "_crop.png")
+        return self._show_viewer(image)
 
-    def crop_style_reference(self):
-        """✂ Crop…: the part of the chosen picture that is sent as the art style, remembered for this picture (the
-        file is never changed). Returns the box, or None when cancelled."""
-        path = self._style_ref_source
+    def crop_style_reference(self, path=None, parent=None):
+        """✂ Crop…: the part of the chosen picture (``path``: of that one) that is sent as the art style, remembered for
+        this picture (the file is never changed). Returns the box, or None when cancelled."""
+        path = path or self._style_ref_source
         if not path or not os.path.isfile(path):
             return None
-        dialog = CropPictureDialog(path, core.style_reference_crop(self.style_ref_crops, path), self.window())
+        dialog = CropPictureDialog(path, core.style_reference_crop(self.style_ref_crops, path),
+                                   parent or self.window())
         try:
             if dialog.exec() != QDialog.Accepted:
                 return None
@@ -4209,14 +4559,26 @@ class ReferencesEditor(QWidget):
         _config(self.owner)[core.STYLE_REFERENCE_CROPS_KEY] = dict(self.style_ref_crops)
         _persist(self.owner)
         self._sync_style_reference()
+        if self._expanded_gallery is not None:
+            self._expanded_gallery.refresh()
 
     def _style_reference_activated(self):
         if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM and not self.style_ref_path:
             self._pick_style_reference()
 
+    def _pick_image(self, title, warning_title):
+        """One picture file of yours, or None."""
+        path, _f = QFileDialog.getOpenFileName(self, title, "", "Images (*.png *.jpg *.jpeg *.webp)")
+        if path and not core.is_reference_image(path):
+            QMessageBox.warning(self, warning_title, "Not a PNG, JPEG or WebP image:\n" + path)
+            return None
+        return path or None
+
     def _pick_style_reference(self):
         """📁 Choose image…: the file is remembered by its path (saved with the settings). Book's own image: one of
-        the book's pictures, remembered in the book's references.json."""
+        the book's pictures, remembered in the book's references.json. Expanded reference: its gallery."""
+        if self.style_reference_value() == core.STYLE_REFERENCE_EXPANDED:
+            return self.open_expanded_gallery()
         if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
             if not self._need_book():
                 return None
@@ -4243,12 +4605,8 @@ class ReferencesEditor(QWidget):
             self.save()
             self._sync_style_reference()
             return picked[0]
-        path, _f = QFileDialog.getOpenFileName(self, "Select an art style picture", "",
-                                               "Images (*.png *.jpg *.jpeg *.webp)")
+        path = self._pick_image("Select an art style picture", "Art style reference")
         if not path:
-            return None
-        if not core.is_reference_image(path):
-            QMessageBox.warning(self, "Art style reference", "Not a PNG, JPEG or WebP image:\n" + path)
             return None
         self.style_ref_path = path
         self._sync_style_reference()
@@ -4320,7 +4678,11 @@ class ReferencesEditor(QWidget):
             card.deleteLater()
         self._cards = {}
         self._card_names = None
-        self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked
+        self._selected_names, self._select_anchor = [], None   # another book: nothing is ticked, no search
+        self.search_edit.clear()
+        self._search_timer.stop()
+        self._search = ''
+        self._sync_search()
         if background:
             self._read_book()
             return
@@ -4475,7 +4837,7 @@ class ReferencesEditor(QWidget):
     def card_clicked(self, name, extend):
         """Ctrl click (``extend`` False): tick or untick ``name``; Shift click: tick the cards from the last ticked
         one to ``name`` (the ones ticked before stay)."""
-        order = self._card_names or []
+        order = self._shown_names
         if name not in order:
             return
         selected = list(self._selected_names)
@@ -4493,9 +4855,9 @@ class ReferencesEditor(QWidget):
         self._sync_selection()
 
     def select_all(self):
-        """Every character of the list, also the ones whose card is not made yet."""
+        """Every character the list shows (the search's), also the ones whose card is not made yet."""
         have = set(self._selected_names)
-        self._selected_names += [name for name in self._card_names or () if name not in have]
+        self._selected_names += [name for name in self._shown_names if name not in have]
         self._sync_selection()
 
     def clear_selection(self):
@@ -4506,19 +4868,80 @@ class ReferencesEditor(QWidget):
         names = set(self.selected_names())
         for name, card in self._cards.items():
             card.set_selected(name in names, len(names))
-        self._sync_selection_buttons(len(names))
+        self._sync_selection_buttons(names)
 
-    def _sync_selection_buttons(self, count=None):
-        """The bar above the cards: how many are ticked, and its buttons (off with none ticked or while a job runs)."""
-        count = len(self.selected_names()) if count is None else count
+    def _sync_selection_buttons(self, ticked=None):
+        """The bar above the cards: how many are ticked (the ones the search hides count too), and its buttons (off with
+        none ticked or while a job runs)."""
+        ticked = set(self.selected_names()) if ticked is None else ticked
+        count, shown = len(ticked), set(self._shown_names)
         ready = bool(self.output_dir) and not self.loading()
         idle = ready and not self._running and not self._others_running()
-        self.selection_label.setText(f"{count} selected")
-        self.select_all_btn.setEnabled(ready and count < len(self._card_names or ()))
+        self.selection_label.setText(core.selection_count_text(count, len(ticked - shown)))
+        self.select_all_btn.setEnabled(ready and bool(shown - ticked))
         self.select_none_btn.setEnabled(bool(count))
         for button, text, _steps in self._selection_buttons:
             button.setText(f"{text} ({count})")
             button.setEnabled(idle and bool(count))
+
+    # ---- the character search -------------------------------------------------------------------------
+    def _focus_search(self):
+        self.search_edit.setFocus(Qt.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def _search_typed(self, text):
+        self._search_esc.setEnabled(bool(text))
+        if text:
+            self._search_timer.start()   # (re)started by every key: the cards are filtered once the typing pauses
+        else:
+            self._apply_search()
+
+    def clear_search(self):
+        self.search_edit.clear()
+        self._apply_search()
+
+    def _apply_search(self):
+        """Show the cards the search field names, from the top of the list. The other cards are only hidden: nothing is
+        made again and a profile being typed stays."""
+        self._search_timer.stop()
+        search = ' '.join(self.search_edit.text().split())
+        if search == self._search:
+            return
+        self._search = search
+        self.cards_layout.setEnabled(False)   # one layout at the end
+        self._sync_search()
+        shown = set(self._shown_names)   # the cards still to make: the ones the search shows first
+        self._cards_todo = deque(sorted(self._cards_todo, key=lambda name: name not in shown))
+        self._sync_empty_label()
+        self._fit_cards(shrink=True)
+        self._sync_selection_buttons()
+        self.scroll.verticalScrollBar().setValue(0)
+        if self._cards_todo and self.isVisible():
+            self._cards_timer.start(0)
+
+    def _sync_search(self):
+        """Which cards the search shows, and "12 of 235" beside it."""
+        names = self._card_names or []
+        self._shown_names = core.characters_matching(self._entries, names, self._search)
+        shown = set(self._shown_names)
+        for name, card in self._cards.items():
+            if card.isHidden() == (name in shown):
+                card.setVisible(name in shown)
+        self.search_count.setText(f"{len(shown)} of {len(names)}")
+        self.search_count.setVisible(bool(self._search))
+
+    def go_to_card(self, name):
+        """Scroll to the card of ``name`` (made now when it is still to come); a search that hides it is cleared."""
+        if name not in (self._card_names or ()):
+            return False
+        if name not in self._shown_names:
+            self.clear_search()
+        if name not in self._cards and name in self._cards_todo:
+            self._cards_todo.remove(name)
+            self._cards_todo.appendleft(name)
+            self._work_cards(0)
+        self._restore_view((name, self.cards_layout.contentsMargins().top()))
+        return True
 
     def card_expanded(self, name, expanded):
         """A card was folded or unfolded: remembered while the book stays (a card made again opens the same way)."""
@@ -4575,19 +4998,23 @@ class ReferencesEditor(QWidget):
                 if name in self._cards:
                     self.cards_layout.addWidget(self._cards[name])
             self.cards_layout.addWidget(self.empty_label)
+            self.cards_layout.addWidget(self.clear_search_btn, 0, Qt.AlignLeft)
             self.cards_layout.addStretch(1)
             self._card_names = names
+        self._sync_search()
         self._card_notes = dict(rows)
         in_view = self._cards_in_view() if self._background else ()
         self._cards_todo = deque(in_view)
-        self._cards_todo.extend(name for name in names if name not in in_view)
+        shown = set(self._shown_names)   # a search's cards before the ones it hides
+        self._cards_todo.extend(sorted((name for name in names if name not in in_view),
+                                       key=lambda name: name not in shown))
         if not self._background:
             self._work_cards(None, settings)
         elif self.isVisible():
             self._work_cards(self.CARD_SLICE_S, settings)
         self._sync_empty_label()
         # while this page generates, the label is its Stop and stays clickable
-        generating = bool(self._running) and self._running.get('kind') != 'expand'
+        generating = bool(self._running) and not self._style_job()
         self.generate_split.setEnabled(generating or (enabled and bool(names) and not self._running
                                                       and not self._others_running()))
         self.add_char_btn.setEnabled(enabled and not self._running)
@@ -4604,7 +5031,7 @@ class ReferencesEditor(QWidget):
         """The names of the cards the list shows now."""
         height = self.scroll.viewport().height()
         shown = []
-        for name in self._card_names or ():
+        for name in self._shown_names:
             card = self._cards.get(name)
             if card is not None:
                 top = card.mapTo(self.scroll.viewport(), QPoint(0, 0)).y()
@@ -4623,7 +5050,7 @@ class ReferencesEditor(QWidget):
         settings = settings or self._settings()
         # blocked as _set_busy blocks them: this page's job, or another one (a closed window's job still running)
         busy = bool(self._running) or self._others_running()
-        selected = set(self.selected_names())
+        selected, shown = set(self.selected_names()), set(self._shown_names)
         places = sorted(self._card_order[name] for name in self._cards if name in self._card_order)
         # one layout at the end, in the list's new height: laid out in the old one, every card was squeezed and
         # stretched again for each round
@@ -4645,22 +5072,28 @@ class ReferencesEditor(QWidget):
             card.refresh(self.refs, core.character_entry_text(self._entries, name, settings),
                          self._card_notes.get(name, ''), self._drafts.get(name), core.entry_gender(self._entries, name))
             card.set_busy(busy)
-            card.show()   # its height counts below
+            card.setVisible(name in shown)   # its height counts below
             if until is not None and time.perf_counter() >= until:
                 break
-        width = self.cards_host.width()
-        height = self.cards_layout.totalHeightForWidth(width)
-        missing = len(self._card_order) - len(self._cards)
-        # room for the cards still to come, as tall as the ones that are there: the list keeps its height (and the
-        # scroll bar its place) while they are made, and nothing in view is painted again
-        room = (height + missing * height // max(1, len(self._cards)) if missing > 0 else 0)
-        if not room or self.cards_host.minimumHeight() < height:
-            self.cards_host.setMinimumHeight(room)
-        self.cards_host.resize(width, max(self.cards_host.height(), height, room))
-        self.cards_layout.setEnabled(True)
-        self.cards_layout.activate()
+        self._fit_cards()
         if self._cards_todo:
             self._cards_timer.start(0)
+
+    def _fit_cards(self, shrink=False):
+        """Lay the cards out in the list's new height (``shrink``: it may get lower, a new search)."""
+        width = self.cards_host.width()
+        height = self.cards_layout.totalHeightForWidth(width)
+        made = sum(1 for name in self._shown_names if name in self._cards)
+        missing = len(self._shown_names) - made
+        # room for the cards still to come, as tall as the ones that are there: the list keeps its height (and the
+        # scroll bar its place) while they are made, and nothing in view is painted again
+        room = (height + missing * height // max(1, made) if missing > 0 else 0)
+        if not room or shrink or self.cards_host.minimumHeight() < height:
+            self.cards_host.setMinimumHeight(room)
+        now = self.scroll.viewport().height() if shrink else self.cards_host.height()
+        self.cards_host.resize(width, max(now, height, room))
+        self.cards_layout.setEnabled(True)
+        self.cards_layout.activate()
 
     def _continue_cards(self):
         if not self._cards_todo or not self.isVisible():   # out of view: showEvent goes on
@@ -4672,15 +5105,20 @@ class ReferencesEditor(QWidget):
 
     def _sync_empty_label(self):
         """The line under the cards: why there are none, or how many are still to come."""
-        names = self._card_names or ()
-        missing = len(names) - len(self._cards)
-        if missing > 0:
-            self.empty_label.setText(f"Loading characters… ({len(self._cards)} of {len(names)})")
+        names, shown = self._card_names or (), self._shown_names
+        made = sum(1 for name in shown if name in self._cards)
+        missing = len(shown) - made
+        unmatched = bool(names) and not shown
+        self.clear_search_btn.setVisible(unmatched)
+        if unmatched:
+            self.empty_label.setText(core.no_character_match_text(self._search))
+        elif missing > 0:
+            self.empty_label.setText(f"Loading characters… ({made} of {len(shown)})")
         elif not names:
             self.empty_label.setText(
                 "No characters to show: pick a book and, with a glossary in use, widen the entry types or lower the "
                 "minimum letters." if self.output_dir else "Pick a book (its output folder) to see its characters.")
-        self.empty_label.setVisible(missing > 0 or not names)
+        self.empty_label.setVisible(missing > 0 or not shown)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -4867,8 +5305,8 @@ class ReferencesEditor(QWidget):
             self._row_host, self.window(), "Pick characters", f"{what}.", None, select_buttons=True,
             search="Search names…", kinds={}, groups={}, group_texts=PICK_GENDER_TEXTS,
             sorts=core.PICK_SORT_TEXTS, sort_tooltip=core.PICK_SORT_TOOLTIP, loading="Loading characters…",
-            note="Characters added with + Character are always included. Unticking a character keeps the profile and "
-                 "pictures it already has.")
+            note=f"Characters added with {core.ADD_CHARACTER_LABEL} are always included. Unticking a character keeps "
+                 "the profile and pictures it already has.")
         dialog.resize(640, 640)
         dialog.pick_counts = None
 
@@ -4930,13 +5368,20 @@ class ReferencesEditor(QWidget):
         return [path for path in files if path not in bad]
 
     def _add_character(self):
-        name = ' '.join(self.name_edit.text().split())
-        if not name or not self._need_book():
+        """**+ Add character…**: ask for the name and show its new card; a name that has a card goes to that card."""
+        if not self._need_book() or self._running:
             return
-        core.add_reference_names(self.refs, [name])
-        self.name_edit.clear()
-        self.save()
-        self._render()
+        typed, ok = QInputDialog.getText(self, core.ADD_CHARACTER_TITLE, "Character name:")
+        name = ' '.join(typed.split())
+        if not ok or not name:
+            return
+        name, there = core.character_to_add(self._entries, self._card_names, name)
+        if there is None:
+            core.add_reference_names(self.refs, [name])
+            self.save()
+            self._render()
+            self.clear_search()
+        self.go_to_card(there or name)
 
     def add_images(self, name):
         if not self._need_book() or self._running:
@@ -4997,6 +5442,41 @@ class ReferencesEditor(QWidget):
             return False
         return self._start([name], False, (core.REGENERATE_SHEET_STEP,), sheets={name: {rel: parent_rel}})
 
+    def create_picture_sheets(self, name, rels, anchor=None):
+        """**Create reference sheet…** from ``name``'s own pictures ``rels`` (a picture's menu, the viewer, after Replace
+        art): one question, the crop of each picture (for this request only), then one image request per picture as this
+        page's job; each sheet takes its picture's place. ``anchor``: the window asked from."""
+        refused = self._refusal()
+        if refused:
+            self.status.setText(refused)
+            return False
+        parent = anchor or self
+        paths = [os.path.join(core.interactive_dir(self.output_dir), rel) for rel in rels]
+        if not all(core.is_reference_image(path) for path in paths):   # nothing to crop or to send
+            self.status.setText(core.picture_sheet_note(0, error="the picture is missing or not an image"))
+            return False
+        if not paths or not _ask(parent, core.PICTURE_SHEET_TITLE, core.picture_sheet_question(name, len(paths))):
+            return False
+        pictures = []
+        for number, (rel, path) in enumerate(zip(rels, paths), 1):
+            dialog = CropPictureDialog(path, None, parent.window(), sheet_of=name + (
+                f" ({number} of {len(paths)})" if len(paths) > 1 else ''))
+            try:
+                if dialog.exec() != QDialog.Accepted:   # Cancel: nothing is sent at all
+                    return False
+                pictures.append((rel, dialog.box()))
+            finally:
+                dialog.deleteLater()
+        from interactive_images_runner import create_picture_sheets
+
+        bridge, factory = self._bridge, self.client_factory
+
+        def prepare(config, output_dir, stop, log, batch):
+            return lambda: create_picture_sheets(
+                config, output_dir, name, pictures, stop_event=stop, log=log, client_factory=factory, batch=batch,
+                on_progress=lambda who, status: bridge.progress.emit(who, status))
+        return self._launch(prepare, 'picture_sheets')
+
     def undo_art(self, name):
         """**◀ Previous**: the character's art before its current version (nothing is dropped)."""
         if self._running:
@@ -5052,7 +5532,8 @@ class ReferencesEditor(QWidget):
     def replace_art(self, name, choice='own'):
         """Replace the pictures Glossarion drew for ``name`` with images of your own (``choice`` 'own'), pictures
         from the book's source file ('book') or pictures Interactive Images already made ('generated': the
-        Gallery's); they are never redrawn automatically. Then ask whether the profile should be rewritten from them."""
+        Gallery's); they are never redrawn automatically. Then ask whether to make reference sheets of them
+        (:meth:`create_picture_sheets`; No keeps the pictures as the art)."""
         if not self._need_book() or self._running:
             return False
         if choice == core.REPLACE_ART_BOOK:
@@ -5075,9 +5556,7 @@ class ReferencesEditor(QWidget):
         self.pictures.change(name, core.ART_STEP_REPLACE, replace)
         if not added:
             return False
-        if _ask(self, "Rewrite profile", "Rewrite the profile from this image?"):
-            self._drafts.pop(name, None)
-            self._start([name], True, ('profile',))
+        self.create_picture_sheets(name, added)
         return True
 
     def remove_image(self, name, rel, ask=True):
@@ -5274,7 +5753,7 @@ class ReferencesEditor(QWidget):
         return True
 
     def request_stop(self):
-        """The ⏹ Stop generating / Stop expanding click: the window's Stop (``request_stop``), which stops this page's job."""
+        """The ⏹ Stop generating / Stop expanding / Stop creating click: the window's Stop (``request_stop``), which stops this page's job."""
         if self._running:
             request_stop(self.owner)
             self.stop()
@@ -5286,7 +5765,7 @@ class ReferencesEditor(QWidget):
                 self._running['stop'].set()
                 if log_it:
                     _log(self.owner, "⏹ Interactive Images: stopping…")
-            if self._running.get('kind') == 'expand':
+            if self._style_job():
                 self._expand_note("Stopping…")
                 self._sync_expand()
                 return
@@ -5332,7 +5811,7 @@ class ReferencesEditor(QWidget):
         else:
             self._update_redraw()
         run = self._running or {}
-        generating = bool(busy and run.get('kind') != 'expand')   # Expand's Stop is its own button
+        generating = bool(busy and not self._style_job())   # an art style job's Stop is its own button
         self.generate_split.set_running(generating, stopping=bool(generating and run.get('stopping')))
         self._sync_expand()
         self._sync_selection_buttons()
@@ -5352,6 +5831,9 @@ class ReferencesEditor(QWidget):
         """Another job started or ended: refresh the buttons while this page is not generating."""
         try:
             if not self._running:
+                others, self._others_ran = self._others_ran, self._others_running()
+                if others and not self._others_ran and self.output_dir:
+                    self.reload_refs()   # it may have drawn characters: the next edit here must not save the old ones
                 self._set_busy(False)
         except RuntimeError:   # the page is gone
             pass
@@ -5362,7 +5844,7 @@ class ReferencesEditor(QWidget):
         card = self._cards.get(name)
         if status == 'start':
             if card is not None:
-                card.set_status("working…")
+                card.set_status(CARD_WORKING)
         elif status in ('done', 'failed'):
             self.refs = core.load_references(self.output_dir)
             if card is not None:
@@ -5377,14 +5859,24 @@ class ReferencesEditor(QWidget):
 
     def _on_finished(self, result):
         kind, self._running = (self._running or {}).get('kind'), None
-        if kind == 'expand':   # the new picture is shown already (show_expanded_reference)
+        if kind == 'expand':   # the new picture is shown already (expanded_references_changed)
             self._set_busy(False)
             self.status.setText("")
             self._expand_note(
                 f"The art style reference was not expanded: {result}" if isinstance(result, Exception) else
                 "Stopped; the art style reference is unchanged." if result.stopped else
                 f"The art style reference was not expanded: {result.error}" if result.error else
-                "✅ The new picture is now the art style reference.")
+                "✅ The new picture is in your expanded references, in rotation.")
+            return
+        if kind == 'sheet':   # the new sheet is in the gallery already (_sheet_created)
+            self._set_busy(False)
+            self.status.setText("")
+            self._expand_note(
+                f"The reference sheet was not created: {result}" if isinstance(result, Exception) else
+                "Stopped; no reference sheet was created." if result.stopped else
+                f"The reference sheet was not created: {result.error}" if result.error else
+                "✅ " + core.reference_sheet_added_note(_config(self.owner), result.path)
+                + ' <a href="gallery" style="color: #5a9fd4;">Open the gallery</a>')
             return
         # the cards are refreshed in place (rebuilt only when the list of names changed): a rebuild threw the scroll
         # position away (owner 2026-12-06: "regenerate art scroll my down to the bottom when it received a result")
@@ -5393,11 +5885,19 @@ class ReferencesEditor(QWidget):
         else:
             self.refs = core.empty_references()
             self._render()
+        for card in self._cards.values():   # stopped before its end
+            if card.status.text() == CARD_WORKING:
+                card.set_status("")
         self._set_busy(False)
         if self.output_dir:   # the viewers and the gallery show the new pictures
             pictures_changed(self.owner, self.output_dir, source=self)
         # the main window's buttons and the stop reset: run_bridge(owner).characters_ended, sent right after this
-        if isinstance(result, Exception):
+        if kind == 'picture_sheets':
+            self.status.setText(core.picture_sheet_note(0, error=str(result)) if isinstance(result, Exception) else
+                                core.picture_sheet_note(result.images, result.failed, result.stopped,
+                                                        result.no_image_model or (result.errors or [''])[0],
+                                                        result.as_version))
+        elif isinstance(result, Exception):
             self.status.setText(f"Failed: {result}")
         else:
             self.status.setText(
@@ -6059,7 +6559,8 @@ def pick_book_images(parent, paths, **kwargs):
 
 #: the viewer's keys (its hint line and the buttons' tooltips)
 VIEWER_HINT = ("Ctrl+wheel or + / − zoom (the wheel alone zooms while the picture fits) · drag to pan · 0 or "
-               "double-click fits · 1 = 100% · ← / → pictures · ↑ / ↓ characters · Esc closes")
+               "double-click fits · 1 = 100% · ← / → pictures · ↑ / ↓ characters · Ctrl+S saves the picture · Esc closes")
+SAVE_IMAGE_LABEL = "💾 Save image…"
 VIEWER_ZOOM_STEP = core.VIEWER_ZOOM_STEP
 VIEWER_MIN_ZOOM = core.VIEWER_MIN_ZOOM
 VIEWER_MAX_ZOOM = core.VIEWER_MAX_ZOOM
@@ -6104,16 +6605,45 @@ class _ShortLabel(QLabel):
         painter.end()
 
 
+_SAVE_FOLDER = []   # where the last Save image… went (this session)
+
+
+def save_image_as(parent, path, name=''):
+    """**💾 Save image…**: a copy of the picture file ``path``, byte for byte, under a chosen name (``name``: the
+    suggested one, else its own). Returns the new file; None when cancelled or when it failed (a message says so)."""
+    name = name or os.path.basename(path)
+    ext = os.path.splitext(path)[1]
+    folder = _SAVE_FOLDER[0] if _SAVE_FOLDER else QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)
+    target, _f = QFileDialog.getSaveFileName(parent, "Save image", os.path.join(folder, name),
+                                             f"Image (*{ext});;All files (*)")
+    if not target:
+        return None
+    if not os.path.splitext(target)[1]:
+        target += ext
+        if os.path.exists(target) and not _ask(parent, "Save image", f"Replace this file?\n\n{target}"):
+            return None
+    try:
+        shutil.copyfile(path, target)
+    except shutil.SameFileError:   # saved onto itself: it is there already
+        pass
+    except OSError as exc:
+        QMessageBox.warning(parent, "Save image", f"The image could not be saved:\n{exc}")
+        return None
+    _SAVE_FOLDER[:] = [os.path.dirname(target)]
+    return target
+
+
 class ImageViewerDialog(QDialog):
     """The picture viewer (the cards' pictures and the gallery's **Open full size**): the picture fitted to the
     window, zoom (Ctrl+wheel, + / −; the wheel alone while it fits), drag to pan, 0 / double-click fit, 1 = 100%;
     ← / → (and ◀ ▶) the previous / next picture of the set (a card: the character's pictures in card order; the
     gallery: its filtered list), ↑ / ↓ the previous / next character (from a card), Esc closes. A character picture
     offers the sheet actions (Regenerate sheet, Regenerate sheet from…, Rename, Move left / right with Alt+← / →,
-    Delete with the Delete key); a chapter picture Go to chapter, Fix this image… and Delete.
+    Delete with the Delete key); a chapter picture Go to chapter, Fix this image… and Delete. Every picture can be
+    saved (💾 Save image…, Ctrl+S).
 
-    ``gallery`` is the host: :class:`InteractiveImagesGalleryDialog` or the Characters page
-    (:class:`ReferencesEditor`); it gives ``viewer_items(image)``, ``viewer_characters()`` (None: no ↑ / ↓) and
+    ``gallery`` is the host: :class:`InteractiveImagesGalleryDialog`, the Characters page
+    (:class:`ReferencesEditor`) or its :class:`ExpandedReferencesDialog`; it gives ``viewer_items(image)``, ``viewer_characters()`` (None: no ↑ / ↓) and
     ``pictures`` (:class:`BookPictures`)."""
 
     deleted = Signal(str)   # the image id
@@ -6181,6 +6711,7 @@ class ImageViewerDialog(QDialog):
         self.next_version_btn = _button(core.NEXT_VERSION_LABEL, 'default', compact=True)
         self.delete_btn = _button("🗑 Delete", 'danger', "Delete this image and its figure in the chapter", compact=True)
         # a character picture (reference sheet or your own image)
+        self.create_sheet_btn = _button(core.PICTURE_SHEET_LABEL, 'accent', core.PICTURE_SHEET_TIP, compact=True)
         self.regenerate_btn = _button(f"🔄 {core.REGENERATE_SHEET_LABEL}", 'accent', compact=True)
         self.regenerate_from_btn = _button(core.REGENERATE_SHEET_FROM_LABEL, 'accent', compact=True)
         self.regenerate_from_menu = QMenu(self.regenerate_from_btn)
@@ -6196,6 +6727,7 @@ class ImageViewerDialog(QDialog):
         # a picture of one of a character's art versions (View versions)
         self.version_btn = _button(core.USE_VERSION_LABEL, 'accent', "Make this version the character's art",
                                    compact=True)
+        self.save_btn = _button(SAVE_IMAGE_LABEL, 'default', "Save a copy of this picture (Ctrl+S)", compact=True)
         close_btn = _button("Close", compact=True)
         keys = QLabel("⌨")
         keys.setToolTip(VIEWER_HINT)
@@ -6205,19 +6737,20 @@ class ImageViewerDialog(QDialog):
         buttons.addWidget(self.version_btn)
         self.version_btn.setFocusPolicy(Qt.NoFocus)
         self.version_btn.clicked.connect(self.use_version)
-        self.sheet_buttons = (self.regenerate_btn, self.regenerate_from_btn, self.rename_btn, self.move_left_btn,
-                              self.move_right_btn, self.delete_sheet_btn)
+        self.sheet_buttons = (self.create_sheet_btn, self.regenerate_btn, self.regenerate_from_btn, self.rename_btn,
+                              self.move_left_btn, self.move_right_btn, self.delete_sheet_btn)
         for button in self.chapter_buttons + self.sheet_buttons:
             buttons.addWidget(button)
         buttons.addStretch(1)
         for widget in self.picture_version_widgets:
             buttons.addWidget(widget)
+        buttons.addWidget(self.save_btn)
         buttons.addWidget(keys)
         buttons.addWidget(close_btn)
         layout.addLayout(buttons)
         # the keys are the viewer's: no button takes the focus (an arrow would move it between buttons)
         for button in (self.prev_btn, self.next_btn, self.zoom_out_btn, self.fit_btn, self.actual_btn,
-                       self.zoom_in_btn, close_btn, self.previous_version_btn,
+                       self.zoom_in_btn, self.save_btn, close_btn, self.previous_version_btn,
                        self.next_version_btn) + self.chapter_buttons + self.sheet_buttons:
             button.setFocusPolicy(Qt.NoFocus)
         self.regenerate_image_btn.clicked.connect(self.regenerate_image)
@@ -6233,6 +6766,7 @@ class ImageViewerDialog(QDialog):
         self.chapter_btn.clicked.connect(lambda: gallery.go_to_chapter(self.image))
         self.fix_btn.clicked.connect(lambda: gallery.fix_image(self.image))
         self.delete_btn.clicked.connect(self._delete)
+        self.create_sheet_btn.clicked.connect(lambda: self.sheet_action('create_sheet'))
         self.regenerate_btn.clicked.connect(lambda: self.sheet_action('regenerate'))
         self.regenerate_from_menu.triggered.connect(
             lambda action: self.sheet_action('regenerate_from', action.data()))
@@ -6240,6 +6774,7 @@ class ImageViewerDialog(QDialog):
         self.move_left_btn.clicked.connect(lambda: self.sheet_action('left'))
         self.move_right_btn.clicked.connect(lambda: self.sheet_action('right'))
         self.delete_sheet_btn.clicked.connect(lambda: self.sheet_action('delete'))
+        self.save_btn.clicked.connect(self.save_image)
         close_btn.clicked.connect(self.close)
         self.show_image(image)
         self._fit_window(buttons)
@@ -6452,6 +6987,10 @@ class ImageViewerDialog(QDialog):
                 self.sheet_action('left' if key == Qt.Key_Left else 'right')
             event.accept()
             return
+        if mods & Qt.ControlModifier and key == Qt.Key_S:
+            self.save_image()
+            event.accept()
+            return
         handlers = {
             Qt.Key_Left: lambda: self.step(-1), Qt.Key_Right: lambda: self.step(1),
             Qt.Key_Up: lambda: self.character_step(-1), Qt.Key_Down: lambda: self.character_step(1),
@@ -6466,6 +7005,13 @@ class ImageViewerDialog(QDialog):
             return
         handler()
         event.accept()
+
+    def save_image(self):
+        """**💾 Save image…** (Ctrl+S): the shown picture (:func:`save_image_as`)."""
+        saved = save_image_as(self, self.image.path, self.image.file and os.path.basename(self.image.file))
+        if saved:
+            flash_saved(self.save_btn)
+        return saved
 
     # ---- details and actions ------------------------------------------------------------------------
     def _show_details(self):
@@ -6489,6 +7035,7 @@ class ImageViewerDialog(QDialog):
         self.position_label.setText(title)
         self.prev_btn.setEnabled(self.index > 0)
         self.next_btn.setEnabled(self.index < count - 1)
+        self.save_btn.setEnabled(os.path.isfile(image.path))
         for button in self.chapter_buttons:   # another picture (the Art style reference) has no actions
             button.setVisible(image.is_chapter_picture)
         busy = self._busy()
@@ -6528,6 +7075,9 @@ class ImageViewerDialog(QDialog):
         state = pictures.state(self.image.character, self.image.file)
         busy = state['busy']
         noun = "sheet" if state['drawn'] else "image"
+        self.create_sheet_btn.setVisible(not state['drawn'])
+        self.create_sheet_btn.setEnabled(not busy)
+        self.create_sheet_btn.setToolTip(core.picture_sheet_tooltip(state))
         self.regenerate_btn.setVisible(state['drawn'])
         self.regenerate_from_btn.setVisible(state['drawn'])
         self.regenerate_btn.setEnabled(not busy)
@@ -7313,6 +7863,7 @@ class InteractiveImagesGalleryDialog(QDialog):
             use.setEnabled(not image.current and not self.pictures.busy())
             actions[use] = 'use_version'
             actions[menu.addAction("🔍 Open full size")] = 'view'
+            actions[menu.addAction(SAVE_IMAGE_LABEL)] = 'save'
             return menu, actions
         sheet = image.is_sheet
         fix = menu.addAction(f"🛠 {FIX_MENU_ACTION}")
@@ -7326,6 +7877,7 @@ class InteractiveImagesGalleryDialog(QDialog):
         actions[redraw] = 'regenerate'
         menu.addSeparator()
         actions[menu.addAction("🔍 Open full size")] = 'view'
+        actions[menu.addAction(SAVE_IMAGE_LABEL)] = 'save'
         chapter = menu.addAction("📄 Go to chapter")
         chapter.setEnabled(not sheet)
         if sheet:
@@ -7353,6 +7905,10 @@ class InteractiveImagesGalleryDialog(QDialog):
             self.regenerate_image(image)
         elif action == 'view':
             self.open_viewer(image)
+        elif action == 'save':
+            saved = save_image_as(self, image.path)
+            if saved:
+                self._show_note(f"Saved as {saved}")
         elif action == 'chapter':
             self.go_to_chapter(image)
         elif action == 'rename':
@@ -7581,6 +8137,7 @@ class _RunBridge(QObject):
     picture_ready = Signal(str, object)    # output_dir, FixResult: one picture of a Fix / Regenerate selected
     state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
     style_expanded = Signal(str, str)  # Expand Art style reference: the new picture, Your own image it was made from
+    sheet_created = Signal(str)        # Create Reference sheet: the new sheet
     characters_ended = Signal(str)     # the Characters page's job ended (its window may be gone): its output_dir
 
 
@@ -7595,22 +8152,36 @@ def run_bridge(owner):
         # (owner 2026-12-18: "character step stopped" and Stop Translation stayed red)
         bridge.characters_ended.connect(lambda output_dir: _characters_job_ended(owner, output_dir))
         bridge.style_expanded.connect(lambda path, own: _style_expanded(owner, path, own))
+        bridge.sheet_created.connect(lambda path: _sheet_created(owner, path))
     return bridge
 
 
-def _style_expanded(owner, path, own=''):
-    """The expanded art style picture is there: it becomes the art style and is saved at once (whether or not the
-    Characters page is still open, and without its Save); an open page shows it."""
-    core.set_expanded_style_reference(_config(owner), path)
-    if own:
-        _config(owner)[core.STYLE_REFERENCE_PATH_KEY] = own
+def change_expanded_references(owner, change, select=False):
+    """Change the Expanded references gallery (``change(config)``, a ``core`` function) and save it at once, whether or
+    not the Characters page is open and without its Save; an open page and its gallery show it (``select``: the
+    dropdown goes to Expanded reference). Returns what ``change`` gave."""
+    result = change(_config(owner))
     _persist(owner)
     for editor in list(_EDITORS):
         try:
             if editor.owner is owner:
-                editor.show_expanded_reference(path)
+                editor.expanded_references_changed(select)
         except RuntimeError:   # being deleted
             pass
+    return result
+
+
+def _style_expanded(owner, path, own=''):
+    """The expanded art style picture is there: it joins the gallery, in rotation, and the expanded references become
+    the art style."""
+    if own:
+        _config(owner)[core.STYLE_REFERENCE_PATH_KEY] = own
+    change_expanded_references(owner, lambda config: core.set_expanded_style_reference(config, path), select=True)
+
+
+def _sheet_created(owner, path):
+    """The reference sheet of your picture is there: it joins the gallery; the chosen art style stays."""
+    change_expanded_references(owner, lambda config: core.add_reference_sheet(config, path))
 
 
 def _characters_job_ended(owner, output_dir):

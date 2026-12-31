@@ -198,7 +198,7 @@ def test_placeholder_text_store_round_trip():
     assert core.stored_placeholder_texts({core.PLACEHOLDER_TEXTS_KEY: {'bogus': 'x', 'gender_male': 3}}) == {}
     assert [item['name'] for item in core.placeholder_text_defs()] == [
         'character_gender', 'gender_male', 'gender_female', 'image_subjects_characters', 'image_subjects_backgrounds',
-        'image_subjects_both', 'style_reference', 'expand_style_reference', 'reference_line',
+        'image_subjects_both', 'style_reference', 'expand_style_reference', 'create_reference_sheet', 'reference_line',
         'glossary_entry_line', 'gender_line',
         'character_profile_line', 'narrator_line', 'priority_characters', 'sheet_outfit_bare', 'sheet_outfit_with']
 
@@ -380,7 +380,7 @@ def test_every_word_of_every_request_comes_from_a_template_a_placeholder_text_or
             checked += 1
     assert checked >= 6
     first_image = [r for r in sent if r['kind'] == 'image'][0]['messages'][-1]['content'][0]['text']
-    assert 'zqstylereference' in first_image          # the art-style reference label is the placeholder text
+    assert 'zqwho' in first_image and 'zqstylereference' not in first_image   # no art style beside Mira's picture
 
 
 def test_no_request_text_literals_remain_in_the_runner_and_core():
@@ -389,7 +389,7 @@ def test_no_request_text_literals_remain_in_the_runner_and_core():
     core_source = (SRC / 'interactive_images_core.py').read_text(encoding='utf-8')
     assert "or 'art style'" not in source and "or 'art style'" not in core_source
     # the only place the default wording lives is the placeholder default
-    assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours), not its character: draw the character as described, like this picture's character only where the description matches"
+    assert core.placeholder_default('style_reference') == "art style reference: use only its art style (line weight, eye style, shading and colours). Do not reuse any of its characters: draw the character as described"
 
 
 # ---------------------------------------------------------------------------------------------

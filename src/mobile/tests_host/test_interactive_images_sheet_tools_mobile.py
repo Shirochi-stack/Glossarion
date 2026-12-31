@@ -133,7 +133,7 @@ def test_the_card_strip_reorders_with_undo_and_its_menu_follows_the_sheet(tmp_pa
             keys = [i.key for i in first_menu.items if i.key]
             base0 = os.path.basename(order[0])
             assert keys == [f"ix-ref-thumb-Mira-{base0}-{w}" for w in
-                            ("open", "regenerate", "regenerate_from", "rename", "left", "right", "delete")]
+                            ("open", "regenerate", "regenerate_from", "rename", "left", "right", "save", "delete")]
             by_key = {i.key: i for i in first_menu.items if i.key}
             assert by_key[f"ix-ref-thumb-Mira-{base0}-regenerate_from"].disabled
             assert by_key[f"ix-ref-thumb-Mira-{base0}-regenerate_from"].content.tooltip == core.FIRST_SHEET_NOTE
@@ -189,7 +189,7 @@ def test_rename_delete_and_undo_bring_the_sheet_and_its_file_back(tmp_path):
             assert await screen.picture_action("Mira", order[1], "rename") == "Battle gear (night)"
             assert core.load_references(str(folder))[core.PICTURE_NAMES_KEY] == {order[1]: "Battle gear (night)"}
             tile = card.pictures.controls[1]
-            assert tile.tooltip.startswith("Reference sheet: Battle gear (night)\ndrawn by Glossarion")
+            assert tile.tooltip.message.startswith("Reference sheet: Battle gear (night)\ndrawn by Glossarion")
             assert core.picture_caption(screen.refs, "Mira", order[1]) == "Mira (Battle gear (night))"
             # an empty name brings the generated label back
             _answers(ctx, "")

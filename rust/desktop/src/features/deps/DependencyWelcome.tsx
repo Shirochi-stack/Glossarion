@@ -18,7 +18,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { create } from "zustand";
 import { HardDrive, X } from "lucide-react";
 import { Segmented, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import type { ComputeDevice, MangaDepsStatus, RuntimeDepsStatus, TorchVariant } from "../../lib/api";
+import { SHORT_PACKAGES } from "../../lib/shortDescriptions";
 import { useWorkspace } from "../../state/workspace";
 
 export const useDepsWelcome = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
@@ -35,18 +37,16 @@ export function formatSize(bytes: number): string {
 type Choice = { tokenizer: boolean; embedding: boolean; manga: boolean; torch: boolean; ffmpeg: boolean; pdfium: boolean };
 const DEFAULTS: Choice = { tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: false };
 
-function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
-  title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
+function Row({ title, size, note, short, checked, onChange, disabled, status, pct, children }: {
+  title: string; size: string; note: string; short: string; checked: boolean; onChange: (v: boolean) => void;
   disabled?: boolean; status?: string; pct?: number | null; children?: ReactNode;
 }) {
   return (
-    <li className="flex items-start gap-3 py-2.5">
+    <li className="flex items-start gap-3 py-2">
       <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2 text-[13px]">
-          <span className="font-medium text-fg">{title}</span>
-          <span className="tabular-nums text-[11.5px] text-muted">{size}</span>
-        </div>
-        <p className="mt-0.5 text-[11.5px] leading-snug text-muted">{note}</p>
+        <HelpText label={title} full={note} short={short} labelClass="text-[13px] font-medium text-fg">
+          <span className="ml-1 tabular-nums text-[11.5px] font-normal text-muted">{size}</span>
+        </HelpText>
         {children}
         {pct != null && (
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-hairline" role="progressbar" aria-label={`${title} download`} aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
@@ -302,6 +302,7 @@ export function DependencyWelcome() {
         <ul className="mt-2 divide-y divide-[var(--hairline)]">
           <Row
             title="Tokenizer tables"
+            short={SHORT_PACKAGES.tokenizer}
             size={tokInstalled ? "" : formatSize(tokMissing.reduce((n, i) => n + i.size, 0))}
             note="Exact token counts and the OpenAI script ban. Otherwise downloads automatically the first time it is needed."
             checked={tokInstalled || choice.tokenizer}
@@ -313,6 +314,7 @@ export function DependencyWelcome() {
           {emb.list.length > 0 && (
             <Row
               title="QA sentence embeddings"
+              short={SHORT_PACKAGES.embedding}
               size={emb.installed ? "" : formatSize(emb.missingBytes)}
               note="The QA Scanner's silent truncation check compares borderline chapter endings with this model (all-MiniLM-L6-v2), as Glossarion does with sentence-transformers. Without it they are judged by the quick score alone. Uses ONNX Runtime (the Manga row's), fetched the first time the check needs it if it is not there yet."
               checked={emb.installed || choice.embedding}
@@ -324,6 +326,7 @@ export function DependencyWelcome() {
           )}
           <Row
             title="Manga (ONNX Runtime + models)"
+            short={SHORT_PACKAGES.manga_models}
             size={mangaInstalled || !manga ? "" : formatSize(mangaBytes)}
             note={`Bubble detection and text cleaning on this computer. Needed only for the Manga tab.${device === "gpu" && gpuKind ? ` Runs on the GPU (${gpuKind === "cuda" ? "CUDA" : "CoreML"}) when it can, else the CPU.` : ""}`}
             checked={mangaInstalled || choice.manga}
@@ -334,6 +337,7 @@ export function DependencyWelcome() {
           />
           <Row
             title="PyTorch"
+            short={SHORT_PACKAGES.torch}
             size={torchInstalled || !torchVariant ? "" : formatSize(torchVariant.size)}
             note={torch?.note ?? "PyTorch's C++ runtime (libtorch), loaded at runtime from the data folder."}
             checked={torchInstalled || choice.torch}
@@ -353,6 +357,7 @@ export function DependencyWelcome() {
           </Row>
           <Row
             title="ffmpeg"
+            short={SHORT_PACKAGES.ffmpeg}
             size={ffmpegInstalled || !ffmpeg?.supported ? "" : `${formatSize(ffmpeg.size)} download, ${formatSize(ffmpeg.unpacked_bytes)} on disk`}
             note={ffmpeg?.supported ? ffmpeg.note : "Video tools for subtitles in videos and Interactive Images GIFs."}
             checked={ffmpegInstalled || choice.ffmpeg}
@@ -363,6 +368,7 @@ export function DependencyWelcome() {
           />
           <Row
             title="PDF page renderer"
+            short={SHORT_PACKAGES.pdfium}
             size={pdfiumInstalled || !pdfium?.supported ? "" : formatSize(pdfium.size)}
             note={pdfium?.note ?? "Draws PDF pages as images (PDFium): scanned PDFs and the Page Images PDF render mode."}
             checked={pdfiumInstalled || choice.pdfium}

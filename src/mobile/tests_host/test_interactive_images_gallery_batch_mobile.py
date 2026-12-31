@@ -923,8 +923,8 @@ def test_edits_wait_while_the_characters_job_runs(tmp_path):
             assert not await screen.save_drafts()
             screen.flush_profile("Person002")
             await screen.set_narrator("Person003", True)
-            screen.name_field.value = "New One"
-            assert await screen.add_character() == 0 and screen.name_field.value == "New One"
+            asked = len(ctx.extras["asked"])
+            assert await screen.add_character() == 0 and len(ctx.extras["asked"]) == asked
             await screen.remove_character("Person004")
             stored = core.load_references(str(folder))
             assert core.profile_text(stored, "Person001") == "Written by the job."

@@ -100,7 +100,7 @@ def test_view_versions_opens_the_gallery_on_them_and_use_this_version_makes_one_
     assert not gallery.use_version_btn.isHidden() and not gallery.use_version_btn.isEnabled()   # nothing picked
     first = next(image for image in shown if image.version == 0)
     menu, actions = gallery.context_menu_for(first)
-    assert [a.text() for a in actions] == [core.USE_VERSION_LABEL, "🔍 Open full size"]
+    assert [a.text() for a in actions] == [core.USE_VERSION_LABEL, "🔍 Open full size", "💾 Save image…"]
     menu.deleteLater()
     current = next(image for image in shown if image.current)
     menu, actions = gallery.context_menu_for(current)

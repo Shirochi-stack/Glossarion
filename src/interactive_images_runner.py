@@ -700,6 +700,7 @@ class ReferenceBuildResult:
     stopped: bool = False
     no_image_model: str = ''
     errors: List[str] = field(default_factory=list)
+    as_version: int = 0       # create_picture_sheets: sheets whose picture had left the card (kept as another version)
 
 
 def _translated_chapter_texts(output_dir, rules):
@@ -790,9 +791,21 @@ def missing_reference_count(config, output_dir, glossary_path=None):
                for name in core.selected_reference_characters(entries, settings, refs))
 
 
+def _draws_first_sheet(refs, name, settings, steps, regenerate, sheet_jobs):
+    """True when the art step of ``name`` draws a sheet from the art style picture (every other sheet is drawn from a
+    sheet of the character)."""
+    if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
+        found = (core.sheet_for_picture(refs, name, rel) for rel in _sheet_targets(refs, name, sheet_jobs))
+        return any(item is not None and item[0]['parent'] is None for item in found)
+    if ADDITIONAL_ART_STEP in steps and not regenerate and core.profile_text(refs, name):
+        added = core.additional_sheets(refs, name, settings)
+        return not added or any(sheet['parent'] is None for sheet in added)
+    return True
+
+
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model, sheet_jobs=None,
-                      refs=None, lock=None, expand=False, persist=True):
+                      refs=None, lock=None, expand=False, persist=True, styles=None):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
 
     For each name (None = the glossary characters the settings select): the profile when it has none (or
@@ -811,7 +824,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     ``lock``: the run's own references and the lock that guards them (Auto Expand Profiles makes entries while
     chapter pictures read them; None = load the book's own). ``expand``: Auto Expand Profiles' call: every entry
     gets its first sheet only. ``persist`` False: ``refs`` is a copy (one of several versions drawn at once,
-    :func:`_build_versions`): nothing is saved and no version recorded; the caller files the result."""
+    :func:`_build_versions`): nothing is saved and no version recorded; the caller files the result. ``styles``: the art
+    style picture of each name (:func:`core.take_style_references`) when the caller has given out the turns."""
     if refs is None:
         refs = core.load_references(output_dir)
     lock = lock if lock is not None else threading.RLock()
@@ -856,15 +870,24 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                                       settings.profile_max_passages, count_tokens=_token_counter(text_model),
                                       budget=budget // 2 if budget else 0, narrator=core.narrator_name(refs))
 
-    # the Art style reference setting's picture (None, or a missing own image: nothing is attached)
-    style_reference = core.style_reference_file(settings, output_dir, refs) if any(art for _n, _p, art in plan) else None
-    if style_reference and not refs.get('style'):
-        log(f"🎨 Interactive Images: art style reference {core.style_reference_label(settings.style_reference)} "
-            f"is attached to the reference images")
-
     def save():
         if persist:
             core.save_references(output_dir, refs)
+
+    # the Art style reference picture of each character (None, or a missing own image: nothing is attached), settled
+    # here: the expanded references take turns, and characters are drawn in parallel
+    expanded = settings.style_reference == core.STYLE_REFERENCE_EXPANDED
+    if styles is None:
+        with lock:
+            drawn_names = [name for name, _profile, art in plan
+                           if art and _draws_first_sheet(refs, name, settings, steps, regenerate, sheet_jobs)]
+            turn = refs.get(core.STYLE_TURN_KEY)
+            styles = dict(zip(drawn_names, core.take_style_references(settings, output_dir, refs, len(drawn_names))))
+            if refs.get(core.STYLE_TURN_KEY) != turn:
+                save()
+    if any(styles.values()) and not expanded:
+        log(f"🎨 Interactive Images: art style reference {core.style_reference_label(settings.style_reference)} "
+            f"is attached to the reference images")
 
     def do(item):
         name, need_profile, need_art = item
@@ -1033,13 +1056,16 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
             _check_stop(stop_event)
             parent_id = parent_of(sheet)
             if parent_id is None:
+                style_name, style_file = styles.get(name) or ('', None)
                 # the user's own art goes with it, listed by {reference_list}: the book's art-style images (else
                 # the Art style reference picture), then the other characters' images (never the pictures
                 # Glossarion drew), up to the image model's limit
                 with lock:
                     picked = core.own_art_references(
                         refs, name, core.effective_reference_count(clients.model('image'), settings.max_references),
-                        style_reference)
+                        style_file)
+                if expanded and (None, style_file) in picked:
+                    log(f"🎨 Interactive Images: art style reference of {name}: {style_name}")
             else:
                 # only the sheet it is drawn from goes with it (named as you named it, else by its outfit)
                 with lock:
@@ -1160,13 +1186,18 @@ def _build_versions(config, settings, output_dir, names, count, entries, tracker
     refs = core.load_references(output_dir)
     lock = threading.RLock()   # one lock: the copies' new file names never clash
     jobs = []
+    # each version is a new drawing: the expanded references take turns over them too
+    turn = refs.get(core.STYLE_TURN_KEY)
+    styles = iter(core.take_style_references(settings, output_dir, refs, len(names) * count))
+    if refs.get(core.STYLE_TURN_KEY) != turn:
+        core.save_references(output_dir, refs)
     for name in names:
         for number in range(1, count + 1):
-            jobs.append((name, number))
+            jobs.append((name, number, next(styles)))
     log(f"🎨 Interactive Images: drawing {count} version(s) of the art of {', '.join(names)}")
 
     def one(job):
-        name, number = job
+        name, number, style = job
         with lock:
             shadow = copy.deepcopy(refs)
             key = core.lookup_name(shadow.get('characters') or {}, name) or name
@@ -1177,7 +1208,7 @@ def _build_versions(config, settings, output_dir, names, count, entries, tracker
         part = ReferenceBuildResult()
         _build_references(config, settings, output_dir, [name], True, ('art',), entries, tracker, clients, dispatcher,
                           probe, stop_event, log, on_progress, part, batch, skip_rules, text_model, refs=shadow,
-                          lock=lock, persist=False)
+                          lock=lock, persist=False, styles={name: style})
         index = None
         with lock:
             result.images += part.images
@@ -2145,6 +2176,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             else:
                 picked = core.select_references(refs, scene, limit, settings.reference_sheets_sent)
             record['refs'] = [rel for _name, rel in picked]
+            record['ref_names'] = {rel: name for name, rel in picked if name}
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio
             content = _picture_content(settings, folder, refs, entries, genders, scene, item.prompt, picked,
@@ -2326,7 +2358,10 @@ def _image_record(output_dir, name):
 
 def _fix_references(output_dir, record, limit):
     """``[(name or None, relative path)]``: the reference images the picture was drawn with (its record's
-    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image)."""
+    ``refs``) that still exist, named after the character whose images hold them, else as the record's ``ref_names`` has them (an
+    object's gallery picture); None = an art-style image. Beside a character's picture the unnamed ones are left out
+    (:func:`core.select_references`), also for a picture drawn before that rule and for an art-style image the book
+    no longer lists."""
     refs = core.load_references(output_dir)
     folder = core.interactive_dir(output_dir)
     owners = {}
@@ -2334,12 +2369,18 @@ def _fix_references(output_dir, record, limit):
         for rel in paths:
             owners.setdefault(rel, name)
     picked = []
-    for rel in record.get('refs') or ():
-        rel = str(rel)
+    used = [str(rel) for rel in record.get('refs') or ()]
+    named = record.get('ref_names')
+    named = named if isinstance(named, dict) else {}
+    with_character = any(rel in owners and os.path.isfile(os.path.join(folder, rel)) for rel in used)
+    for rel in used:
         if len(picked) >= limit:
             break
+        name = owners.get(rel) or named.get(rel) or None
+        if with_character and not name:
+            continue
         if os.path.isfile(os.path.join(folder, rel)):
-            picked.append((owners.get(rel), rel))
+            picked.append((name, rel))
     return picked
 
 
@@ -2642,18 +2683,159 @@ def expand_style_reference(config, output_dir, *, stop_event=None, log=None, cli
     of the selected art style picture (its crop included), kept as ``references/art_style_expanded_<n>`` of the book.
     Nothing is replaced and ``config`` is not changed: the app calls :func:`core.set_expanded_style_reference` with
     the result's ``path``. Returns a :class:`FixResult`; never raises for a failed request."""
+    settings = core.settings_from_config(config)
+    return _draw_style_picture(
+        config, settings, output_dir, core.style_reference_file(settings, output_dir), 'expand_style_reference',
+        'art_style_expanded', "the selected art style reference has no picture",
+        f"✨ Interactive Images: expanding the art style reference {core.style_reference_label(settings.style_reference)}",
+        "expanded art style reference", core.EXPAND_STYLE_TITLE, stop_event, log, client_factory, batch)
+
+
+def create_reference_sheet(config, output_dir, picture_path, *, stop_event=None, log=None, client_factory=None,
+                           batch=None):
+    """**Create Reference sheet**: one request draws a reference sheet (``create_reference_sheet`` text) of the
+    character in your picture ``picture_path``, kept as ``references/reference_sheet_<n>`` of the book. ``config`` is
+    not changed: the app calls :func:`core.add_reference_sheet` with the result's ``path``. Returns a
+    :class:`FixResult`; never raises for a failed request."""
+    picture = str(picture_path or '')
+    usable = os.path.isfile(picture) and core.is_reference_image(picture)
+    return _draw_style_picture(
+        config, core.settings_from_config(config), output_dir, picture if usable else None, 'create_reference_sheet',
+        'reference_sheet', "the picked file is missing or not a picture (PNG, JPEG or WebP)",
+        f"📋 Interactive Images: creating a reference sheet of {os.path.basename(picture)}",
+        "reference sheet", core.CREATE_SHEET_TITLE, stop_event, log, client_factory, batch)
+
+
+def create_picture_sheets(config, output_dir, name, pictures, *, stop_event=None, log=None, on_progress=None,
+                          client_factory=None, batch=None):
+    """**Create reference sheet** on pictures of the character ``name`` (a card picture's menu, the viewer, and after
+    Replace art): each picture is sent with the ``create_reference_sheet`` text and nothing else, and its sheet takes
+    the picture's place (:func:`core.place_picture_sheets`: one art version for the whole job, never redrawn
+    automatically). ``pictures``: relative paths, or ``(relative path, crop box or None)`` pairs; a crop is for this
+    request only (:func:`core.cropped_style_reference`). A failed or stopped picture stays as it was; the sheets
+    drawn before Stop are kept. Several pictures are drawn at once as the batch and Parallel image requests allow.
+    ``on_progress(name, status)`` and the result are :func:`build_character_references`'."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = ReferenceBuildResult()
+    settings = core.settings_from_config(config)
+    crops = dict((item, None) if isinstance(item, str) else (item[0], item[1]) for item in pictures or ())
+    prompt = core.placeholder_text(settings, 'create_reference_sheet').strip()
+    choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
+    if not crops:
+        return result
+    if not choice.model:
+        result.no_image_model = ("no image-capable model found: set an Interactive Images image model or an Image Gen "
+                                 "/ Edit pool model")
+        result.errors.append('no image model')
+        log(f"❌ Interactive Images: {result.no_image_model}")
+    elif not prompt:
+        result.errors.append("the create_reference_sheet placeholder text is empty")
+        log(f"❌ Interactive Images: {result.errors[0]}")
+    if result.errors:
+        result.failed = len(crops)
+        _notify(on_progress, name, 'failed', None)
+        return result
+    configure_image_key_pool(config, log)
+    probe_result = RunResult()
+    probe = _ImageProbe(choice.model, stop_event, probe_result, log) if choice.probe else None
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    lock = threading.Lock()
+    drawn = {}   # picture -> (its sheet's bytes, extension)
+    log(f"📋 Interactive Images: creating {len(crops)} reference sheet(s) from the pictures of {name}")
+    _notify(on_progress, name, 'start', None)
+
+    def failed(what, exc, count=1):
+        with lock:
+            result.failed += count
+            result.errors.append(f"{name}: reference sheet: {exc}")
+        log(f"⚠️ Interactive Images: the reference sheet from {what} of {name} failed, the picture is unchanged: {exc}")
+
+    def draw(rel):
+        _check_stop(stop_event)
+        try:
+            path = os.path.join(core.interactive_dir(output_dir), rel)
+            if not core.is_reference_image(path):
+                raise RuntimeError("the picture is missing or not an image")
+            source = core.cropped_style_reference(path, crops[rel])
+
+            def request():
+                return _request_from_picture(config, clients, dispatcher, prompt, source, stop_event)
+            drawing = probe.run(request) if probe is not None else request()
+            with lock:
+                drawn[rel] = drawing
+        except _Stop:
+            raise
+        except Exception as exc:
+            _check_stop(stop_event)   # a request Stop cancelled is the stop, not a failure
+            failed(rel, exc)
+
+    try:
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            with ThreadPoolExecutor(max_workers=max(1, min(len(crops), dispatcher.image_limit)),
+                                    thread_name_prefix='ii-picture-sheet') as pool:
+                for future in [pool.submit(draw, rel) for rel in crops]:
+                    try:
+                        future.result()
+                    except _Stop:
+                        result.stopped = True
+    finally:
+        sheets = [(rel, *drawn[rel]) for rel in crops if rel in drawn]
+        if sheets:   # onto the references as they are now (a card edit meanwhile is kept)
+            try:
+                refs = core.load_references(output_dir)
+                placed = core.place_picture_sheets(output_dir, refs, name, sheets)
+                core.save_references(output_dir, refs)
+                result.images = len(placed)
+                result.as_version = sum(1 for _rel, in_place in placed if not in_place)
+                for (rel, _data, _ext), (new, in_place) in zip(sheets, placed):
+                    log(f"✅ Interactive Images: reference sheet of {name} saved as {new}" + (
+                        f" in place of {rel}" if in_place else
+                        f"; {rel} is no longer on the card, so it is kept as another version"))
+            except Exception as exc:
+                failed('the pictures', exc, len(sheets))
+    result.no_image_model = probe_result.no_image_model
+    if result.stopped:
+        log("⏹ Interactive Images: creating the reference sheets was stopped"
+            + ("" if result.images else "; the pictures are unchanged"))
+    if result.failed:
+        _notify(on_progress, name, 'failed', None)
+    if result.images:
+        _notify(on_progress, name, 'done', None)
+    return result
+
+
+def _request_from_picture(config, clients, dispatcher, prompt, source, stop_event):
+    """One image request with the text ``prompt`` and the picture file ``source``, nothing else, in
+    :data:`EXPANDED_STYLE_RATIO`. Returns ``(data, extension)``."""
+    content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
+    with dispatcher.request('image'), clients.checkout('image') as client:
+        _set_image_aspect(client, EXPANDED_STYLE_RATIO)
+        reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+        _check_stop(stop_event)
+        data, ext = _image_bytes_from_response(client, reply)
+    if not data:
+        raise RuntimeError("the image model returned no image")
+    return data, ext
+
+
+def _draw_style_picture(config, settings, output_dir, source, placeholder, stem, no_source, starting, what, action,
+                        stop_event, log, client_factory, batch):
+    """One request with the text ``placeholder`` and the picture ``source`` (None: the error ``no_source``), its
+    picture kept as ``references/<stem>_<n>`` of the book. ``starting`` / ``what`` / ``action``: the log's words."""
     log = log or print
     stop_event = stop_event or threading.Event()
     client_factory = client_factory or _default_client_factory
     result = FixResult(ratio=EXPANDED_STYLE_RATIO)
-    settings = core.settings_from_config(config)
-    source = core.style_reference_file(settings, output_dir)
-    prompt = core.placeholder_text(settings, 'expand_style_reference').strip()
+    prompt = core.placeholder_text(settings, placeholder).strip()
     choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
     if not source:
-        result.error = "the selected art style reference has no picture"
+        result.error = no_source
     elif not prompt:
-        result.error = "the expand_style_reference placeholder text is empty"
+        result.error = f"the {placeholder} placeholder text is empty"
     elif not choice.model:
         result.error = ("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit "
                         "pool model")
@@ -2665,38 +2847,31 @@ def expand_style_reference(config, output_dir, *, stop_event=None, log=None, cli
     batch, env_batch = split_batch(batch, settings.image_workers)
     clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
     dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
-    log(f"✨ Interactive Images: expanding the art style reference {core.style_reference_label(settings.style_reference)}")
+    log(starting)
     try:
-        content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _data_url(source)}}]
         with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
-            with dispatcher.request('image'), clients.checkout('image') as client:
-                _set_image_aspect(client, result.ratio)
-                reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
-                _check_stop(stop_event)
-                data, ext = _image_bytes_from_response(client, reply)
-        if not data:
-            raise RuntimeError("the image model returned no image")
+            data, ext = _request_from_picture(config, clients, dispatcher, prompt, source, stop_event)
         folder = os.path.join(core.interactive_dir(output_dir), 'references')
         os.makedirs(folder, exist_ok=True)
         ext = '.' + str(ext).lstrip('.')
         used = {os.path.splitext(name)[0].lower() for name in os.listdir(folder)}
-        number = next(n for n in range(1, len(used) + 2) if f'art_style_expanded_{n}' not in used)
-        result.path = os.path.abspath(os.path.join(folder, f'art_style_expanded_{number}{ext}'))
+        number = next(n for n in range(1, len(used) + 2) if f'{stem}_{n}' not in used)
+        result.path = os.path.abspath(os.path.join(folder, f'{stem}_{number}{ext}'))
         temp = result.path + '.part'
         with open(temp, 'wb') as handle:
             handle.write(data)
         os.replace(temp, result.path)
         result.file = os.path.basename(result.path)
-        log(f"✅ Interactive Images: expanded art style reference saved as {result.path}")
+        log(f"✅ Interactive Images: {what} saved as {result.path}")
     except _Stop:
         result.stopped = True
-        log("⏹ Interactive Images: Expand Art style reference was stopped")
+        log(f"⏹ Interactive Images: {action} was stopped")
     except Exception as exc:
         if stop_event.is_set():   # a request Stop cancelled is the stop, not a failure
             result.stopped = True
         else:
             result.path, result.error = '', str(exc)
-            log(f"❌ Interactive Images: the art style reference was not expanded: {exc}")
+            log(f"❌ Interactive Images: {action} failed: {exc}")
     return result
 
 
@@ -2900,7 +3075,7 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
 
 
 __all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'RedrawResult', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
-           'build_character_references', 'fix_image', 'global_stop_requested',
+           'build_character_references', 'create_picture_sheets', 'create_reference_sheet', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'expand_style_reference', 'owner_recompiler',
            'prepare_stylesheet', 'redraw_images', 'run_after_translation',

@@ -86,11 +86,13 @@ def test_the_skip_checkbox_is_on_both_pages_defaults_on_and_the_two_follow_each_
 
 
 @pytest.mark.usefixtures('say_yes')
-def test_generate_all_missing_includes_the_characters_added_by_hand(book):
+def test_generate_all_missing_includes_the_characters_added_by_hand(book, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
     owner, editor = _editor(book)
     fleet = Fleet()
     editor.client_factory = fleet.factory
-    editor.name_edit.setText('Zed Marrow')
+    monkeypatch.setattr(QInputDialog, 'getText', staticmethod(lambda *_a, **_k: ('Zed Marrow', True)))
     editor.add_char_btn.click()
     assert 'Zed Marrow' in editor._card_names
     editor.generate_missing('both')
