@@ -2181,6 +2181,8 @@ AUTO_EXPAND_TOOLTIP = ("Before a chapter picture is drawn, every character in it
                        "book that shows it is attached. Pictures drawn at the same time that need the same entry "
                        "wait for it and make it once.")
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
+#: A card's status line while a job works on it.
+CARD_WORKING = "working…"
 #: The character search waits this long after the last key before it filters the cards (ms).
 SEARCH_DELAY_MS = 150
 #: A card's profile box is saved this long after the typing stops (ms).
@@ -3857,6 +3859,7 @@ class ReferencesEditor(QWidget):
         self._viewers = []
         _EDITORS.add(self)
         # a translation / glossary / QA job or a Progress Manager run starting or ending: the Generate buttons
+        self._others_ran = self._others_running()   # another job worked when this page last looked (_sync_idle)
         run_bridge(owner).state_changed.connect(self._sync_idle)
         config = _config(owner)
         # the entry-types row and the minimum-length slider are the Emergency Glossary Compliance widgets, with
@@ -5372,8 +5375,7 @@ class ReferencesEditor(QWidget):
         name = ' '.join(typed.split())
         if not ok or not name:
             return
-        name = core.glossary_name_map(self._entries).get(name, name)   # an original name or alias: its character
-        there = core.lookup_name(self._card_names or (), name)
+        name, there = core.character_to_add(self._entries, self._card_names, name)
         if there is None:
             core.add_reference_names(self.refs, [name])
             self.save()
@@ -5450,6 +5452,9 @@ class ReferencesEditor(QWidget):
             return False
         parent = anchor or self
         paths = [os.path.join(core.interactive_dir(self.output_dir), rel) for rel in rels]
+        if not all(core.is_reference_image(path) for path in paths):   # nothing to crop or to send
+            self.status.setText(core.picture_sheet_note(0, error="the picture is missing or not an image"))
+            return False
         if not paths or not _ask(parent, core.PICTURE_SHEET_TITLE, core.picture_sheet_question(name, len(paths))):
             return False
         pictures = []
@@ -5826,6 +5831,9 @@ class ReferencesEditor(QWidget):
         """Another job started or ended: refresh the buttons while this page is not generating."""
         try:
             if not self._running:
+                others, self._others_ran = self._others_ran, self._others_running()
+                if others and not self._others_ran and self.output_dir:
+                    self.reload_refs()   # it may have drawn characters: the next edit here must not save the old ones
                 self._set_busy(False)
         except RuntimeError:   # the page is gone
             pass
@@ -5836,7 +5844,7 @@ class ReferencesEditor(QWidget):
         card = self._cards.get(name)
         if status == 'start':
             if card is not None:
-                card.set_status("working…")
+                card.set_status(CARD_WORKING)
         elif status in ('done', 'failed'):
             self.refs = core.load_references(self.output_dir)
             if card is not None:
@@ -5877,6 +5885,9 @@ class ReferencesEditor(QWidget):
         else:
             self.refs = core.empty_references()
             self._render()
+        for card in self._cards.values():   # stopped before its end
+            if card.status.text() == CARD_WORKING:
+                card.set_status("")
         self._set_busy(False)
         if self.output_dir:   # the viewers and the gallery show the new pictures
             pictures_changed(self.owner, self.output_dir, source=self)

@@ -366,3 +366,42 @@ def test_the_searched_cards_are_made_first_and_the_search_stays_lazy(book, monke
     assert 'Person 480' in editor._cards and not editor._cards['Person 480'].isHidden()
     editor.hide()
     editor.deleteLater()
+
+
+@pytest.mark.parametrize('typed, card', [
+    ('Hana', 'Hana'),               # also an alias of Tomas: the shown name comes first
+    ('\ud1a0\ub9c8\uc2a4', 'Tomas'), ('tom', 'Tomas'), ('HANNIE', 'Hana')])
+def test_add_character_goes_to_the_character_of_an_original_name_or_alias_in_any_case(book, monkeypatch, typed, card):
+    _owner_, editor = _shown_editor(book)
+    for entry in editor._entries:
+        entry['aliases'] = {'Tomas': ['Tom', 'Hana'], 'Hana': ['Hannie']}.get(entry['translated_name'], [])
+    before, went = list(editor._card_names), []
+    monkeypatch.setattr(editor, 'go_to_card', went.append)
+    _named(monkeypatch, typed)
+    editor.add_char_btn.click()
+    assert went == [card] and editor._card_names == before
+    assert typed not in core.load_references(str(book))['characters'] or typed == card
+    editor.hide()
+    editor.deleteLater()
+
+
+def test_the_page_shows_what_another_job_drew_and_never_saves_over_it(book):
+    """Progress Manager > Generate references with the Characters page open: its old copy is not saved again."""
+    from types import SimpleNamespace
+    import interactive_images_gui as ixg
+
+    owner, editor = _shown_editor(book)
+    owner._interactive_images_run = {'thread': SimpleNamespace(is_alive=lambda: True), 'kind': 'references'}
+    ixg.notify_run_state(owner)
+    refs = core.load_references(str(book))
+    drawn = core.add_generated_image(str(book), refs, 'Hana', _png(), 'png')
+    refs[core.STYLE_TURN_KEY] = 5
+    core.save_references(str(book), refs)
+    owner._interactive_images_run['done'] = True
+    ixg.notify_run_state(owner)
+    editor.set_priority('Mira', 3)
+    refs = core.load_references(str(book))
+    assert refs['characters']['Hana'] == [drawn] and refs[core.STYLE_TURN_KEY] == 5
+    assert core.character_priority(refs, 'Mira') == 3
+    editor.hide()
+    editor.deleteLater()
