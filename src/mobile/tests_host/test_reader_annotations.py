@@ -682,33 +682,92 @@ def test_the_whole_lines_of_a_selection_in_a_real_browser(tmp_path):
 
 
 def test_add_to_auto_redaction_takes_the_whole_line():
-    from glossarion_mobile.ui.reader import model as rm
     from glossarion_mobile.ui.reader.chrome import SelectionChipRow
     from glossarion_mobile.ui.reader.reader_view import ReaderScreen
 
-    stored, notes = {}, []
+    stored, notes, marked = {}, [], []
     reader = types.SimpleNamespace(
         deps=types.SimpleNamespace(config=types.SimpleNamespace(set=stored.__setitem__)), _config_get=stored.get,
-        selection=types.SimpleNamespace(hide=lambda: None), notify=notes.append, _selection_lines=["나는 문을 열었다."])
+        selection=types.SimpleNamespace(hide=lambda: None), notify=notes.append, _selection_lines=["나는 문을 열었다."],
+        _mark_redacted=lambda redraw=False: marked.append(redraw))
     ReaderScreen._add_to_redaction(reader, "문을")
     assert stored == {"auto_redaction_words": ["나는 문을 열었다."]} and notes[-1].startswith("Added to auto redaction")
+    assert marked == [True]  # the page on screen shows it at once
     ReaderScreen._add_to_redaction(reader, "문을")
     assert notes[-1].startswith("Already in the redaction list")
 
-    def can(flavor, alternate):
-        return ReaderScreen._can_redact(types.SimpleNamespace(
-            session=types.SimpleNamespace(flavor=flavor, has_alternate=alternate)))
-
-    assert can(rm.ORIGINAL, True) and can(rm.TRANSLATED, False) and not can(rm.TRANSLATED, True)
     chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print,
-                             on_redact=notes.append)
-    chips.show("x", original_mode=False, target_language="English", rect=None, height=800, can_redact=False)
-    assert chips.redact_item in chips.more and "raw view only" in chips.redact_item.text
+                             on_redact=notes.append, on_redact_list=lambda text: notes.append("list"))
+    chips.show("x", original_mode=False, target_language="English", rect=None, height=800)
+    at = chips.actions.index(chips.redact_item)
+    assert chips.actions[at + 1] is chips.redact_list_item and chips.redact_list_item.text == "Open auto redaction menu"
     chips.expand()
-    row = next(c for c in chips.container.content.controls if c.key == "sel-redact")
-    assert row.on_click is None  # shown, but it does nothing
-    chips.show("x", original_mode=True, target_language="English", rect=None, height=800)
-    assert not chips.redact_item.disabled and chips.redact_item.text == "Add to auto redaction" and not chips.expanded
+    next(c for c in chips.container.content.controls if c.key == "sel-redact-list").on_click(None)
+    assert notes[-1] == "list"
+    for original in (False, True):  # in the translated view too
+        chips.show("x", original_mode=original, target_language="English", rect=None, height=800)
+        assert not chips.redact_item.disabled and chips.redact_item.text == "Add to auto redaction"
+
+
+@needs_flet
+def test_the_lightweight_reader_marks_redacted_words():
+    from glossarion_mobile.ui.reader import model as rm
+    from glossarion_mobile.ui.reader.blocks import Block
+    from glossarion_mobile.ui.reader.fallback_view import FallbackPage
+
+    page = FallbackPage(on_tap_zone=print, on_pinch=print, on_pinch_end=print, on_paragraph=print, on_scroll=print)
+    settings = rm.ReaderSettings()
+    block = Block(kind="para", text="Then Ann Lee met Annual.")
+    page.redacted_words = ["Ann Lee", "Ann"]
+    page.render([block], theme={"bg": "#faf9f6"}, settings=settings)
+
+    def marked():
+        spans = page.block_boxes[0].content.spans or []
+        return [s.text for s in spans if s.style is not None and s.style.bgcolor == "#050609"]
+
+    assert marked() == ["Ann Lee"]
+    assert "".join(s.text for s in page.block_boxes[0].content.spans) == block.text
+    page.redacted_words = []
+    page.redraw()
+    assert marked() == [] and page.block_boxes[0].content.value == block.text
+
+
+def test_redacted_words_are_marked_in_a_real_browser(tmp_path):
+    """``auto_redaction.MARKS_JS`` finds what the Python rules find, over inline tags and furigana, and leaves the page
+    as it is."""
+    import html as html_lib
+
+    from auto_redaction import MARKS_JS
+
+    chrome = _browser()
+    if chrome is None or os.environ.get("GLOSSARION_TEST_NO_BROWSER") == "1":
+        pytest.skip("no Chrome / Chromium / Edge for the page script")
+    body = ("<div id='columns'><p>Then ann  <b>Lee</b> met Annual Ann.</p><p>이서<i>연</i>은 A+B (x)</p>"
+            "<p><ruby>漢字<rt>かんじ</rt></ruby>を読む</p><p>Ann<br>Lee</p></div>")
+    script = """
+      var before = document.getElementById('columns').innerHTML, out = {};
+      out.count = glMarkRedacted(["Ann", "Ann Lee", "이서연", "A+B (x)", "漢字を読む"]);
+      out.found = []; CSS.highlights.get('gl-redacted').forEach(function (r) { out.found.push(r.toString()); });
+      var css = document.getElementById('gl-redacted-style');
+      out.white = css.textContent; document.body.style.backgroundColor = '#1e1e1e'; glMarkRedacted(["Ann"]);
+      out.dark = css.textContent;
+      out.same = before === document.getElementById('columns').innerHTML;
+      out.off = [glMarkRedacted([]), CSS.highlights.has('gl-redacted')];
+      document.getElementById('out').textContent = JSON.stringify(out);"""
+    page = tmp_path / "page.html"
+    page.write_text("<!doctype html><html><head><meta charset='utf-8'></head><body>" + body + "<pre id='out'></pre><script>"
+                    + MARKS_JS + "</script><script>" + script + "</script></body></html>", encoding="utf-8")
+    result = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox",
+                             f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=5000",
+                             "--window-size=800,600", "--dump-dom", page.as_uri()],
+                            capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    if '<pre id="out">' not in result.stdout:
+        pytest.skip(f"the browser did not run the page: {result.stderr[-300:]}")
+    out = json.loads(html_lib.unescape(result.stdout.split('<pre id="out">', 1)[1].split("</pre>", 1)[0]))
+    assert out["found"] == ["ann  Lee", "Ann", "이서연", "A+B (x)", "漢字かんじを読む", "Ann"] and out["count"] == 6
+    assert "background-color:rgb(0,0,0);color:rgb(255,255,255)" in out["white"]
+    assert "background-color:rgb(225,225,225);color:rgb(30,30,30)" in out["dark"]
+    assert out["same"] and out["off"] == [0, False]
 
 
 def test_a_right_click_on_the_page_selects_its_line_in_a_real_browser(tmp_path):

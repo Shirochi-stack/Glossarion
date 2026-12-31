@@ -181,8 +181,8 @@ def refresh_prompt_profile_row(combo, buttons, profiles, reset_tooltip, delete_t
         button.setToolTip(reset_tooltip.format(name=selected) if builtin else delete_tooltip)
 
 
-def confirm_prompt_profile_action(parent, title, text):
-    """The profile rows' Yes/No question (No is the default)."""
+def confirm_prompt_profile_action(parent, title, text, extra=None):
+    """The profile rows' Yes/No question (No is the default); ``extra``: a widget between the text and the buttons."""
     from PySide6.QtWidgets import QMessageBox
     confirmation = QMessageBox(parent)
     confirmation.setWindowTitle(title)
@@ -196,6 +196,12 @@ def confirm_prompt_profile_action(parent, title, text):
         button_box.layout().setSpacing(12)
         for button in button_box.buttons():
             button.setMinimumWidth(button.sizeHint().width() + 12)
+        if extra is not None:
+            grid = confirmation.layout()
+            grid.removeWidget(button_box)
+            row, columns = grid.rowCount(), grid.columnCount()
+            grid.addWidget(extra, row, 0, 1, columns)
+            grid.addWidget(button_box, row + 1, 0, 1, columns)
     return confirmation.exec() == QMessageBox.Yes
 
 

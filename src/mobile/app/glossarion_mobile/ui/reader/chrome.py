@@ -502,6 +502,7 @@ class SelectionChipRow:
         on_highlight: Optional[Callable[[str, str], Any]] = None,  # (text, colour)
         on_note: Optional[Callable[[str, str], Any]] = None,  # (text, colour): highlight and open the note
         on_redact: Optional[Callable[[str], Any]] = None,  # the selected lines go to the Auto Redaction list
+        on_redact_list: Optional[Callable[[str], Any]] = None,  # opens the Auto Redaction list
         on_hide: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.text = ""
@@ -510,7 +511,7 @@ class SelectionChipRow:
         self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the menu never covers the top bar
         self.above = False  # over the selection; under it where the system's own text toolbar is over it
         self.handlers = {"copy": on_copy, "translate": on_translate, "define": on_define, "glossary": on_glossary,
-                         "chat": on_chat, "redact": on_redact}
+                         "chat": on_chat, "redact": on_redact, "redact_list": on_redact_list}
         self.on_highlight = on_highlight
         self.on_note = on_note
         self.on_hide = on_hide
@@ -524,6 +525,8 @@ class SelectionChipRow:
                                           "sel-highlight")
         self.redact_item = _MenuAction("Add to auto redaction", ft.Icons.VISIBILITY_OFF, lambda: self._fire("redact"),
                                        "sel-redact")
+        self.redact_list_item = _MenuAction("Open auto redaction menu", ft.Icons.PLAYLIST_REMOVE,
+                                            lambda: self._fire("redact_list"), "sel-redact-list")
         self.web_item = _MenuAction("Define on web", ft.Icons.MENU_BOOK,
                                     lambda: self._fire("translate" if self.original_mode else "define"), "sel-web")
         self.glossary_item = _MenuAction("Add to glossary", ft.Icons.PLAYLIST_ADD, lambda: self._fire("glossary"),
@@ -532,6 +535,7 @@ class SelectionChipRow:
         self.chat_item = _MenuAction("Ask in chat", ft.Icons.CHAT_BUBBLE_OUTLINE, lambda: self._fire("chat"), "sel-chat")
         self.highlight_item.visible = self.note_item.visible = on_highlight is not None
         self.redact_item.visible = on_redact is not None
+        self.redact_list_item.visible = on_redact_list is not None
         self.extra: list = []  # this selection's own actions ("Edit highlight …")
         self.pill: list = []  # the actions on the pill
         self.more: list = []  # the ones behind ⋮
@@ -552,18 +556,16 @@ class SelectionChipRow:
 
     @property
     def actions(self) -> list:
-        return [item for item in (self.copy_item, self.highlight_item, self.redact_item, self.web_item,
-                                  self.glossary_item, self.note_item, self.chat_item, *self.extra) if item.visible]
+        return [item for item in (self.copy_item, self.highlight_item, self.redact_item, self.redact_list_item,
+                                  self.web_item, self.glossary_item, self.note_item, self.chat_item, *self.extra) if item.visible]
 
     def show(self, text: str, *, original_mode: bool, target_language: str, rect: Optional[tuple],
-             height: float, width: float = 400.0, can_redact: bool = True, above: bool = False,
+             height: float, width: float = 400.0, above: bool = False,
              extra: Sequence[tuple] = ()) -> None:
         """``extra``: more actions for this selection, ``(text, icon, run)``."""
         self.text = text
         self.above = bool(above)
         self.expanded = False
-        self.redact_item.disabled = not can_redact
-        self.redact_item.text = "Add to auto redaction" + ("" if can_redact else " (raw view only)")
         self.original_mode = bool(original_mode)
         self.web_item.text = f"Google Translate → {target_language}" if original_mode else "Define on web"
         self.web_item.icon = ft.Icons.TRANSLATE if original_mode else ft.Icons.MENU_BOOK

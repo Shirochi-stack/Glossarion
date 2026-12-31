@@ -241,6 +241,7 @@ READER_EXTRAS_JS = ANCHOR_JS + r"""
       (document.head || document.documentElement).appendChild(s);
     }
     s.textContent = css || '';
+    if (G.redacted) { G.redacted(); }  // the marks follow the page's colour
     setTimeout(function () {
       if (!cols()) { return; }
       var old = G.count(), p = G.page();
@@ -250,6 +251,8 @@ READER_EXTRAS_JS = ANCHOR_JS + r"""
       G.goTo(t);
     }, 30);
   };
+  var hidden = [];
+  G.redacted = function (words) { hidden = words || hidden; glMarkRedacted(hidden); };
   G.clearSelection = function () {
     try { window.getSelection().removeAllRanges(); } catch (e) {}
   };
@@ -725,11 +728,12 @@ def has_shell_bridge(html: str) -> bool:
 
 def inject_extras(html: str, cfg: Mapping[str, Any], *, live_css: str = "") -> str:
     """Add the live style element, this page's config and the extras before ``</body>``."""
-    from auto_redaction import LINES_JS  # shared with the desktop reader: the whole lines of a selection
+    # shared with the desktop reader: the whole lines of a selection, the marks of the redacted words
+    from auto_redaction import LINES_JS, MARKS_JS
 
     tail = (f'<style id="glrdr-live">{live_css}</style>'
             f"<script>window.__GLRDR_CFG={_script_json(dict(cfg))};</script>"
-            f"<script>{LINES_JS}{READER_EXTRAS_JS}</script>")
+            f"<script>{LINES_JS}{MARKS_JS}{READER_EXTRAS_JS}</script>")
     matches = list(_BODY_CLOSE.finditer(html))
     if matches:
         at = matches[-1].start()

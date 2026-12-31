@@ -314,6 +314,46 @@ def get_book_glossary_path(shared_glossary_dir: str, book_name: str, filename: s
     )
 
 
+def own_book_glossaries(output_glossary_path: str) -> list:
+    """Where the book of an output folder's ``glossary.csv`` copy keeps its own glossary: ``Glossary/<book>/
+    <book>_glossary.csv`` under the output folder override, beside the output folder, then under the app folder.
+    Empty for a glossary with another name."""
+    path = os.path.abspath(str(output_glossary_path or ""))
+    if os.path.splitext(os.path.basename(path))[0].lower() != "glossary":
+        return []
+    folder = os.path.dirname(path)
+    book = os.path.basename(folder)
+    if not book:
+        return []
+    roots = [os.environ.get("OUTPUT_DIRECTORY", "").strip(), os.path.dirname(folder)]
+    try:
+        from app_paths import _get_app_dir
+        roots.append(_get_app_dir())
+    except Exception:
+        pass
+    found = []
+    for root in roots:
+        if not root:
+            continue
+        base = os.path.join(os.path.abspath(root), "Glossary", sanitize_glossary_folder_name(book), f"{book}_glossary")
+        candidate = next((base + ext for ext in (".csv", ".json") if os.path.isfile(base + ext)), base + ".csv")
+        if candidate not in found:
+            found.append(candidate)
+    return found
+
+
+def glossary_with_sidecar(glossary_path: str, *sidecar_paths) -> str:
+    """``glossary_path`` when a file one of ``sidecar_paths`` (``glossary path -> tracker path``) names exists for it,
+    else the first of :func:`own_book_glossaries` with one, else ``glossary_path``."""
+    path = str(glossary_path or "")
+
+    def tracked(candidate):
+        return any(os.path.isfile(sidecar(candidate) or "") for sidecar in sidecar_paths)
+    if not path or tracked(path):
+        return path
+    return next((own for own in own_book_glossaries(path) if tracked(own)), path)
+
+
 def rename_auto_glossary_artifacts_for_book_rename(shared_glossary_dirs, old_book_name: str, new_book_name: str, logger=None):
     """Rename generated glossary artifacts after a source book file rename.
 

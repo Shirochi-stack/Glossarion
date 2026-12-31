@@ -700,7 +700,7 @@ def test_expand_asks_runs_as_a_job_and_the_job_stores_the_new_picture(tmp_path, 
             _drive_dialog(ctx, True, seen)
             job_id = await screen.expand_style_reference()
             spec = jobs.specs[-1]
-            assert spec.params == {"expand_style_reference": True} and spec.inputs == (str(folder),)
+            assert spec.params == {"expand_style_reference": True, "count": 1} and spec.inputs == (str(folder),)
             # while it runs: the button is Stop (no question), a note says so, the other buttons wait
             assert screen.expand_button.content == "⏹ Stop" and screen.expand_note.visible and screen.expand_ring.visible
             assert screen.generate_button.disabled and all(b.disabled for b in screen.batch_buttons.values())
@@ -715,8 +715,14 @@ def test_expand_asks_runs_as_a_job_and_the_job_stores_the_new_picture(tmp_path, 
 
             # the job kind: the settings as shown, and the real config gets the picture (the screen may be closed)
             results = [runner.FixResult(error="refused"), runner.FixResult(stopped=True),
-                       runner.FixResult(path=str(drawn))]
-            monkeypatch.setattr(runner, "expand_style_reference", lambda *a, **k: results.pop(0))
+                       runner.FixResult(path=str(drawn), paths=[str(drawn)])]
+
+            def expand(*_a, on_path=None, **_k):
+                found = results.pop(0)
+                if found.path:
+                    on_path(found.path)
+                return found
+            monkeypatch.setattr(runner, "expand_style_reference", expand)
             u7 = _base()._u7()
 
             class Store(dict):

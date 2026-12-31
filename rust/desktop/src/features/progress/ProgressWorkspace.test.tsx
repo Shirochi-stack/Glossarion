@@ -72,6 +72,9 @@ describe("Progress Manager: ignore QA failure", () => {
     });
 
     const { container, unmount } = render(<ProgressWorkspace />);
+    // the EPUB Studio opens at the row's chapter, also one that failed
+    fireEvent.click(await screen.findByRole("button", { name: "Open Chapter 2 in EPUB Studio" }));
+    expect(useWorkspace.getState()).toMatchObject({ workspace: "epub", epubBookPath: "/tmp/out", epubChapterKey: "2" });
     await waitFor(() => expect(screen.getByText("Chapter 1")).toBeTruthy());
 
     // Ignored row: pink "QA failed (ignored)" with the QA message kept in the notes and tooltip

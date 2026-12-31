@@ -308,6 +308,36 @@ def test_the_pick_list_has_a_search_box_and_an_entry_type_dropdown(qt_cleanup):
         dlg.deleteLater()
 
 
+def test_the_names_of_one_character_are_listed_together_in_blue_and_ticked_as_one(qt_cleanup):
+    """Owner 2026-12-31: "sort self links, and mark them as blue, so enabling one enables all"."""
+    from other_settings import CHECKLIST_LINKED_COLOR, build_checklist_dialog
+
+    items = [('Tomas', 'Tomas'), ('Dr. Geum', 'Dr. Geum'), ('Hana', 'Hana'),
+             ('Blue Rose-13', 'Blue Rose-13', core.pick_link_tooltip('Dr. Geum')), ('Geum-1', 'Geum-1')]
+    dlg = build_checklist_dialog(SimpleNamespace(), None, "Pick characters", "Tick:", None, select_buttons=True,
+                                 search="Search names…", kinds={}, sorts=core.PICK_SORT_TEXTS)
+    try:
+        dlg.set_items(items, ['Tomas'], {name: 'character' for name, *_ in items}, None, None,
+                      {'Blue Rose-13': 'Dr. Geum', 'Geum-1': 'Dr. Geum'})
+        assert dlg.shown_values() == ['Tomas', 'Dr. Geum', 'Blue Rose-13', 'Geum-1', 'Hana']
+        dlg.set_order(0, ['Hana', 'Dr. Geum', 'Tomas'])
+        assert dlg.shown_values() == ['Hana', 'Dr. Geum', 'Blue Rose-13', 'Geum-1', 'Tomas']
+        rows = dlg.checkboxes
+        assert [bool(row.linked) for row in rows.values()] == [False, True, False, True, True]
+        assert rows['Blue Rose-13'].text() == '↳ Blue Rose-13' and CHECKLIST_LINKED_COLOR == '#5aa9ff'
+        rows['Blue Rose-13'].setChecked(True)
+        assert [name for name, row in rows.items() if row.isChecked()] == ['Tomas', 'Dr. Geum', 'Blue Rose-13', 'Geum-1']
+        dlg.search.setText('blue rose')                                  # one name found: its group is shown
+        assert dlg.shown_values() == ['Dr. Geum', 'Blue Rose-13', 'Geum-1']
+        rows['Dr. Geum'].setChecked(False)
+        assert not rows['Geum-1'].isChecked()
+        dlg.select_all_btn.click()
+        dlg.save_btn.click()
+        assert dlg.selected == ['Tomas', 'Dr. Geum']                     # the main name stands for all of them
+    finally:
+        dlg.deleteLater()
+
+
 def test_the_entry_types_dialog_is_the_same_checklist(qt_cleanup):
     from other_settings import build_checklist_dialog
 

@@ -148,7 +148,7 @@ def test_delete_keeps_the_file_for_undo_and_the_sheet_counts_as_missing(book):
     # undo: the file and its sheet entry are back
     assert core.undo_art(str(book), refs, 'Mira') == core.ART_STEP_DELETE
     assert gone in core.character_images(refs, 'Mira')[1] and (folder / gone).is_file() and not kept.exists()
-    assert core.sheet_info(refs, gone)['id'] == plan[2]['id'] and core.additional_sheets(refs, 'Mira', 4) == []
+    assert core.sheet_info(refs, gone)['id'] == plan[2]['id'] and core.planned_additions(refs, 'Mira', 4) == []
     assert core.can_redo_art(refs, 'Mira') and core.art_redo_tooltip(refs, 'Mira').startswith('Redo Delete sheet')
     assert core.redo_art(str(book), refs, 'Mira') == core.ART_STEP_DELETE
     assert gone not in core.character_images(refs, 'Mira')[1] and kept.is_file()

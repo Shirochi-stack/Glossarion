@@ -177,6 +177,14 @@ def tracker_path_for_glossary(glossary_path: str) -> str:
     return gender_path[: -len(gender_suffix)] + TRACKER_SUFFIX
 
 
+def tracked_glossary_path(glossary_path: Any) -> str:
+    """The glossary whose relations or gender tracker the diagram shows for ``glossary_path``: itself when one lies
+    beside it, else, for the ``glossary.csv`` copy in a book's output folder, the book's own glossary in the Glossary
+    folder that has one (:func:`glossary_paths.glossary_with_sidecar`; the No glossary mode opens the copy)."""
+    from glossary_paths import glossary_with_sidecar
+    return glossary_with_sidecar(glossary_path, tracker_path_for_glossary, gender_tracker_path_for_glossary)
+
+
 def is_tracker_file(name: Any) -> bool:
     base = os.path.basename(str(name or "")).lower()
     return base == TRACKER_BASENAME or base.endswith(TRACKER_SUFFIX)
@@ -1112,7 +1120,8 @@ def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, 
     entry. Only pairs the tracker does not have yet are recorded (refinement adds links, such as an alias row
     naming its main entry; it does not rewrite what the chapters recorded), each at the earliest chapter the row's
     name was recorded at (else the other name's, else the tracker's first chapter), so translation shows the link
-    from there on."""
+    from there on. A same-character label on a pair the chapters recorded under another label ("Alternate Self") links
+    the two names too, unless the user unlinked them by hand."""
     stats: Dict[str, Any] = {"new": 0, "changed": 0, "changes": [], "pairs": 0, "descriptions": 0}
     field = (field or "").strip() or field_name()
     entry_list = [e for e in (entries or []) if isinstance(e, dict)]
@@ -1141,13 +1150,16 @@ def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, 
                 continue
             # stored on the reverse edge (record_relations): entries[other].relations[row]
             if row_key in ((known.get(other_key) or {}).get("relations") or {}):
+                if is_same_character_label(label) and _may_link(tracker, other_key, row_key):
+                    same_pairs.append((other_key, row_key, other_raw, row_raw))
                 continue
             chapter = (_first_chapter(tracker, {row_key}) or _first_chapter(tracker, {other_key})
                        or _first_chapter(tracker) or {})
             batch = batches.setdefault(_chapter_sort_key(chapter), (chapter, []))
             batch[1].append({"raw_name": row_raw, "translated_name": entry.get("translated_name", ""),
                              field: f"{other_raw}: {label}"})
-            if is_same_character_label(label):
+            reverse = _relation_of(tracker, row_key, other_key)
+            if is_same_character_label(label) and (reverse is None or reverse.get(SAME_CHARACTER_KEY) is not False):
                 same_pairs.append((other_key, row_key, other_raw, row_raw))
     for chapter, rows in batches.values():
         result = record_relations(tracker, rows + [dict(n) for n in names], field=field,
@@ -1182,7 +1194,8 @@ SAME_CHARACTER_KEY = "same_character"
 #: The label a same-character line shows in both diagrams.
 SAME_CHARACTER_EDGE_LABEL = "same character"
 #: Relation labels refinement writes for another name of the same character (compared case-insensitively).
-SAME_CHARACTER_LABELS = ("Nickname", "Title", "Alias", "Designation", "Other name", "Same character")
+SAME_CHARACTER_LABELS = ("Nickname", "Title", "Alias", "Designation", "Other name", "Same character", "Codename",
+                         "Clone")
 _SAME_CHARACTER_LABEL_KEYS = frozenset(" ".join(label.casefold().split()) for label in SAME_CHARACTER_LABELS)
 
 
@@ -1305,25 +1318,44 @@ def set_same_character(tracker: Dict[str, Any], main: Any, alias: Any, on: bool 
             rel[SAME_CHARACTER_KEY] = True
             result["changed"] = True
         reverse = _relation_of(tracker, akey, key)
-        if reverse is not None and SAME_CHARACTER_KEY in reverse:
+        if is_same_character(reverse):
             _unflag(tracker, akey, key)
             result["changed"] = True
     else:
         for own, other in ((key, akey), (akey, key)):
             rel = _relation_of(tracker, own, other)
-            if rel is not None and SAME_CHARACTER_KEY in rel:
-                result["changed"] = result["changed"] or is_same_character(rel)
+            if is_same_character(rel):
+                result["changed"] = True
                 _unflag(tracker, own, other)
     return _finish(tracker, result) if result["changed"] else result
 
 
+def _names_another_name(rel: Mapping[str, Any]) -> bool:
+    """Whether one of a relation's own labels already says "another name of" (Alias, Title, ...)."""
+    return any(isinstance(o, Mapping) and is_same_character_label(o.get("label")) for o in rel.get("occurrences") or [])
+
+
+def _may_link(tracker: Mapping[str, Any], main: str, alias: str) -> bool:
+    """Whether refinement may link a pair the tracker already has: not when it is linked the other way round, nor
+    when it was unlinked by hand (a flag that is False, or an alias label without its flag)."""
+    for own, other in ((main, alias), (alias, main)):
+        rel = _relation_of(tracker, own, other)
+        if rel is not None and (rel.get(SAME_CHARACTER_KEY) is False or _names_another_name(rel)):
+            return False
+    return not is_same_character(_relation_of(tracker, alias, main))
+
+
 def _unflag(tracker: Dict[str, Any], key: str, tkey: str) -> None:
+    """Remove the link. A relation that stays under another label keeps the flag as False, so the next refinement
+    does not link the two again (an alias label without the flag says it by itself)."""
     rel = _relation_of(tracker, key, tkey)
     if rel is None:
         return
     rel.pop(SAME_CHARACTER_KEY, None)
     if not [o for o in rel.get("occurrences") or [] if isinstance(o, Mapping)]:
         tracker["entries"][key]["relations"].pop(tkey, None)
+    elif not _names_another_name(rel):
+        rel[SAME_CHARACTER_KEY] = False
 
 
 def _drop_if_empty(relations: Dict[str, Any], tkey: str) -> None:

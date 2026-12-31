@@ -69,7 +69,9 @@ def test_the_sheet_takes_the_pictures_place_as_your_own_picture_and_previous_bri
     # the editable text, the picture, 16:9 and nothing else
     (request,) = painter.sent
     assert request['ratio'] == '16:9' and len(request['messages']) == 1 and len(request['messages'][0]['content']) == 2
-    assert request['messages'][0]['content'][0]['text'] == core.placeholder_default('create_reference_sheet')
+    assert request['messages'][0]['content'][0]['text'] == (
+        'Create a character reference sheet of Mira, the character in the attached image, in the same art style. If '
+        'the sheet shows a name, write it exactly as Mira.')
     assert _sent_image(request) == (COLORS[1], (40, 20))
     refs, shown = _shown(folder)
     new = shown[1]
@@ -88,6 +90,32 @@ def test_the_sheet_takes_the_pictures_place_as_your_own_picture_and_previous_bri
     runner.build_character_references(dict(CONFIG), folder, ['Mira'], steps=('art',), client_factory=fleet.factory,
                                       log=lambda _m: None)
     assert not fleet.of('image')
+
+
+def test_regenerate_art_replaces_a_created_sheet_and_keeps_your_own_pictures(card):
+    # owner 2026-12-31: "when i clicked regenerate art, it didn't replace the current version, it just added on top"
+    folder, (a, b, c) = card
+    _run(folder, [b])
+    refs, shown = _shown(folder)
+    created = shown[1]
+    assert core.created_sheets(refs, 'Mira') == [created] and core.has_sheets(refs, 'Mira')
+    core.set_profile(refs, 'Mira', 'A tall girl with black hair.', 'edited')
+    core.save_references(folder, refs)
+    fleet = Fleet()
+    runner.build_character_references(dict(CONFIG), folder, ['Mira'], steps=('art',), regenerate=True,
+                                      client_factory=fleet.factory, log=lambda _m: None)
+    refs, shown = _shown(folder)
+    drawn = core.character_images(refs, 'Mira')[1]
+    assert len(drawn) == len(fleet.of('image')) >= 1 and created not in shown
+    assert set(shown) == {a, c, *drawn}
+    core.previous_art_version(folder, refs, 'Mira')
+    assert {a, created, c} == {r for r, _d in core.character_pictures(refs, 'Mira')}
+    # Replace art takes a created sheet away too
+    core.next_art_version(folder, refs, 'Mira')
+    _run(folder, [a])
+    refs, shown = _shown(folder)
+    assert core.remove_generated_images(folder, refs, 'Mira') == len(drawn) + 1
+    assert [r for r, _d in core.character_pictures(refs, 'Mira')] == [c]
 
 
 def test_the_place_in_your_own_order_and_next_to_drawn_sheets_is_kept(card):
@@ -127,9 +155,9 @@ def test_a_failure_or_stop_leaves_the_picture_and_says_so(card):
     result, painter, _logs, _seen = _run(folder, [b])                   # a missing file: nothing is sent
     assert result.failed == 1 and not painter.sent
     config = dict(CONFIG)
-    core.set_placeholder_text(config, 'create_reference_sheet', ' ')
+    core.set_placeholder_text(config, 'create_character_sheet', ' ')
     result, painter, _logs, _seen = _run(folder, [a], config=config)
-    assert 'create_reference_sheet' in result.errors[0] and not painter.sent
+    assert 'create_character_sheet' in result.errors[0] and not painter.sent
     refs, shown = _shown(folder)
     assert shown == [a, b, c] and core.art_version_position(refs, 'Mira') == (0, 1)
 

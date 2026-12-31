@@ -391,7 +391,7 @@ pub fn upgrade_old_art_style(text: String) -> String {
 }
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
-const PLACEHOLDER_DEFAULTS: [(&str, &str); 17] = [
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 18] = [
     ("character_gender", "{name} ({gender})"),
     ("gender_male", "male"),
     ("gender_female", "female"),
@@ -407,6 +407,7 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 17] = [
     ("style_reference", STYLE_REFERENCE_TEXT),
     (EXPAND_STYLE_PLACEHOLDER, EXPAND_STYLE_TEXT),
     (CREATE_SHEET_PLACEHOLDER, CREATE_SHEET_TEXT),
+    (CREATE_CHARACTER_SHEET_PLACEHOLDER, CREATE_CHARACTER_SHEET_TEXT),
     ("reference_line", DEFAULT_REFERENCE_LINE),
     ("glossary_entry_line", "{name}: {description}"),
     ("gender_line", "Gender: {gender}"),
@@ -427,6 +428,10 @@ pub const OLD_EXPAND_STYLE_TEXT: &str = "Create 1 image with over 8 unique chara
 /// The placeholder text that is the whole request of Create Reference sheet (PySide6 `_CREATE_SHEET_TEXT`).
 pub const CREATE_SHEET_PLACEHOLDER: &str = "create_reference_sheet";
 pub const CREATE_SHEET_TEXT: &str = "Create a character reference sheet of the character in the attached image, in the same art style.";
+/// The placeholder text that is the whole request of Create reference sheet… on a character's picture (PySide6
+/// `_CREATE_CHARACTER_SHEET_TEXT`, owner-approved 2026-12-31).
+pub const CREATE_CHARACTER_SHEET_PLACEHOLDER: &str = "create_character_sheet";
+pub const CREATE_CHARACTER_SHEET_TEXT: &str = "Create a character reference sheet of {character_name}, the character in the attached image, in the same art style. If the sheet shows a name, write it exactly as {character_name}.";
 /// The `sheet_outfit_bare` default (PySide6 `_SHEET_OUTFIT_BARE_TEXT`, owner-approved 2026-12-18 and 2026-12-21).
 pub const SHEET_OUTFIT_BARE_TEXT: &str = "{outfit}, with only the accessories this character wears in the attached pictures: no other mask, goggles, glasses, headband, hat or jewellery.";
 /// The `sheet_outfit_bare` default of 2026-12-18 ([`SHEET_ATTACHED_PICTURES_MIGRATION`] replaces a stored copy).
@@ -489,6 +494,10 @@ pub fn placeholder_text_defs() -> Vec<PlaceholderTextDef> {
                 "The whole request of Expand Art style reference, sent with the selected art style picture."
             }
             CREATE_SHEET_PLACEHOLDER => "The whole request of Create Reference sheet, sent with your picture.",
+            CREATE_CHARACTER_SHEET_PLACEHOLDER => concat!(
+                "The whole request of Create reference sheet… on a character's picture, sent with that picture. ",
+                "Tokens: {character_name}."
+            ),
             "reference_line" => concat!(
                 "One line of {reference_list} in the image prompt per attached reference image. ",
                 "Tokens: {n} (1, 2, ...), {name}."
@@ -2344,6 +2353,8 @@ pub struct GEntry {
     /// The other names of this character (same-character links of the Relations Tracker, folded in
     /// by [`merge_linked_entries`]): `(display name, description)` of each linked row.
     pub linked: Vec<(String, String)>,
+    /// The entry type of each row of `linked` ("" = none given).
+    pub linked_kinds: Vec<String>,
     /// The earlier descriptions the Description tracker kept of this row (oldest first; [`attach_previous_descriptions`]).
     pub previous: Vec<String>,
     /// `(display name, earlier descriptions)` of each linked row that has any.
@@ -2360,6 +2371,7 @@ impl GEntry {
             gender: t.gender.clone(),
             description: t.note.clone(),
             linked: Vec::new(),
+            linked_kinds: Vec::new(),
             previous: Vec::new(),
             linked_previous: Vec::new(),
         }
@@ -2392,7 +2404,11 @@ pub fn attach_previous_descriptions(entries: &mut [GEntry], cfg: &Map<String, Va
     if entries.is_empty() || !dt::TrackerSettings::from_map(cfg).enabled || limit == 0 {
         return 0;
     }
-    let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(&out_dir.join("glossary.csv")));
+    let glossary = glossarion_core::relations_tracking::glossary_with_sidecar(
+        &out_dir.join("glossary.csv"),
+        &[dt::tracker_path_for_glossary],
+    );
+    let tracker = dt::load_tracker(&dt::tracker_path_for_glossary(&glossary));
     let mut count = 0;
     for e in entries.iter_mut() {
         let name = if e.raw.trim().is_empty() { &e.translated } else { &e.raw };
@@ -2445,7 +2461,9 @@ pub fn load_relations_tracker(cfg: &Map<String, Value>, out_dir: &Path) -> Optio
     if !cfg.get(links::CONFIG_ENABLE).map(py_bool).unwrap_or(false) {
         return None;
     }
-    links::load_for_glossary(&out_dir.join("glossary.csv"))
+    // beside the book's glossary.csv, else beside its own glossary in the Glossary folder
+    let glossary = links::glossary_with_sidecar(&out_dir.join("glossary.csv"), &[links::tracker_path_for_glossary]);
+    links::load_for_glossary(&glossary)
 }
 
 /// One character under several glossary names: the rows of a same-character group (Relations
@@ -2497,11 +2515,13 @@ pub fn merge_linked_entries(entries: Vec<GEntry>, tracker: Option<&Value>) -> Ve
             let display = other.display();
             if !display.is_empty() {
                 h.linked.push((display.clone(), other.description.clone()));
+                h.linked_kinds.push(other.kind.clone());
                 if !other.previous.is_empty() {
                     h.linked_previous.push((display, other.previous.clone()));
                 }
             }
             h.linked.extend(other.linked.iter().cloned());
+            h.linked_kinds.extend(other.linked_kinds.iter().cloned());
             h.linked_previous.extend(other.linked_previous.iter().cloned());
             removed[i] = true;
         }
@@ -2789,6 +2809,25 @@ pub fn pick_pool(entries: &[GEntry]) -> Vec<(String, String)> {
         }
         let kind = if e.kind.trim().is_empty() { "character".to_string() } else { e.kind.trim().to_lowercase() };
         out.push((name, kind));
+    }
+    out
+}
+
+/// `{main display name: [(display name, entry type)]}` of the rows linked as the same character
+/// ([`merge_linked_entries`]): Pick characters lists them under the main name, in blue, and one tick is for all of
+/// them (PySide6 `pick_links`).
+pub fn pick_links(entries: &[GEntry]) -> HashMap<String, Vec<(String, String)>> {
+    let mut taken: HashSet<String> = pick_pool_names(entries).iter().map(|n| fold(n)).collect();
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for e in entries {
+        for (i, (name, _)) in e.linked.iter().enumerate() {
+            let name = norm_space(name);
+            if name.is_empty() || !taken.insert(fold(&name)) {
+                continue;
+            }
+            let kind = e.linked_kinds.get(i).map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
+            out.entry(e.display()).or_default().push((name, kind.unwrap_or_else(|| "character".into())));
+        }
     }
     out
 }
@@ -5101,17 +5140,19 @@ pub fn run_draws_art(user: &[String], drawn: &[String]) -> bool {
 /// The card button that draws [`References::additional_sheets`] (PySide6 `ADDITIONAL_ART_LABEL`).
 pub const ADDITIONAL_ART_LABEL: &str = "Add additional art";
 
-/// The **Add additional art** tooltip: no profile, `count` sheets to draw, or none left (PySide6
+/// The ids of the sheets Add additional art draws once every planned sheet is there (PySide6 `EXTRA_SHEET`).
+pub const EXTRA_SHEET: &str = "extra#";
+/// The parent id of such a sheet drawn from your own image: this and its path (PySide6 `PICTURE_PARENT`).
+pub const PICTURE_PARENT: &str = "picture:";
+
+/// The **Add additional art** tooltip: `count` planned sheets to draw, else one more (PySide6
 /// `additional_art_tooltip`).
-pub fn additional_art_tooltip(has_profile: bool, count: usize) -> String {
-    if !has_profile {
-        return "Generate a profile first: the sheets come from its outfits and accessories.".into();
-    }
+pub fn additional_art_tooltip(count: usize) -> String {
     if count > 0 {
         let noun = if count == 1 { "sheet" } else { "sheets" };
         return format!("Draw the {count} more reference {noun} this profile plans (outfits and accessories), from the first sheet.");
     }
-    "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.".into()
+    "Draw one more reference sheet of this character and add it; the pictures on the card stay.".into()
 }
 
 /// A priority 0..[`MAX_PRIORITY`] (anything else = 0; PySide6 `coerce_priority`).
@@ -5495,14 +5536,56 @@ impl References {
         plan.into_iter().filter(|sheet| !have.iter().any(|(id, _)| *id == sheet.id)).collect()
     }
 
-    /// What **Add additional art** draws for `name`: the planned sheets not drawn yet when it has
-    /// drawn art, else none (PySide6 `additional_sheets`). The run never adds sheets to a character
-    /// with drawn art.
-    pub fn additional_sheets(&self, name: &str, cap: usize) -> Vec<Sheet> {
-        if !self.has_drawn_art(name) {
+    /// The planned sheets of `name` not drawn yet when it has a drawn sheet of the plan, else none (PySide6
+    /// `planned_additions`).
+    pub fn planned_additions(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        let extra = |rel: &String| self.sheet_info(rel).is_some_and(|i| i.id.starts_with(EXTRA_SHEET));
+        if self.character_images(name).1.iter().all(extra) {
             return Vec::new();
         }
         self.missing_sheets_upto(name, cap)
+    }
+
+    /// What **Add additional art** draws for `name`: the planned sheets not drawn yet, else one more (PySide6
+    /// `additional_sheets`); none for a character without any picture. The run never adds sheets to a character with
+    /// art.
+    pub fn additional_sheets(&self, name: &str, cap: usize) -> Vec<Sheet> {
+        let planned = self.planned_additions(name, cap);
+        if planned.is_empty() {
+            self.extra_sheet(name).map(|(sheet, _)| sheet).into_iter().collect()
+        } else {
+            planned
+        }
+    }
+
+    /// One more reference sheet of `name` (no outfit text) and its place, drawn from the character's first drawn sheet,
+    /// else its first picture; None without a picture (PySide6 `extra_sheet`).
+    pub fn extra_sheet(&self, name: &str) -> Option<(Sheet, usize)> {
+        let pictures = self.character_pictures(name);
+        let first = pictures.first()?.0.clone();
+        let drawn: Vec<&String> = pictures.iter().filter(|(_, drawn)| *drawn).map(|(rel, _)| rel).collect();
+        let infos: Vec<Option<&SheetInfo>> = drawn.iter().map(|rel| self.sheet_info(rel)).collect();
+        let plan = sheet_plan(&self.profile_text(name), None);
+        let number = (1..).find(|n| !infos.iter().flatten().any(|i| i.id == format!("{EXTRA_SHEET}{n}")))?;
+        let order = infos.iter().flatten().map(|i| i.order.max(0) as usize).chain([plan.len().saturating_sub(1)]).max()? + 1;
+        let parent = match infos.first() {
+            Some(Some(info)) => info.id.clone(),
+            Some(None) => plan.first().map(|s| s.id.clone()).unwrap_or_default(),
+            None => format!("{PICTURE_PARENT}{first}"),
+        };
+        Some((Sheet { id: format!("{EXTRA_SHEET}{number}"), parent: Some(parent), ..Default::default() }, order))
+    }
+
+    /// The reference sheets Create reference sheet… made of `name`'s own pictures: Regenerate art replaces them like
+    /// the drawn ones (PySide6 `created_sheets`).
+    pub fn created_sheets(&self, name: &str) -> Vec<String> {
+        let created = crate::interactive_images_art::CREATED_SHEET_NAME;
+        self.character_images(name).0.into_iter().filter(|rel| self.picture_name(rel) == created).collect()
+    }
+
+    /// Whether Regenerate art has something to replace: a drawn picture or a created sheet (PySide6 `has_sheets`).
+    pub fn has_sheets(&self, name: &str) -> bool {
+        self.has_drawn_art(name) || !self.created_sheets(name).is_empty()
     }
 
     pub fn save(&self, output_dir: &Path) -> Result<()> {
@@ -6033,7 +6116,7 @@ pub fn expanded_references(cfg: &Map<String, Value>) -> Vec<ExpandedReference> {
 
 /// The settings that store `list` (the earlier versions' picture is the first one in the rotation, else the first).
 pub fn expanded_settings(list: &[ExpandedReference]) -> Map<String, Value> {
-    let first = list.iter().find(|e| e.on).or(list.first()).map(|e| e.path.as_str()).unwrap_or("");
+    let first = list.iter().rfind(|e| e.on).or(list.last()).map(|e| e.path.as_str()).unwrap_or("");
     let rows: Vec<Value> = list.iter().map(|e| json!({"path": e.path, "on": e.on, "kind": e.kind})).collect();
     let mut updates = Map::new();
     updates.insert(STYLE_REFERENCE_EXPANDED_KEY.into(), Value::Array(rows));
@@ -6097,11 +6180,11 @@ pub fn add_reference_sheet(cfg: &ConfigStore, path: &str) -> Result<()> {
     .map(|_| ())
 }
 
-/// The pictures whose turn it can be: the ticked ones that exist, else the first one that exists.
+/// The pictures whose turn it can be: the ticked ones that exist, else the newest one that exists.
 fn expanded_pictures(list: &[ExpandedReference]) -> Vec<PathBuf> {
     let there: Vec<&ExpandedReference> = list.iter().filter(|e| is_reference_image(Path::new(&e.path))).collect();
     let ticked: Vec<PathBuf> = there.iter().filter(|e| e.on).map(|e| PathBuf::from(&e.path)).collect();
-    if ticked.is_empty() { there.first().map(|e| PathBuf::from(&e.path)).into_iter().collect() } else { ticked }
+    if ticked.is_empty() { there.last().map(|e| PathBuf::from(&e.path)).into_iter().collect() } else { ticked }
 }
 
 /// `style_reference_options`: the dropdown's rows, Expanded reference only once there is one (or while it is chosen).
@@ -6512,7 +6595,8 @@ pub fn style_reference_original(
             (!own.is_empty()).then(|| PathBuf::from(own))
         }
         // the first of those that take turns
-        STYLE_REFERENCE_EXPANDED => expanded_pictures(&s.style_reference_expanded).into_iter().next(),
+        // where one is needed: the newest in rotation
+        STYLE_REFERENCE_EXPANDED => expanded_pictures(&s.style_reference_expanded).pop(),
         STYLE_REFERENCE_BOOK => output_dir.and_then(|o| book_style_image(o, refs, source_epub)),
         STYLE_REFERENCE_GENERATED => output_dir.and_then(|o| generated_style_image(o, refs)),
         other => builtin_style_reference_path(other),
@@ -7398,11 +7482,34 @@ struct StyleDraw {
     failed: &'static str,
 }
 
-/// **✨ Expand Art style reference** (PySide6 `expand_style_reference`): one request draws a new picture (the
-/// [`EXPAND_STYLE_PLACEHOLDER`] text) in the style of the selected art style picture (its crop included), kept as
-/// `references/art_style_expanded_<n>` of the book. Nothing is replaced and the settings are not changed: the caller
-/// calls [`add_expanded_picture`] with the result's `expanded`. A failure ends the job with its reason.
-pub async fn expand_style_reference(env: &RunEnv<'_>, on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
+/// The most pictures of one Expand Art style reference job (PySide6 `EXPAND_STYLE_MAX`).
+pub const EXPAND_STYLE_MAX: usize = 20;
+
+/// The note after Expand Art style reference (PySide6 `expand_style_note`): `drawn` (at least 1) of `count` pictures.
+fn expand_style_note(drawn: usize, count: usize, stopped: bool, error: &str) -> String {
+    let note = if drawn == 1 {
+        "The new picture is in your expanded references, in rotation.".to_string()
+    } else {
+        format!("{drawn} new pictures are in your expanded references, in rotation.")
+    };
+    match (drawn < count, stopped) {
+        (false, _) => note,
+        (true, true) => format!("{note} Stopped before the rest."),
+        (true, false) => format!("{note} {} failed: {error}", count - drawn),
+    }
+}
+
+/// **✨ Expand Art style reference** (PySide6 `expand_style_reference`): `count` requests, in parallel, each draw a new
+/// picture (the [`EXPAND_STYLE_PLACEHOLDER`] text) in the style of the selected art style picture (its crop included),
+/// kept as `references/art_style_expanded_<n>` of the book. Nothing is replaced and the settings are not changed: the
+/// caller calls [`add_expanded_picture`] in `on_drawn`, once for each picture. A failed one does not end the others; the
+/// job fails with the reason when none was drawn, else the result's `note` says how it went.
+pub async fn expand_style_reference(
+    env: &RunEnv<'_>,
+    count: usize,
+    on_drawn: impl FnMut(&str) -> Result<()>,
+    on_progress: impl FnMut(usize, usize, usize),
+) -> Result<RunResult> {
     let s = Settings::from_config(env.config);
     let out_dir = std::path::absolute(&env.book.output_folder)?;
     let picture = style_reference_file(&s, Some(&out_dir), &References::load(&out_dir), Some(Path::new(&env.book.source_path)));
@@ -7415,15 +7522,16 @@ pub async fn expand_style_reference(env: &RunEnv<'_>, on_progress: impl FnMut(us
         stopped: "Expand Art style reference",
         failed: "the art style reference was not expanded",
     };
-    draw_style_picture(env, draw, on_progress).await
+    draw_style_picture(env, draw, count.clamp(1, EXPAND_STYLE_MAX), on_drawn, on_progress).await
 }
 
 /// **📋 Create Reference sheet** (PySide6 `create_reference_sheet`): one request draws a reference sheet (the
 /// [`CREATE_SHEET_PLACEHOLDER`] text) of the character in the picture at `picture`, kept as
-/// `references/reference_sheet_<n>` of the book; the caller calls [`add_reference_sheet`] with the result's `expanded`.
+/// `references/reference_sheet_<n>` of the book; the caller calls [`add_reference_sheet`] in `on_drawn`.
 pub async fn create_reference_sheet(
     env: &RunEnv<'_>,
     picture: &Path,
+    on_drawn: impl FnMut(&str) -> Result<()>,
     on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
     let name = picture.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -7440,7 +7548,7 @@ pub async fn create_reference_sheet(
         stopped: "Create Reference sheet",
         failed: "the reference sheet was not created",
     };
-    draw_style_picture(env, draw, on_progress).await
+    draw_style_picture(env, draw, 1, on_drawn, on_progress).await
 }
 
 /// The one request of Expand Art style reference and of every Create reference sheet: a placeholder text (the whole
@@ -7495,10 +7603,13 @@ impl PictureRequest {
     }
 }
 
-/// Expand Art style reference and Create Reference sheet; the result's `expanded` is the new picture.
+/// Expand Art style reference (`count` pictures) and Create Reference sheet; the result's `expanded` is the last new
+/// picture.
 async fn draw_style_picture(
     env: &RunEnv<'_>,
     draw: StyleDraw,
+    count: usize,
+    mut on_drawn: impl FnMut(&str) -> Result<()>,
     mut on_progress: impl FnMut(usize, usize, usize),
 ) -> Result<RunResult> {
     let out_dir = std::path::absolute(&env.book.output_folder)?;
@@ -7514,12 +7625,27 @@ async fn draw_style_picture(
             return Err(anyhow!(error));
         }
     };
-    on_progress(0, 1, 0);
-    log("info", start);
-    let mut result = RunResult::default();
-    let draw = async {
-        let (data, ext) = request.send(env, &picture).await?;
-        let references = interactive_dir(&out_dir).join(REFERENCES_SUBFOLDER);
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let workers = if request.s.image_workers.is_none() && !batch_on {
+        REDRAW_WORKERS
+    } else {
+        image_workers(&request.s, batch_on, env.config.get_u64_any(&["batch_size"], 5) as usize)
+    };
+    on_progress(0, count, 0);
+    log("info", if count > 1 { format!("{start} ({count} pictures)") } else { start });
+    let (request, picture) = (&request, &picture);
+    let requests: Vec<_> = (0..count)
+        .map(|_| async move {
+            if env.cancel.is_cancelled() {
+                return Err(anyhow!("stopped"));
+            }
+            request.send(env, picture).await
+        })
+        .collect();
+    let mut running = futures::stream::iter(requests).buffer_unordered(workers.clamp(1, count));
+    let references = interactive_dir(&out_dir).join(REFERENCES_SUBFOLDER);
+    // one picture at a time: the next free number, then the caller's list
+    let mut keep = |data: &[u8], ext: &str| -> Result<String> {
         std::fs::create_dir_all(&references)?;
         let used: HashSet<String> = std::fs::read_dir(&references)?
             .flatten()
@@ -7527,25 +7653,39 @@ async fn draw_style_picture(
             .collect();
         let number = (1..).find(|n| !used.contains(&format!("{stem}_{n}"))).unwrap_or(1);
         let path = references.join(format!("{stem}_{number}.{ext}"));
-        write_bytes_atomic(&path, &data)?;
-        Ok::<_, anyhow::Error>(path.to_string_lossy().into_owned())
+        write_bytes_atomic(&path, data)?;
+        let path = path.to_string_lossy().into_owned();
+        on_drawn(&path)?;
+        Ok(path)
     };
-    match draw.await {
-        Ok(path) => {
-            log("info", format!("✅ Interactive Images: {saved} saved as {path}"));
-            result.expanded = path;
-            result.images = 1;
-            on_progress(1, 1, 0);
+    let mut result = RunResult::default();
+    let mut error = None;
+    while let Some(drawn) = running.next().await {
+        match drawn.and_then(|(data, ext)| keep(&data, ext)) {
+            Ok(path) => {
+                log("info", format!("✅ Interactive Images: {saved} saved as {path}"));
+                result.expanded = path;
+                result.images += 1;
+            }
+            // a request Stop cancelled is the stop, not a failure
+            Err(_) if env.cancel.is_cancelled() => result.stopped = true,
+            Err(e) => {
+                log("error", format!("❌ Interactive Images: {failed}: {e}"));
+                result.failed += 1;
+                error.get_or_insert(e);
+            }
         }
-        // a request Stop cancelled is the stop, not a failure
-        Err(_) if env.cancel.is_cancelled() => {
-            log("info", format!("⏹ Interactive Images: {stopped} was stopped"));
-            result.stopped = true;
+        on_progress(result.images + result.failed, count, result.failed);
+    }
+    if result.stopped {
+        log("info", format!("⏹ Interactive Images: {stopped} was stopped"));
+    }
+    match error {
+        Some(e) if result.images == 0 && !result.stopped => return Err(e),
+        error if result.images > 0 && count > 1 => {
+            result.note = expand_style_note(result.images, count, result.stopped, &error.map(|e| e.to_string()).unwrap_or_default());
         }
-        Err(e) => {
-            log("error", format!("❌ Interactive Images: {failed}: {e}"));
-            return Err(e);
-        }
+        _ => {}
     }
     Ok(result)
 }
@@ -7566,8 +7706,11 @@ pub async fn create_card_sheets(
         env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
     };
     let total = pictures.len();
-    let request = match PictureRequest::new(env, CREATE_SHEET_PLACEHOLDER) {
-        Ok(request) => request,
+    let request = match PictureRequest::new(env, CREATE_CHARACTER_SHEET_PLACEHOLDER) {
+        Ok(mut request) => {
+            request.prompt = fill_placeholders(&request.prompt, &[("character_name", name.to_string())], &[]);
+            request
+        }
         Err(error) => {
             log("error", format!("❌ Interactive Images: {error}"));
             let note = card_sheet_note(0, total, false, &error, 0);
@@ -9054,7 +9197,7 @@ impl Ctx<'_> {
                 let item = match job {
                     SheetJob::Plan(label) => self.plan_todo(name, entry_text, label, false, false),
                     SheetJob::Fresh { regenerate, expand } => {
-                        let had_art = !self.refs.art_state(name).generated.is_empty();
+                        let had_art = self.refs.has_sheets(name);
                         let label = if *regenerate && had_art {
                             crate::interactive_images_art::ART_STEP_REGENERATE
                         } else {
@@ -9141,7 +9284,14 @@ impl Ctx<'_> {
         let profile = self.refs.profile_text(name);
         let plan = sheet_plan(&profile, Some(if object || expand { 1 } else { self.s.reference_sheets }));
         let files = if regenerate { Vec::new() } else { self.refs.planned_drawn_sheets(name, &plan) };
-        let pending = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
+        let pending: Vec<usize> = (0..plan.len()).filter(|i| !files.iter().any(|(id, _)| *id == plan[*i].id)).collect();
+        if label == crate::interactive_images_art::ART_STEP_ADDITIONAL
+            && (pending.is_empty() || self.refs.planned_additions(name, self.s.reference_sheets).is_empty())
+        {
+            if let Some((sheet, order)) = self.refs.extra_sheet(name) {
+                return self.extra_todo(name, entry_text, label, profile, object, sheet, order);
+            }
+        }
         SheetTodo {
             name: name.to_string(),
             entry_text,
@@ -9159,9 +9309,54 @@ impl Ctx<'_> {
             style: None,
             before: self.refs.art_state(name),
             parents_changed: false,
+            replaces: regenerate,
             drew: false,
             filed: false,
         }
+    }
+
+    /// Add additional art once every planned sheet is there: one more `sheet`, drawn from a picture on the card.
+    #[allow(clippy::too_many_arguments)]
+    fn extra_todo(&self, name: &str, entry_text: String, label: &str, profile: String, object: bool, sheet: Sheet, order: usize) -> SheetTodo {
+        let mut files: Vec<(String, String)> = Vec::new();
+        for rel in self.refs.character_images(name).1 {
+            if let Some(id) = self.refs.picture_sheet_id(name, &rel) {
+                files.push((id, rel));
+            }
+        }
+        files.extend(self.picture_parent(name, &sheet, None));
+        SheetTodo {
+            name: name.to_string(),
+            entry_text,
+            object,
+            order: HashMap::from([(sheet.id.clone(), order)]),
+            first_id: String::new(),
+            by_id: sheet_plan(&profile, None),
+            profile,
+            plan: vec![sheet],
+            files,
+            pending: vec![0],
+            parents: self.refs.sheet_parents_of(name),
+            targets: Vec::new(),
+            label: label.to_string(),
+            style: None,
+            before: self.refs.art_state(name),
+            parents_changed: false,
+            replaces: false,
+            drew: false,
+            filed: false,
+        }
+    }
+
+    /// The picture of an additional sheet drawn from your own image ([`PICTURE_PARENT`]); when that image is gone,
+    /// another one of the card (not `redrawn`).
+    fn picture_parent(&self, name: &str, sheet: &Sheet, redrawn: Option<&str>) -> Option<(String, String)> {
+        let parent = sheet.parent.as_ref()?;
+        let source = parent.strip_prefix(PICTURE_PARENT)?;
+        let others: Vec<String> =
+            self.refs.character_pictures(name).into_iter().map(|(rel, _)| rel).filter(|rel| Some(rel.as_str()) != redrawn).collect();
+        let picture = others.iter().find(|rel| *rel == source).or(others.first())?;
+        Some((parent.clone(), picture.clone()))
     }
 
     /// **Regenerate sheet** (from…): the drawn sheets `targets` (`(picture, the picture to draw it from
@@ -9204,6 +9399,10 @@ impl Ctx<'_> {
                 }
             }
         }
+        for sheet in &plan {
+            let redrawn = replaced.iter().find(|(id, _)| *id == sheet.id).map(|(_, rel)| rel.as_str());
+            files.extend(self.picture_parent(name, sheet, redrawn));
+        }
         let mut by_id = plan_all.clone();
         by_id.extend(plan.iter().cloned());
         let label = if from_labels.is_empty() {
@@ -9227,6 +9426,7 @@ impl Ctx<'_> {
             label,
             style: None,
             parents_changed: before != self.refs.art_state(name),
+            replaces: false,
             before,
             drew: false,
             filed: false,
@@ -9339,11 +9539,19 @@ impl Ctx<'_> {
                     Err(e) if e.to_string() == STOPPED => return,
                     Err(e) => this.log("warn", format!("⚠️ Interactive Images: reference image of {shown} failed: {e}")),
                 }
+                // its last picture: the card is done, whatever the others still wait for
+                let ended = left[t] == 0 && item.pending.is_empty();
+                if ended && item.replaces && item.files.iter().any(|(id, _)| *id == item.first_id) {
+                    // a redraw: what the profile no longer plans and the created sheets go (kept for undo)
+                    let drawn = refs.character_images(&item.name).1;
+                    let stale = drawn.into_iter().filter(|rel| !item.files.iter().any(|(_, kept)| kept == rel));
+                    for rel in stale.chain(refs.created_sheets(&item.name)).collect::<Vec<_>>() {
+                        refs.retire_picture(&this.out_dir, &rel, Some(&item.name));
+                    }
+                }
                 if !this.persist {
                     return;
                 }
-                // its last picture: the card is done, whatever the others still wait for
-                let ended = left[t] == 0 && item.pending.is_empty();
                 if ended && (item.drew || item.parents_changed) {
                     refs.push_art_step(&this.out_dir, &item.name, &item.label, item.before.clone(), None);
                 }
@@ -9860,6 +10068,8 @@ struct SheetTodo {
     before: crate::interactive_images_art::ArtState,
     /// Regenerate sheet from…: a chosen parent was stored
     parents_changed: bool,
+    /// Regenerate art: the drawn pictures that are not redrawn and the created sheets go when it is done
+    replaces: bool,
     /// a picture was drawn
     drew: bool,
     /// its last picture is there: saved with its undo step
@@ -9944,7 +10154,7 @@ async fn build_character_sheets(
         }
         None => {
             let sheets = refs.additional_sheets(&name, s.reference_sheets);
-            if refs.profile_text(&name).is_empty() || sheets.is_empty() {
+            if sheets.is_empty() {
                 log("info", format!("👤 Interactive Images: no more reference sheets to draw for {name}"));
                 on_progress(0, 0, 0);
                 return Ok(result);
@@ -9952,11 +10162,6 @@ async fn build_character_sheets(
             sheets.len()
         }
     };
-    if skips_unspecified_art(&s, &refs, &name) {
-        log("info", format!("👤 Interactive Images: no reference image of {name}: the profile gives no appearance"));
-        on_progress(0, 0, 0);
-        return Ok(result);
-    }
     let text_model = text_model_for(&cfg_map, &s);
     let Some((image_model, source, probe, route)) = card_image_route(env, &s, &text_model, &mut result) else {
         return Ok(result);
@@ -9990,6 +10195,7 @@ async fn draw_additional_art(
 ) -> Result<RunResult> {
     let total = if sheet.is_some() { 1 } else { refs.additional_sheets(name, s.reference_sheets).len() };
     let name = name.to_string();
+    let had = refs.character_images(&name).1;
     on_progress(0, total, 0);
     let mut ctx = card_ctx(env, s.clone(), refs, text_model, image_model, Some(route), probe);
     let max_refs = ctx.max_refs;
@@ -10001,7 +10207,7 @@ async fn draw_additional_art(
     // a redrawn sheet's old picture is off the card once the new one is filed
     let left = match &sheet {
         Some((rel, _)) => usize::from(ctx.refs.character_images(&name).1.contains(rel)),
-        None => ctx.refs.additional_sheets(&name, s.reference_sheets).len(),
+        None => total.saturating_sub(added_since(&ctx.refs, &name, &had)),
     };
     let mut result = std::mem::take(&mut ctx.result);
     result.images = total.saturating_sub(left);
@@ -10022,6 +10228,11 @@ async fn draw_additional_art(
         ),
     );
     Ok(result)
+}
+
+/// How many drawn pictures `name` has that are not in `had` (what Add additional art added).
+fn added_since(refs: &References, name: &str, had: &[String]) -> usize {
+    refs.character_images(name).1.iter().filter(|rel| !had.contains(rel)).count()
 }
 
 /// The text model of a job: the Interactive Images text model, else the main model.
@@ -10275,11 +10486,7 @@ pub async fn build_card_references(
             let cap = s.reference_sheets;
             let targets: Vec<String> = names
                 .iter()
-                .filter(|n| {
-                    !ctx.refs.profile_text(n).is_empty()
-                        && !ctx.refs.additional_sheets(n, cap).is_empty()
-                        && !skips_unspecified_art(&s, &ctx.refs, n)
-                })
+                .filter(|n| !ctx.refs.additional_sheets(n, cap).is_empty())
                 .cloned()
                 .collect();
             let total: usize = targets.iter().map(|n| ctx.refs.additional_sheets(n, cap).len()).sum();
@@ -10289,6 +10496,7 @@ pub async fn build_card_references(
                 return Ok(result);
             }
             start(total);
+            let had: Vec<Vec<String>> = targets.iter().map(|n| ctx.refs.character_images(n).1).collect();
             let max_refs = ctx.max_refs;
             let run = ctx
                 .draw_sheets(
@@ -10298,8 +10506,8 @@ pub async fn build_card_references(
                     &SheetJob::Plan(crate::interactive_images_art::ART_STEP_ADDITIONAL),
                 )
                 .await;
-            let left: usize = targets.iter().map(|n| ctx.refs.additional_sheets(n, cap).len()).sum();
-            (run, total.saturating_sub(left), total)
+            let done: usize = targets.iter().zip(&had).map(|(n, had)| added_since(&ctx.refs, n, had)).sum();
+            (run, done.min(total), total)
         }
     };
     let mut result = std::mem::take(&mut ctx.result);
@@ -10892,6 +11100,10 @@ mod tests {
         // the candidate list shows the main only
         assert_eq!(selected_characters(&entries, &s, &refs), vec!["Dr. Geum", "Ha-rin"]);
         assert_eq!(character_names(&entries, &refs), vec!["Dr. Geum", "Ha-rin"]);
+        // Pick characters lists the other names under the main one
+        let links = pick_links(&entries);
+        let others: Vec<&str> = links["Dr. Geum"].iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!((links.len(), others), (1, vec!["Geum Ba-ri", "H-1124"]));
         // a planned alias resolves to the main (references and profiles are the main's)
         let map = glossary_name_map(&entries, &refs);
         assert_eq!(match_name("Geum Ba-ri", &map).as_deref(), Some("Dr. Geum"));
@@ -11776,7 +11988,7 @@ mod tests {
             [
                 "character_gender", "gender_male", "gender_female", "image_subjects_characters",
                 "image_subjects_backgrounds", "image_subjects_both", "style_reference", "expand_style_reference",
-                "create_reference_sheet", "reference_line",
+                "create_reference_sheet", "create_character_sheet", "reference_line",
                 "glossary_entry_line", "gender_line", "character_profile_line", "narrator_line",
                 "priority_characters", "sheet_outfit_bare", "sheet_outfit_with"
             ]
@@ -12677,7 +12889,10 @@ mod tests {
         assert!(old.has_drawn_art("Mira"));
         assert_eq!(ids(old.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
         assert_eq!(ids(old.additional_sheets("Mira", 2)), vec![plan[1].id.clone()]);
-        assert!(old.additional_sheets("Mira", 1).is_empty());
+        // every planned sheet is there: one more, from the first sheet, with no outfit
+        assert!(old.planned_additions("Mira", 1).is_empty());
+        let extra = old.additional_sheets("Mira", 1);
+        assert_eq!((extra.len(), extra[0].id.as_str(), extra[0].parent.as_deref()), (1, "extra#1", Some(plan[0].id.as_str())));
         // sheet 1 only, then a profile edited so that sheet 1's recorded id is out of date: still kept
         let mut one = References::default();
         one.set_profile("Mira", &profile);
@@ -12690,36 +12905,33 @@ mod tests {
         one.record_sheet(&rel, &stale, 0);
         assert_eq!(one.planned_drawn_sheets("Mira", &plan), vec![("stale-id".to_string(), rel.clone()), (plan[0].id.clone(), rel.clone())]);
         assert_eq!(ids(one.additional_sheets("Mira", 4)), ids(plan[1..].to_vec()));
-        // the user's own images are not drawn art: no button, and the run draws none either
+        // the user's own images are not drawn art (the run draws none); the button draws one more sheet from the first
         let mut own = References::default();
         own.set_profile("Mira", &profile);
         let pic = tmp.path().join("mine.png");
         std::fs::write(&pic, b"\x89PNG mine").unwrap();
-        own.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
+        let rel = own.add_reference_image(tmp.path(), &pic, Some("Mira")).unwrap();
         let (user, drawn) = own.character_images("Mira");
         assert!(!run_draws_art(&user, &drawn));
-        assert!(!own.has_drawn_art("Mira"));
-        assert!(own.additional_sheets("Mira", 4).is_empty());
+        assert!(!own.has_drawn_art("Mira") && own.planned_additions("Mira", 4).is_empty());
+        let extra = own.additional_sheets("Mira", 4);
+        assert_eq!((extra.len(), extra[0].parent.clone()), (1, Some(format!("{PICTURE_PARENT}{rel}"))));
     }
 
     #[test]
     fn the_add_additional_art_tooltips() {
         assert_eq!(ADDITIONAL_ART_LABEL, "Add additional art");
         assert_eq!(
-            additional_art_tooltip(false, 3),
-            "Generate a profile first: the sheets come from its outfits and accessories."
-        );
-        assert_eq!(
-            additional_art_tooltip(true, 1),
+            additional_art_tooltip(1),
             "Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet."
         );
         assert_eq!(
-            additional_art_tooltip(true, 3),
+            additional_art_tooltip(3),
             "Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet."
         );
         assert_eq!(
-            additional_art_tooltip(true, 0),
-            "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more."
+            additional_art_tooltip(0),
+            "Draw one more reference sheet of this character and add it; the pictures on the card stay."
         );
     }
 
@@ -12970,7 +13182,7 @@ mod tests {
         assert_eq!(std::fs::read(folder.join(&first)).unwrap(), b"\x89PNG-sheet-one");
         let files = refs.planned_drawn_sheets("Mira", &plan);
         assert_eq!(files.len(), plan.len());
-        assert!(refs.additional_sheets("Mira", 12).is_empty());
+        assert!(refs.planned_additions("Mira", 12).is_empty());
         // each sheet's request carried exactly the picture of its parent sheet, named after it
         for sheet in &wanted {
             let rel = &files.iter().find(|(id, _)| *id == sheet.id).unwrap().1;
@@ -14586,8 +14798,11 @@ mod tests {
             soft_stop: &RUNNING,
             data_dir: out,
         };
-        let first = expand_style_reference(&env, |_, _, _| {}).await.unwrap().expanded;
-        let second = expand_style_reference(&env, |_, _, _| {}).await.unwrap().expanded;
+        let mut drawn: Vec<String> = Vec::new();
+        let r = expand_style_reference(&env, 2, |path| { drawn.push(path.into()); Ok(()) }, |_, _, _| {}).await.unwrap();
+        assert_eq!(r.note, "2 new pictures are in your expanded references, in rotation.");
+        let (first, second) = (drawn[0].clone(), drawn[1].clone());
+        assert_eq!(r.expanded, second);
         assert!(first.ends_with("art_style_expanded_1.png") && second.ends_with("art_style_expanded_2.png"), "none replaced");
         assert!(Path::new(&second).is_absolute());
         let sent = server.seen.lock().unwrap()[0].clone();
@@ -14606,15 +14821,19 @@ mod tests {
         assert_eq!(s.style_reference_path, own.to_string_lossy());
         // no picture: the reason, and no request
         st.config.patch(json!({"interactive_images_style_reference": "none"}).as_object().unwrap()).unwrap();
-        let error = expand_style_reference(&env, |_, _, _| {}).await.unwrap_err();
+        let error = expand_style_reference(&env, 1, |_| Ok(()), |_, _, _| {}).await.unwrap_err();
         assert_eq!(error.to_string(), "the selected art style reference has no picture");
         assert_eq!(server.seen.lock().unwrap().len(), 2);
         // Stop drops the request: no file, no error
         st.config.patch(json!({"interactive_images_style_reference": "expanded"}).as_object().unwrap()).unwrap();
         cancel.cancel();
-        let r = expand_style_reference(&env, |_, _, _| {}).await.unwrap();
+        let r = expand_style_reference(&env, 1, |_| Ok(()), |_, _, _| {}).await.unwrap();
         assert!(r.stopped && r.expanded.is_empty());
         assert!(!Path::new(&second).with_file_name("art_style_expanded_3.png").exists());
+        assert_eq!(expand_style_note(1, 3, false, "no quota"),
+            "The new picture is in your expanded references, in rotation. 2 failed: no quota");
+        assert_eq!(expand_style_note(2, 3, true, ""),
+            "2 new pictures are in your expanded references, in rotation. Stopped before the rest.");
     }
 
     /// A `side` x `side` picture `name` in `folder` (its size tells it apart in a request).
@@ -14762,16 +14981,16 @@ mod tests {
             data_dir: out,
         };
         let own = sized_picture(out, "hero.png", 21);
-        let r = create_reference_sheet(&env, Path::new(&own), |_, _, _| {}).await.unwrap();
+        let r = create_reference_sheet(&env, Path::new(&own), |_| Ok(()), |_, _, _| {}).await.unwrap();
         assert!(r.expanded.ends_with("reference_sheet_1.png") && Path::new(&r.expanded).is_absolute());
         let seen = server.seen.lock().unwrap().clone();
         assert_eq!((seen.len(), seen[0].0.as_str()), (1, CREATE_SHEET_TEXT));
         assert_eq!(seen[0].1, [std::fs::read(&own).unwrap()]);
         // not a picture: said, no request
-        let error = create_reference_sheet(&env, &out.join("note.txt"), |_, _, _| {}).await.unwrap_err();
+        let error = create_reference_sheet(&env, &out.join("note.txt"), |_| Ok(()), |_, _, _| {}).await.unwrap_err();
         assert_eq!(error.to_string(), "note.txt is not a PNG, JPEG or WebP picture");
         cancel.cancel();
-        let r = create_reference_sheet(&env, Path::new(&own), |_, _, _| {}).await.unwrap();
+        let r = create_reference_sheet(&env, Path::new(&own), |_| Ok(()), |_, _, _| {}).await.unwrap();
         assert!(r.stopped && r.expanded.is_empty());
         assert_eq!(server.seen.lock().unwrap().len(), 1);
     }
@@ -14807,7 +15026,7 @@ mod tests {
         assert_eq!((r.images, r.failed, r.stopped), (1, 0, false));
         assert_eq!(r.note, "✅ 1 reference sheet(s) created; ◀ Previous brings the old art back.");
         let seen = server.seen.lock().unwrap().clone();
-        assert_eq!((seen.len(), seen[0].0.as_str(), seen[0].1.len()), (1, CREATE_SHEET_TEXT, 1));
+        assert_eq!((seen.len(), seen[0].0.as_str(), seen[0].1.len()), (1, "Create a character reference sheet of Mira, the character in the attached image, in the same art style. If the sheet shows a name, write it exactly as Mira.", 1));
         let sent = image::load_from_memory(&seen[0].1[0]).unwrap();
         assert_eq!((sent.width(), sent.height()), (11, 21));
         let refs = References::load(out);

@@ -78,6 +78,69 @@ export function blockLines(el: Element): { text: string; end: number }[] {
   return lines;
 }
 
+const SPACED = "0-9A-Za-z\u00c0-\u024f\u0370-\u052f\u1e00-\u1eff";
+
+/** The pattern of the words a reader marks (`auto_redaction.compile_words`); null while Auto Redaction is off. */
+export function redactionPattern(config: Record<string, unknown>): RegExp | null {
+  if (!config[AUTO_REDACTION_ENABLED_KEY]) return null;
+  const spaced = new RegExp(`[${SPACED}]`);
+  const parts = storedWords(config[AUTO_REDACTION_WORDS_KEY])
+    .sort((a, b) => b.length - a.length)
+    .map((word) => {
+      const body = word.split(" ").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+      return `${spaced.test(word[0]) ? `(?<![${SPACED}])` : ""}${body}${spaced.test(word[word.length - 1]) ? `(?![${SPACED}])` : ""}`;
+    });
+  try {
+    return parts.length ? new RegExp(parts.join("|"), "gi") : null;
+  } catch {
+    return null; // a WebKit without lookbehind
+  }
+}
+
+/** The look of a mark on a page of colour `page` (#rrggbb): its inverse under the page's colour
+ * (`auto_redaction.mark_colours`; a middle grey's inverse is itself: black or white there). */
+export function markStyle(page: string): { backgroundColor: string; color: string } {
+  const rgb = [1, 3, 5].map((i) => parseInt(page.slice(i, i + 2), 16));
+  const light = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  const back = Math.abs(255 - 2 * light) < 90 ? rgb.map(() => (light > 127 ? 0 : 255)) : rgb.map((part) => 255 - part);
+  return { backgroundColor: `#${back.map((part) => part.toString(16).padStart(2, "0")).join("")}`, color: page };
+}
+
+/** `text` cut at the redacted words; `readings` are the furigana parts, which a word reaches over. */
+export function redactedParts(text: string, pattern: RegExp | null, readings: [number, number][] = []): { text: string; hidden: boolean }[] {
+  if (!pattern) return [{ text, hidden: false }];
+  const at: number[] = []; // the place in `text` of every character that is no reading
+  for (let i = 0; i < text.length; i += 1) if (!readings.some(([start, end]) => i >= start && i < end)) at.push(i);
+  const parts: { text: string; hidden: boolean }[] = [];
+  let last = 0;
+  for (const match of at.map((i) => text[i]).join("").matchAll(pattern)) {
+    if (!match[0]) continue;
+    const start = at[match.index];
+    const end = at[match.index + match[0].length - 1] + 1;
+    if (start > last) parts.push({ text: text.slice(last, start), hidden: false });
+    parts.push({ text: text.slice(start, end), hidden: true });
+    last = end;
+  }
+  if (last < text.length || !parts.length) parts.push({ text: text.slice(last), hidden: false });
+  return parts;
+}
+
+/** The furigana readings in an element's `textContent`: [start, end]. */
+export function readingRanges(el: Element): [number, number][] {
+  const out: [number, number][] = [];
+  let at = 0;
+  const walk = (node: Node) => {
+    for (const child of Array.from(node.childNodes)) {
+      const size = child.textContent?.length ?? 0;
+      if (/^(RT|RP)$/i.test(child.nodeName)) out.push([at, at + size]);
+      else if (child.nodeType === Node.ELEMENT_NODE) { walk(child); continue; }
+      at += size;
+    }
+  };
+  walk(el);
+  return out;
+}
+
 /** The words of the config, cleaned and without repeats. */
 export function storedWords(value: unknown): string[] {
   return mergeWordLines([], Array.isArray(value) ? value.filter((w): w is string => typeof w === "string") : []).words;

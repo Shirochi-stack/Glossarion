@@ -189,6 +189,22 @@ def test_lines_added_in_a_reader():
     assert ar.added_message([" "], 0, True) == "There is no text here to add"
 
 
+def test_a_mark_is_the_inverse_of_the_page():
+    assert ar.mark_colours("#1e1e1e") == ("#e1e1e1", "#1e1e1e")
+    assert ar.mark_colours("#f4ecd8") == ("#0b1327", "#f4ecd8")
+    assert ar.mark_colours("#808080")[0] == "#000000" and ar.mark_colours("#707070")[0] == "#ffffff"
+    assert ar.mark_colours(None) == ar.mark_colours("#1e1e1e")
+
+
+def test_the_words_a_reader_marks():
+    words = ["Ann", "이서연", "Ann Lee"]
+    assert ar.marked_words({ar.ENABLED_KEY: True, ar.WORDS_KEY: words}) == words
+    assert ar.marked_words({ar.ENABLED_KEY: False, ar.WORDS_KEY: words}) == []   # they are sent: no mark
+    text = "ann  lee met Annual Ann. 이서연은"
+    assert [text[a:b] for a, b in ar.mark_ranges(text, words)] == ["ann  lee", "Ann", "이서연"]
+    assert ar.mark_ranges(text, []) == []
+
+
 def test_the_pyside6_reader_saves_the_line():
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -208,12 +224,18 @@ def test_the_pyside6_reader_saves_the_line():
 
     class Reader(QWidget):
         _config = {}
+        _chrome_palette = lambda self: None
+        _get_theme = lambda self: {"bg": "#faf9f6"}
+        _redaction_config = epub_library.EpubReaderDialog._redaction_config
+        _mark_redacted_words = epub_library.EpubReaderDialog._mark_redacted_words
+        _show_reader_note = epub_library.EpubReaderDialog._show_reader_note
         _redact_line_at = epub_library.EpubReaderDialog._redact_line_at
         _add_redaction_lines = epub_library.EpubReaderDialog._add_redaction_lines
 
     gui = Gui()
     reader = Reader(gui)
-    browser = QTextBrowser(reader)
+    browser = reader._reader = reader._reader_stack = QTextBrowser(reader)
+    gui.config = {ar.ENABLED_KEY: True}
     try:
         browser.resize(600, 300)
         gui.setAttribute(Qt.WA_DontShowOnScreen, True)
@@ -223,7 +245,12 @@ def test_the_pyside6_reader_saves_the_line():
         cursor = browser.document().find("셋째")
         cursor.clearSelection()
         reader._redact_line_at(browser, browser.cursorRect(cursor).center())
-        assert gui.saves[-1] == {ar.WORDS_KEY: ["셋째 줄"]}
+        assert gui.saves[-1] == {ar.ENABLED_KEY: True, ar.WORDS_KEY: ["셋째 줄"]}
+        # feedback: a message on the page, and the line marked
+        assert reader._reader_note.isVisibleTo(reader) and "셋째 줄" in reader._reader_note.text()
+        marks = browser.extraSelections()
+        assert [m.cursor.selectedText() for m in marks] == ["셋째 줄"]
+        assert marks[0].format.background().color().name() == ar.mark_colours("#faf9f6")[0]
         reader._redact_line_at(browser, QPoint(30, browser.cursorRect(browser.document().find("첫")).center().y()))
         assert gui.config[ar.WORDS_KEY] == ["첫 줄입니다.", "셋째 줄"] == reader._config[ar.WORDS_KEY]
         browser.selectAll()
@@ -247,7 +274,10 @@ def test_the_desktop_window(monkeypatch, tmp_path):
     saves = []
     gui = types.SimpleNamespace(config={}, save_config=lambda **kwargs: saves.append(dict(gui.config)),
                                 _auto_redaction_btn=QPushButton())
-    dialog = manager.AutoRedactionDialog(None, gui)
+    manager.open_auto_redaction(gui)   # Other Settings' button and the EPUB reader's menu
+    dialog = gui._auto_redaction_dialog
+    manager.open_auto_redaction(gui)
+    assert gui._auto_redaction_dialog is dialog and dialog.isVisible()
     try:
         assert not dialog.enable_cb.isChecked() and dialog.patterns == []
         path = tmp_path / "words.txt"

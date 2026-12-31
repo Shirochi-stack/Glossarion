@@ -1196,7 +1196,7 @@ mod tests {
         assert_eq!(items[12]["refinement_only"], true);
         assert_eq!(
             items[12]["default"],
-            "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the `{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they are linked."
+            "Entries that the descriptions show are the same character (nicknames, titles, aliases, codenames, identical clones) get a note in the `{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias, Codename, Clone), so they are linked."
         );
         assert_eq!(
             items[12]["note"],

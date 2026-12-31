@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, Eye, EyeOff, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
+import { AlertCircle, BookMarked, BookOpen, Check, CheckCircle2, Clock, Eye, EyeOff, FileEdit, FolderOpen, Replace, RotateCcw, Save, Search, Sparkles, Star, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { ProgressChapter, ProgressChunkRow, ProgressFileData, ProgressView, SdlxliffSegment, VideoProgress } from "../../lib/api";
 import { isVideoOrAudio, revealPath } from "../../lib/platform";
@@ -76,7 +76,7 @@ const ChunkRow = memo(function ChunkRow({
   return (
     <div
       onClick={() => onToggle(chunk.key)}
-      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] items-center border-t border-[var(--hairline)] px-4 py-1.5 text-[12px] transition-colors ${
+      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_124px] items-center border-t border-[var(--hairline)] px-4 py-1.5 text-[12px] transition-colors ${
         isSel ? "bg-accent-soft" : "bg-field/40 hover:bg-card-hover"
       }`}
     >
@@ -105,6 +105,7 @@ const ChapterRow = memo(function ChapterRow({
   showModel,
   onToggle,
   onEdit,
+  onRead,
 }: {
   ch: ProgressChapter;
   isSel: boolean;
@@ -113,13 +114,14 @@ const ChapterRow = memo(function ChapterRow({
   showModel: boolean;
   onToggle: (key: string) => void;
   onEdit: (ch: ProgressChapter) => void;
+  onRead: (ch: ProgressChapter) => void;
 }) {
   const ignored = isQaIgnored(ch);
   return (
     <div
       onClick={() => onToggle(ch.key)}
       data-qa-ignored={ignored ? "true" : undefined}
-      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] items-center px-4 py-3 text-[13px] transition-colors ${
+      className={`grid grid-cols-[36px_1.8fr_148px_1fr_72px_124px] items-center px-4 py-3 text-[13px] transition-colors ${
         isSel ? "bg-accent-soft" : ignored ? "bg-qa-ignored/10 hover:bg-qa-ignored/15" : "hover:bg-card-hover"
       }`}
     >
@@ -194,7 +196,21 @@ const ChapterRow = memo(function ChapterRow({
       <div className="text-right font-mono text-[12px] text-muted tabular-nums">
         {ch.chunks > 0 ? ch.chunks : "1"}
       </div>
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-1.5">
+        {/\.x?html?$/i.test(ch.output_file) && (
+          <button
+            type="button"
+            aria-label={`Open ${ch.title} in EPUB Studio`}
+            title="Open in EPUB Studio (the original page while there is no translated file)"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRead(ch);
+            }}
+            className="inline-flex items-center rounded-[6px] border border-hairline bg-card px-1.5 py-1 text-fg hover:border-accent/50 hover:text-accent"
+          >
+            <BookOpen size={13} />
+          </button>
+        )}
         <button
           type="button"
           onClick={(e) => {
@@ -473,6 +489,10 @@ export function ProgressWorkspace() {
     [api, data?.folder],
   );
 
+  const handleReadRow = useCallback((ch: ProgressChapter) => {
+    if (data?.folder) useWorkspace.getState().openChapterInEpubStudio(data.folder, ch.key);
+  }, [data?.folder]);
+
   const renderRow = (ch: ProgressChapter) => (
     <>
       <ChapterRow
@@ -482,6 +502,7 @@ export function ProgressWorkspace() {
         showModel={showModelInfo}
         onToggle={toggle}
         onEdit={handleEditRow}
+        onRead={handleReadRow}
       />
       {(ch.chunk_rows ?? []).map((chunk) => (
         <ChunkRow
@@ -912,7 +933,7 @@ export function ProgressWorkspace() {
           </div>
         ) : (
           <div className="surface-card w-full overflow-hidden rounded-[12px]">
-            <div className="grid grid-cols-[36px_1.8fr_148px_1fr_72px_96px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
+            <div className="grid grid-cols-[36px_1.8fr_148px_1fr_72px_124px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
               <span />
               <span>{isGame ? "Game file" : "Chapter"}</span>
               <span>Status</span>

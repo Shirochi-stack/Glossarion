@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Api } from "../../lib/api";
 import { useSettings } from "../../state/settings";
-import { AutoRedactionButton, addLines, addedMessage, blockLines, mergeWordLines, storedWords, wordFileLines } from "./AutoRedaction";
+import { AutoRedactionButton, addLines, addedMessage, blockLines, markStyle, mergeWordLines, readingRanges, redactedParts, redactionPattern, storedWords, wordFileLines } from "./AutoRedaction";
 
 function mount(config: Record<string, unknown>) {
   const api = { patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })) };
@@ -63,6 +63,25 @@ describe("Auto Redaction management", () => {
     const p = document.createElement("p");
     p.innerHTML = "<ruby>漢字<rt>かんじ</rt></ruby>を<b>読む</b><br/>둘째 줄";
     expect(blockLines(p)).toEqual([{ text: "漢字を読む", end: 8 }, { text: "둘째 줄", end: 12 }]);
+  });
+
+  it("finds the words a reader marks, in the inverse of the page's colour", () => {
+    expect(markStyle("#1e1e1e")).toEqual({ backgroundColor: "#e1e1e1", color: "#1e1e1e" });
+    expect(markStyle("#f4ecd8").backgroundColor).toBe("#0b1327");
+    expect(markStyle("#808080").backgroundColor).toBe("#000000"); // its own inverse would not show
+    const words = { auto_redaction_words: ["Ann", "Ann Lee", "이서연", "漢字を読む", "A+B (x)"] };
+    expect(redactionPattern(words)).toBeNull(); // off: the words are sent, nothing is marked
+    const pattern = redactionPattern({ ...words, auto_redaction_enabled: true });
+    const hidden = (text: string, readings?: [number, number][]) => {
+      const parts = redactedParts(text, pattern, readings);
+      expect(parts.map((p) => p.text).join("")).toBe(text);
+      return parts.filter((p) => p.hidden).map((p) => p.text);
+    };
+    expect(hidden("ann  lee met Annual Ann. 이서연은 A+B (x)")).toEqual(["ann  lee", "Ann", "이서연", "A+B (x)"]);
+    const p = document.createElement("p");
+    p.innerHTML = "<ruby>漢字<rt>かんじ</rt></ruby>を<b>読む</b>。";
+    expect(readingRanges(p)).toEqual([[2, 5]]);
+    expect(hidden(p.textContent ?? "", readingRanges(p))).toEqual(["漢字かんじを読む"]);
   });
 
   it("reads lists the way the engine does", () => {

@@ -120,7 +120,8 @@ impl Book {
 }
 
 /// The glossary whose trackers a book has: its own `glossary.csv`, or, when that has none, the one of the
-/// newest `<name>_relations_tracker.json` in the book's folder or its `Glossary` folder.
+/// newest `<name>_relations_tracker.json` in the book's folder or its `Glossary` folder, else the book's own
+/// glossary in the shared Glossary folder (PySide6 / Flet keep the trackers there).
 fn tracked_glossary(output_folder: &Path) -> PathBuf {
     let own = output_folder.join("glossary.csv");
     if rt::tracker_path_for_glossary(&own).is_file() || gt::tracker_path_for_glossary(&own).is_file() {
@@ -139,7 +140,7 @@ fn tracked_glossary(output_folder: &Path) -> PathBuf {
             Some((entry.metadata().ok()?.modified().ok()?, entry.path().with_file_name(glossary)))
         })
         .max_by_key(|(modified, _)| *modified);
-    newest.map_or(own, |(_, glossary)| glossary)
+    newest.map_or_else(|| rt::tracked_glossary_path(&own), |(_, glossary)| glossary)
 }
 
 // ─── The diagram ────────────────────────────────────────────────────────────────────────────────
@@ -596,6 +597,20 @@ mod tests {
         assert_eq!(tracked_glossary(tmp.path()), folder.join("Book_glossary.csv"));
         std::fs::write(tmp.path().join("gender_gender_tracker.json"), "{}").unwrap();
         assert_eq!(tracked_glossary(tmp.path()), own);
+    }
+
+    #[test]
+    fn a_book_without_trackers_uses_its_own_glossarys_in_the_shared_folder() {
+        // PySide6 / Flet keep them there; with No glossary the diagram was empty (owner 2026-12-31)
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("[1] Book");
+        let shared = tmp.path().join("Glossary").join("[1] Book");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        assert_eq!(tracked_glossary(&out), out.join("glossary.csv"));
+        std::fs::write(shared.join("[1] Book_relations_tracker.json"), "{}").unwrap();
+        assert_eq!(tracked_glossary(&out), shared.join("[1] Book_glossary.csv"));
+        assert_eq!(tracked_glossary(&tmp.path().join("[2] Book")), tmp.path().join("[2] Book").join("glossary.csv"));
     }
 
     struct App {

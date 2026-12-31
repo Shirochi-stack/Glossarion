@@ -749,21 +749,28 @@ class EntryTypesEditor(FullScreenEditor):
 FILTER_PADDING = ft.Padding.only(left=7)
 
 
+#: the names of options ticked together (Pick characters: the names of one character; desktop CHECKLIST_LINKED_COLOR)
+LINKED_COLOR = "#5AA9FF"
+
+
 class CheckRow:
     """One option of a ``ChecklistEditor``: its tick and whether the filters show it. The row outlives its checkbox
     (``box``), which exists only while the row is mounted in the list."""
 
-    __slots__ = ("name", "key", "tooltip", "visible", "box", "_text", "_value")
+    __slots__ = ("name", "key", "tooltip", "visible", "box", "main", "linked", "_text", "_value")
 
     def __init__(self, name: str, value: bool, key: str, text: Callable[[str], str]) -> None:
         self.name, self.key, self.visible = name, key, True
         self.tooltip: Any = None
         self.box: Optional[ft.Checkbox] = None
+        self.main: Optional[str] = None   # the option it stands under (another name of it)
+        self.linked: tuple = ()           # every row ticked with it, itself included (blue)
         self._text, self._value = text, bool(value)
 
     @property
     def label(self) -> str:
-        return self._text(self.name)
+        text = self._text(self.name)
+        return f"↳ {text}" if self.main is not None else text
 
     @property
     def value(self) -> bool:
@@ -771,17 +778,28 @@ class CheckRow:
 
     @value.setter
     def value(self, value: Any) -> None:
-        self._value = bool(value)
-        if self.box is not None:
-            self.box.value = self._value
+        for row in self.linked or (self,):
+            row._value = bool(value)
+            if row.box is not None:
+                row.box.value = row._value
 
     def build(self) -> ft.Checkbox:
         self.box = ft.Checkbox(label=self.label, value=self._value, tooltip=self.tooltip, key=self.key,
+                               label_style=ft.TextStyle(color=LINKED_COLOR) if self.linked else None,
+                               margin=ft.Margin.only(left=24) if self.main is not None else None,
                                on_change=self._ticked)
         return self.box
 
     def _ticked(self, e: Any) -> None:
         self._value = bool(e.control.value)
+        if self.linked:
+            self.value = self._value
+            for row in self.linked:
+                if row is not self and row.box is not None:
+                    try:
+                        row.box.update()
+                    except Exception:   # not on the page (any more): it is built with its tick
+                        pass
         try:
             ft.context.mark_update_called()   # the box shows its own tick: nothing to send
         except Exception:
@@ -850,17 +868,26 @@ class ChecklistEditor(FullScreenEditor):
         self.save_button.disabled = bool(loading)
 
     def _set_options(self, options: Sequence[str], checked: Sequence[str], kinds: Optional[dict],
-                     groups: Optional[dict]) -> None:
+                     groups: Optional[dict], links: Optional[dict] = None,
+                     link_tooltip: Optional[Callable[[str], str]] = None) -> None:
         self.options = [str(o) for o in options]
+        known = set(self.options)
+        self.links = {name: main for name, main in (links or {}).items()
+                      if name in known and main in known and name != main}
+        self.link_tooltip = link_tooltip
         ticked = set(checked or ())
         self.checked = {name: name in ticked for name in self.options}
         self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
         self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
 
     def set_options(self, options: Sequence[str], checked: Sequence[str] = (), *, kinds: Optional[dict] = None,
-                    groups: Optional[dict] = None, prompt: Optional[str] = None) -> None:
-        """What a sheet opened with ``loading`` was waiting for: the list takes the loader's place and Save is on."""
-        self._set_options(options, checked, kinds, groups)
+                    groups: Optional[dict] = None, prompt: Optional[str] = None, links: Optional[dict] = None,
+                    link_tooltip: Optional[Callable[[str], str]] = None) -> None:
+        """What a sheet opened with ``loading`` was waiting for: the list takes the loader's place and Save is on.
+        ``links``: ``{option: main option}``, more names of one option: listed right after the main one in any order,
+        all of them blue, shown, ticked and unticked together, and not in the saved list (desktop
+        ``build_checklist_dialog``); ``link_tooltip(main)``: their tooltip."""
+        self._set_options(options, checked, kinds, groups, links, link_tooltip)
         if prompt is not None:
             self.prompt = prompt
         self.loading = ""
@@ -965,12 +992,22 @@ class ChecklistEditor(FullScreenEditor):
             header.append(self.no_match)
         self.boxes = {name: CheckRow(name, self.checked.get(name, False), f"{self.key_prefix}-{name}", self.box_text)
                       for name in self.options}
+        together: dict = {}
+        for name, main in self.links.items():
+            row = self.boxes[name]
+            row.main = main
+            row.tooltip = self.link_tooltip(main) if self.link_tooltip is not None else None
+            together.setdefault(main, [self.boxes[main]]).append(row)
+        for main, linked in together.items():
+            for row in linked:
+                row.linked = tuple(linked)
+            self.boxes[main].value = self.checked.get(main, False)
         self.rows = WindowedList(
             build_row=lambda name, _index: self.boxes[name].build(), key_of=lambda name: self.boxes[name].key,
             window_rows=max(1, len(self.options)), step=self.ROWS, scroll_keys=False, show_more=True, quiet_scroll=True,
             list_view=ft.ListView(expand=True, spacing=2, scroll_interval=80), key=f"{self.key_prefix}-rows")
         self.list_view = self.rows.list_view
-        self.rows.set_items(self.options)
+        self.rows.set_items(self.current_order())
         below: list = []
         if not self.options and self.empty_text:
             header.append(ft.Text(self.empty_text, theme_style=ft.TextThemeStyle.BODY_SMALL))
@@ -992,7 +1029,11 @@ class ChecklistEditor(FullScreenEditor):
         index = int(self.sort_dropdown.value or 0) if self.sort_dropdown is not None else 0
         order = [name for name in self.orders.get(index) or () if name in self.boxes]
         listed = set(order)
-        return order + [name for name in self.options if name not in listed]
+        order += [name for name in self.options if name not in listed]
+        if not self.links:
+            return order
+        return [row.name for name in order if self.boxes[name].main is None
+                for row in self.boxes[name].linked or (self.boxes[name],)]
 
     def shown_options(self) -> list:
         """The options the filters show, in the list's order."""
@@ -1045,11 +1086,14 @@ class ChecklistEditor(FullScreenEditor):
         if group == self.GROUP_NONE:
             group = None   # the options without a group
         shown = 0
-        for name, box in self.boxes.items():
-            box.visible = ((not kind or self.kinds.get(name) == kind)
-                           and (group == self.GROUP_ALL or (self.groups.get(name) or None) == group)
-                           and (not query or query in self.label(name).casefold()
-                                or query in str(box.tooltip or "").casefold()))
+
+        def matches(box: CheckRow) -> bool:
+            return ((not kind or self.kinds.get(box.name) == kind)
+                    and (group == self.GROUP_ALL or (self.groups.get(box.name) or None) == group)
+                    and (not query or query in self.label(box.name).casefold()
+                         or query in str(box.tooltip or "").casefold()))
+        for box in self.boxes.values():
+            box.visible = any(matches(each) for each in box.linked or (box,))
             shown += bool(box.visible)
         if self.no_match is not None:
             self.no_match.visible = bool(self.boxes) and not shown
@@ -1065,7 +1109,7 @@ class ChecklistEditor(FullScreenEditor):
             self.ctx.push(self.rows.control)
 
     def collect(self) -> Any:
-        return [name for name in self.options if self.boxes[name].value]
+        return [name for name in self.options if self.boxes[name].value and self.boxes[name].main is None]
 
 
 class EntryTypePickerEditor(ChecklistEditor):

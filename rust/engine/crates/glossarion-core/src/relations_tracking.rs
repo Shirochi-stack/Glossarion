@@ -43,7 +43,8 @@ pub const VIEW_KEY: &str = "view";
 pub const MAX_DESCRIPTION_CHARS: usize = 600;
 
 /// Labels that say the target is another name of the same character.
-const SAME_CHARACTER_LABELS: [&str; 6] = ["nickname", "title", "alias", "designation", "other name", "same character"];
+const SAME_CHARACTER_LABELS: [&str; 8] =
+    ["nickname", "title", "alias", "designation", "other name", "same character", "codename", "clone"];
 /// Labels that name no real relationship: never recorded.
 const FILLER_LABELS: [&str; 8] = ["acquaintance", "stranger", "unknown", "none", "n/a", "surname", "same person", "self"];
 /// A label that only adds one of these to another names a different relationship (Husband, Ex-husband).
@@ -123,6 +124,35 @@ pub fn tracker_path_for_glossary(glossary_path: &Path) -> PathBuf {
     }
     let stem = stem.strip_suffix("_glossary").unwrap_or(&stem);
     glossary_path.with_file_name(format!("{stem}{TRACKER_SUFFIX}"))
+}
+
+/// The glossary whose relations or gender tracker belongs to `glossary_path`: itself when one lies beside it,
+/// else, for the `glossary.csv` in a book's output folder, the book's own glossary in the Glossary folder that has
+/// one (PySide6 `tracked_glossary_path`).
+pub fn tracked_glossary_path(glossary_path: &Path) -> PathBuf {
+    glossary_with_sidecar(glossary_path, &[tracker_path_for_glossary, crate::gender_tracking::tracker_path_for_glossary])
+}
+
+/// `glossary_path` when one of its `sidecars` exists, else the first of the book's own glossaries
+/// (`Glossary/<book>/<book>_glossary.csv` beside the output folder, then under the app folder) with one, else
+/// `glossary_path` (PySide6 `glossary_paths.glossary_with_sidecar`).
+pub fn glossary_with_sidecar(glossary_path: &Path, sidecars: &[fn(&Path) -> PathBuf]) -> PathBuf {
+    let tracked = |path: &Path| sidecars.iter().any(|sidecar| sidecar(path).is_file());
+    let copy = glossary_path.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("glossary"));
+    if tracked(glossary_path) || !copy {
+        return glossary_path.to_path_buf();
+    }
+    let folder = glossary_path.parent();
+    let Some(book) = folder.and_then(Path::file_name).map(|s| s.to_string_lossy().to_string()) else {
+        return glossary_path.to_path_buf();
+    };
+    let roots = [folder.and_then(Path::parent).map(Path::to_path_buf), crate::glossary_files::app_dir()];
+    roots
+        .into_iter()
+        .flatten()
+        .map(|root| crate::glossary_files::book_glossary_file(&root.join("Glossary"), &book))
+        .find(|own| tracked(own))
+        .unwrap_or_else(|| glossary_path.to_path_buf())
 }
 
 pub fn is_tracker_file(name: &str) -> bool {
@@ -1384,7 +1414,8 @@ pub(crate) fn first_chapter<'a>(tracker: &'a Value, keys: Option<&str>) -> Optio
 /// `record_refinement_links`: the pairs a glossary refinement added. A pair the tracker has already
 /// stays as the chapters recorded it. Each is filed at the first chapter the row's name was seen in
 /// (else the other name's, else the tracker's first), and an alias label (Nickname, Title, ...) makes
-/// the row another name of the character it names.
+/// the row another name of the character it names. An alias label on a pair the chapters recorded under
+/// another label ("Alternate Self") links the two names too, unless the user unlinked them by hand.
 pub fn record_refinement_links(tracker: &mut Value, rows: &[RelationRow], glossary_path: Option<&str>) -> RecordStats {
     let mut stats = RecordStats::default();
     entries_mut(tracker);
@@ -1399,7 +1430,13 @@ pub fn record_refinement_links(tracker: &mut Value, rows: &[RelationRow], glossa
         for (other_raw, label) in parse_relations_cell(&row.relations) {
             let other = tracker_key(&other_raw);
             let known = tracker["entries"].get(&other).and_then(|i| i.get("relations")).and_then(|r| r.get(&key));
-            if other.is_empty() || other == key || is_filler_label(&label) || known.is_some() {
+            if other.is_empty() || other == key || is_filler_label(&label) {
+                continue;
+            }
+            if known.is_some() {
+                if is_alias_label(&label) && may_link(tracker, &other, &key) {
+                    aliases.push((other, key.clone()));
+                }
                 continue;
             }
             let chapter = first_chapter(tracker, Some(&key))
@@ -1428,7 +1465,9 @@ pub fn record_refinement_links(tracker: &mut Value, rows: &[RelationRow], glossa
                     },
                 )),
             }
-            if is_alias_label(&label) {
+            let unlinked = relation(tracker, &key, &other)
+                .is_some_and(|r| r.get(SAME_CHARACTER_KEY) == Some(&Value::Bool(false)));
+            if is_alias_label(&label) && !unlinked {
                 aliases.push((other, key.clone()));
             }
         }
@@ -1473,7 +1512,7 @@ pub fn record_refinement_links_for_glossary(glossary_path: &Path, rows: &[Relati
     let _guard = guard(&path, &TRACKER_LOCK);
     let mut tracker = read_tracker(&path).ok_or("The relations tracker could not be read")?;
     let stats = record_refinement_links(&mut tracker, rows, Some(&glossary_path.to_string_lossy()));
-    if stats.pairs > 0 {
+    if stats.pairs > 0 || stats.same_character > 0 {
         write_tracker(&path, &mut tracker)?;
     }
     Ok(stats)
@@ -1551,18 +1590,33 @@ pub fn alias_to_main(tracker: &Value) -> HashMap<String, String> {
         .collect()
 }
 
-/// Removes the link of `key` to `target`, and the relation when it was only that.
+/// Whether one of a relation's own labels already says "another name of" (Alias, Title, ...).
+fn names_another_name(rel: &Value) -> bool {
+    list(rel.get("occurrences")).iter().any(|o| is_alias_label(&text(o.get("label"))))
+}
+
+/// Whether refinement may link a pair the tracker already has: not when it is linked the other way round, nor
+/// when it was unlinked by hand (a flag that is false, or an alias label without its flag).
+fn may_link(tracker: &Value, main: &str, alias: &str) -> bool {
+    let unlinked = [(main, alias), (alias, main)].iter().filter_map(|(a, b)| relation(tracker, a, b)).any(|rel| {
+        rel.get(SAME_CHARACTER_KEY) == Some(&Value::Bool(false)) || names_another_name(rel)
+    });
+    !unlinked && !is_same_character(relation(tracker, alias, main))
+}
+
+/// Removes the link of `key` to `target`, and the relation when it was only that. A relation that stays under
+/// another label keeps the flag as false, so the next refinement does not link the two again.
 fn unflag(tracker: &mut Value, key: &str, target: &str) {
     let Some(relations) = relations_mut(tracker, key) else { return };
     let Some(rel) = relations.get_mut(target).and_then(Value::as_object_mut) else { return };
     rel.remove(SAME_CHARACTER_KEY);
     if !list(rel.get("occurrences")).iter().any(Value::is_object) {
         relations.remove(target);
+    } else if !relations.get(target).is_some_and(names_another_name) {
+        if let Some(rel) = relations.get_mut(target).and_then(Value::as_object_mut) {
+            rel.insert(SAME_CHARACTER_KEY.into(), json!(false));
+        }
     }
-}
-
-fn has_flag(tracker: &Value, key: &str, target: &str) -> bool {
-    relation(tracker, key, target).is_some_and(|r| r.get(SAME_CHARACTER_KEY).is_some())
 }
 
 /// Two names of a hand edit. The translated names fill in what an entry it makes lacks.
@@ -1610,14 +1664,14 @@ pub fn set_same_character(tracker: &mut Value, pair: &Pair, linked: bool) -> Val
             relation_mut(tracker, &main, &alias).expect("relation").insert(SAME_CHARACTER_KEY.into(), json!(true));
             changed = true;
         }
-        if has_flag(tracker, &alias, &main) {
+        if is_same_character(relation(tracker, &alias, &main)) {
             unflag(tracker, &alias, &main);
             changed = true;
         }
     } else {
         for (own, other) in [(&main, &alias), (&alias, &main)] {
-            if has_flag(tracker, own, other) {
-                changed |= is_same_character(relation(tracker, own, other));
+            if is_same_character(relation(tracker, own, other)) {
+                changed = true;
                 unflag(tracker, own, other);
             }
         }
@@ -2309,6 +2363,27 @@ mod tests {
         let edit = edit_tracker(&path, |t| set_same_character(t, &Pair::new("a", "b"), true)).unwrap();
         assert!(edit.changed);
         assert_eq!(character_groups(&load_tracker(&path))[0].aliases, ["b", "strasse"]);
+    }
+
+    #[test]
+    fn refinement_links_a_pair_recorded_under_another_label_and_keeps_an_unlink_by_hand() {
+        let tracker = json!({"entries": {
+            "a": {"raw_name": "A", "relations": {"b": {"target_raw": "B", "occurrences": [
+                {"label": "Alternate Self", "chapter_index": 1, "chapter_num": 1, "chapter_file": "1.xhtml"}]}}},
+            "b": {"raw_name": "B", "relations": {}},
+        }});
+        let row = |raw: &str, cell: &str| RelationRow { raw_name: raw.into(), relations: cell.into(), ..Default::default() };
+        let mut t = tracker.clone();
+        assert_eq!(record_refinement_links(&mut t, &[row("B", "A: Rival")], None).same_character, 0);
+        assert_eq!(record_refinement_links(&mut t, &[row("B", "A: Codename")], None).same_character, 1);
+        assert_eq!(same_character_pairs(&t), [("a".to_string(), "b".to_string())]);
+        set_same_character(&mut t, &Pair::new("a", "b"), false);
+        for again in [row("B", "A: Clone"), row("A", "B: Alias")] {
+            record_refinement_links(&mut t, &[again], None);
+            assert!(same_character_pairs(&t).is_empty());
+        }
+        assert_eq!(set_same_character(&mut t, &Pair::new("a", "b"), true)["changed"], true);
+        assert_eq!(set_same_character(&mut t, &Pair::new("a", "b"), true)["changed"], false);
     }
 
     #[test]

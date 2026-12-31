@@ -78,14 +78,14 @@ def test_the_choose_button_opens_the_gallery_and_the_count_is_shown(book, tmp_pa
 
 def test_every_change_is_saved_at_once_and_shown_on_the_page(book, tmp_path):
     owner, editor, gallery, paths, saved = _gallery(book, tmp_path)
-    assert editor._style_ref_source == paths[0]
-    gallery.tiles[paths[0]].on_cb.setChecked(False)
-    assert [row['on'] for row in saved[-1][LIST]] == [False, True, True] and saved[-1][OLD] == paths[1]
+    assert editor._style_ref_source == paths[2]                                # the newest
+    gallery.tiles[paths[2]].on_cb.setChecked(False)
+    assert [row['on'] for row in saved[-1][LIST]] == [True, True, False] and saved[-1][OLD] == paths[1]
     assert editor._style_ref_source == paths[1] and editor.expanded_count.text() == '3 pictures, 2 in rotation'
     assert editor.scope_config()[LIST] == owner.config[LIST] and editor.scope_config()[OLD] == paths[1]
     gallery.none_btn.click()
     assert not any(tile.on_cb.isChecked() for tile in gallery.tiles.values())
-    assert editor._style_ref_source == paths[0]                                # none ticked: the first one
+    assert editor._style_ref_source == paths[2]                                # none ticked: the newest one
     gallery.all_btn.click()
     assert all(row['on'] for row in saved[-1][LIST]) and len(saved) == 3
 

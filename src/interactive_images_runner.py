@@ -797,7 +797,7 @@ def _draws_first_sheet(refs, name, settings, steps, regenerate, sheet_jobs):
     if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
         found = (core.sheet_for_picture(refs, name, rel) for rel in _sheet_targets(refs, name, sheet_jobs))
         return any(item is not None and item[0]['parent'] is None for item in found)
-    if ADDITIONAL_ART_STEP in steps and not regenerate and core.profile_text(refs, name):
+    if ADDITIONAL_ART_STEP in steps and not regenerate:
         added = core.additional_sheets(refs, name, settings)
         return not added or any(sheet['parent'] is None for sheet in added)
     return True
@@ -991,7 +991,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         with lock:
             profile = core.profile_text(refs, name)
             before = core.art_state(refs, name)   # the whole change is one art undo step
-            had_art = bool(before['generated'])
+            had_art = core.has_sheets(refs, name)
             from_labels = []
             if REGENERATE_SHEET_STEP in steps and _sheet_targets(refs, name, sheet_jobs):
                 sheets_plan = []
@@ -1028,8 +1028,21 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 have = {} if regenerate else core.planned_drawn_sheets(refs, name, sheets)
                 order = {sheet['id']: index for index, sheet in enumerate(sheets)}
                 by_id = {sheet['id']: sheet for sheet in sheets}
+                if ADDITIONAL_ART_STEP in steps and not regenerate and (
+                        all(sheet['id'] in have for sheet in sheets)
+                        or not core.planned_additions(refs, name, settings)):
+                    sheets = core.extra_sheet(refs, name)   # every planned sheet is there: one more
+                    order = {sheet['id']: sheet['order'] for sheet in sheets}
+                    for rel in core.character_images(refs, name)[1]:
+                        have.setdefault(core.picture_sheet_id(refs, name, rel), rel)
                 label = (core.ART_STEP_ADDITIONAL if ADDITIONAL_ART_STEP in steps and not regenerate
                          else core.ART_STEP_REGENERATE if had_art else core.ART_STEP_GENERATE)
+            for sheet in sheets:   # an additional sheet drawn from your own image (gone since: another picture)
+                if str(sheet['parent'] or '').startswith(core.PICTURE_PARENT):
+                    source, redrawn = sheet['parent'][len(core.PICTURE_PARENT):], targets.get(sheet['id'])
+                    others = [rel for rel, _drawn in core.character_pictures(refs, name) if rel != redrawn]
+                    if others:
+                        have[sheet['parent']] = source if source in others else others[0]
             # the parents to draw from: the plan's, or the one you chose with Regenerate sheet from…
             parents = core.sheet_parents(refs, name)
             if from_labels:
@@ -1041,7 +1054,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         pending_ids = {sheet['id'] for sheet in pending}
         outcome = {'drew': False, 'failed': False}
         folder = core.interactive_dir(output_dir)
-        first_id = sheets[0]['id']
+        # the id of a drawn picture without a sheet entry
+        first_id = '' if sheets[0]['id'].startswith(core.EXTRA_SHEET) else sheets[0]['id']
 
         def parent_of(sheet):
             """The sheet ``sheet`` is drawn from: the chosen one when it is on hand (or drawn now), else the plan's."""
@@ -1145,11 +1159,12 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     for sheet in ready:
                         draw(sheet)
             if regenerate and first_id in files:
-                # a redraw: the drawn pictures of sheets the profile no longer plans go (kept for undo)
+                # a redraw: the drawn pictures of sheets the profile no longer plans and the sheets made with Create
+                # reference sheet go (kept for undo)
                 with lock:
                     _user, drawn = core.character_images(refs, name)
                     kept = set(files.values())
-                    stale = [rel for rel in drawn if rel not in kept]
+                    stale = [rel for rel in drawn if rel not in kept] + core.created_sheets(refs, name)
                     for rel in stale:
                         core.retire_picture(output_dir, refs, rel, name)
                     if stale:
@@ -2337,6 +2352,8 @@ class FixResult:
     stopped: bool = False
     recompiled: bool = False
     error: str = ''
+    paths: List[str] = field(default_factory=list)   # Expand Art style reference: every picture it drew
+    wanted: int = 1                                   # ... of this many
 
     @property
     def ok(self):
@@ -2678,17 +2695,21 @@ class RedrawResult:
 EXPANDED_STYLE_RATIO = '16:9'
 
 
-def expand_style_reference(config, output_dir, *, stop_event=None, log=None, client_factory=None, batch=None):
-    """**Expand Art style reference**: one request draws a new picture (``expand_style_reference`` text) in the style
-    of the selected art style picture (its crop included), kept as ``references/art_style_expanded_<n>`` of the book.
-    Nothing is replaced and ``config`` is not changed: the app calls :func:`core.set_expanded_style_reference` with
-    the result's ``path``. Returns a :class:`FixResult`; never raises for a failed request."""
+def expand_style_reference(config, output_dir, *, count=1, on_path=None, stop_event=None, log=None,
+                           client_factory=None, batch=None):
+    """**Expand Art style reference**: ``count`` requests (at once like :func:`redraw_images`) each draw a new picture
+    (``expand_style_reference`` text) in the style of the selected art style picture (its crop included), kept as
+    ``references/art_style_expanded_<n>`` of the book. Nothing is replaced and ``config`` is not changed: the app calls
+    :func:`core.set_expanded_style_reference` with each path, from ``on_path(path)`` (one call at a time) or the
+    result's ``paths``. A failed picture does not end the others. Returns a :class:`FixResult`; never raises for a
+    failed request."""
     settings = core.settings_from_config(config)
     return _draw_style_picture(
         config, settings, output_dir, core.style_reference_file(settings, output_dir), 'expand_style_reference',
         'art_style_expanded', "the selected art style reference has no picture",
         f"✨ Interactive Images: expanding the art style reference {core.style_reference_label(settings.style_reference)}",
-        "expanded art style reference", core.EXPAND_STYLE_TITLE, stop_event, log, client_factory, batch)
+        "expanded art style reference", core.EXPAND_STYLE_TITLE, stop_event, log, client_factory, batch,
+        core.expand_style_count(count), on_path)
 
 
 def create_reference_sheet(config, output_dir, picture_path, *, stop_event=None, log=None, client_factory=None,
@@ -2709,7 +2730,7 @@ def create_reference_sheet(config, output_dir, picture_path, *, stop_event=None,
 def create_picture_sheets(config, output_dir, name, pictures, *, stop_event=None, log=None, on_progress=None,
                           client_factory=None, batch=None):
     """**Create reference sheet** on pictures of the character ``name`` (a card picture's menu, the viewer, and after
-    Replace art): each picture is sent with the ``create_reference_sheet`` text and nothing else, and its sheet takes
+    Replace art): each picture is sent with the ``create_character_sheet`` text (the name in it), and its sheet takes
     the picture's place (:func:`core.place_picture_sheets`: one art version for the whole job, never redrawn
     automatically). ``pictures``: relative paths, or ``(relative path, crop box or None)`` pairs; a crop is for this
     request only (:func:`core.cropped_style_reference`). A failed or stopped picture stays as it was; the sheets
@@ -2721,7 +2742,8 @@ def create_picture_sheets(config, output_dir, name, pictures, *, stop_event=None
     result = ReferenceBuildResult()
     settings = core.settings_from_config(config)
     crops = dict((item, None) if isinstance(item, str) else (item[0], item[1]) for item in pictures or ())
-    prompt = core.placeholder_text(settings, 'create_reference_sheet').strip()
+    prompt = core.fill_placeholders(core.placeholder_text(settings, 'create_character_sheet'),
+                                    {'character_name': name}).strip()
     choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
     if not crops:
         return result
@@ -2731,7 +2753,7 @@ def create_picture_sheets(config, output_dir, name, pictures, *, stop_event=None
         result.errors.append('no image model')
         log(f"❌ Interactive Images: {result.no_image_model}")
     elif not prompt:
-        result.errors.append("the create_reference_sheet placeholder text is empty")
+        result.errors.append("the create_character_sheet placeholder text is empty")
         log(f"❌ Interactive Images: {result.errors[0]}")
     if result.errors:
         result.failed = len(crops)
@@ -2823,13 +2845,16 @@ def _request_from_picture(config, clients, dispatcher, prompt, source, stop_even
 
 
 def _draw_style_picture(config, settings, output_dir, source, placeholder, stem, no_source, starting, what, action,
-                        stop_event, log, client_factory, batch):
-    """One request with the text ``placeholder`` and the picture ``source`` (None: the error ``no_source``), its
-    picture kept as ``references/<stem>_<n>`` of the book. ``starting`` / ``what`` / ``action``: the log's words."""
+                        stop_event, log, client_factory, batch, count=1, on_path=None):
+    """``count`` requests with the text ``placeholder`` and the picture ``source`` (None: the error ``no_source``),
+    their pictures kept as ``references/<stem>_<n>`` of the book. ``starting`` / ``what`` / ``action``: the log's
+    words."""
+    from concurrent.futures import ThreadPoolExecutor
+
     log = log or print
     stop_event = stop_event or threading.Event()
     client_factory = client_factory or _default_client_factory
-    result = FixResult(ratio=EXPANDED_STYLE_RATIO)
+    result = FixResult(ratio=EXPANDED_STYLE_RATIO, wanted=count)
     prompt = core.placeholder_text(settings, placeholder).strip()
     choice = resolve_image_model(config, settings, settings.text_model or str(config.get('model') or ''))
     if not source:
@@ -2844,34 +2869,51 @@ def _draw_style_picture(config, settings, output_dir, source, placeholder, stem,
         return result
     result.model, result.references = choice.model, 1
     configure_image_key_pool(config, log)
-    batch, env_batch = split_batch(batch, settings.image_workers)
+    workers = settings.image_workers
+    if count > 1:
+        workers = min(count, workers or (batch.workers if batch is not None and batch.parallel else REDRAW_WORKERS))
+    batch, env_batch = split_batch(batch, workers)
     clients = _Clients(client_factory, {'image': choice.model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
-    log(starting)
-    try:
-        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+    dispatcher = _Dispatcher(batch, stop_event, workers, env_batch)
+    log(starting + (f" ({count} pictures)" if count > 1 else ''))
+    folder = os.path.join(core.interactive_dir(output_dir), 'references')
+    lock, errors = threading.Lock(), []
+
+    def draw(_index):
+        try:
+            _check_stop(stop_event)
             data, ext = _request_from_picture(config, clients, dispatcher, prompt, source, stop_event)
-        folder = os.path.join(core.interactive_dir(output_dir), 'references')
-        os.makedirs(folder, exist_ok=True)
-        ext = '.' + str(ext).lstrip('.')
-        used = {os.path.splitext(name)[0].lower() for name in os.listdir(folder)}
-        number = next(n for n in range(1, len(used) + 2) if f'{stem}_{n}' not in used)
-        result.path = os.path.abspath(os.path.join(folder, f'{stem}_{number}{ext}'))
-        temp = result.path + '.part'
-        with open(temp, 'wb') as handle:
-            handle.write(data)
-        os.replace(temp, result.path)
-        result.file = os.path.basename(result.path)
-        log(f"✅ Interactive Images: {what} saved as {result.path}")
-    except _Stop:
-        result.stopped = True
-        log(f"⏹ Interactive Images: {action} was stopped")
-    except Exception as exc:
-        if stop_event.is_set():   # a request Stop cancelled is the stop, not a failure
+            with lock:   # the next free number, and one picture at a time to the app
+                os.makedirs(folder, exist_ok=True)
+                used = {os.path.splitext(name)[0].lower() for name in os.listdir(folder)}
+                number = next(n for n in range(1, len(used) + 2) if f'{stem}_{n}' not in used)
+                path = os.path.abspath(os.path.join(folder, f"{stem}_{number}.{str(ext).lstrip('.')}"))
+                with open(path + '.part', 'wb') as handle:
+                    handle.write(data)
+                os.replace(path + '.part', path)
+                result.path, result.file = path, os.path.basename(path)
+                result.paths.append(path)
+                log(f"✅ Interactive Images: {what} saved as {path}")
+                if on_path is not None:
+                    on_path(path)
+        except _Stop:
             result.stopped = True
+        except Exception as exc:
+            if stop_event.is_set():   # a request Stop cancelled is the stop, not a failure
+                result.stopped = True
+            else:
+                errors.append(str(exc))
+                log(f"❌ Interactive Images: {action} failed: {exc}")
+
+    with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+        if count == 1:
+            draw(0)
         else:
-            result.path, result.error = '', str(exc)
-            log(f"❌ Interactive Images: {action} failed: {exc}")
+            with ThreadPoolExecutor(max(1, min(workers, count)), thread_name_prefix='interactive-images-style') as pool:
+                list(pool.map(draw, range(count)))
+    if result.stopped:
+        log(f"⏹ Interactive Images: {action} was stopped")
+    result.error = errors[0] if errors else ''
     return result
 
 

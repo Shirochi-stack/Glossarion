@@ -481,6 +481,58 @@ def test_mobile_pending_mark_and_special_keyword(epub_fixture, tmp_path):
     assert book.owner.config["special_file_keywords"] == "notice"
 
 
+def test_open_in_epub_reader_shows_the_raw_page_without_a_translated_file(epub_fixture, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMenu
+
+    import epub_library
+
+    base, source_name, config = epub_fixture
+    work = pl.copy_workspace(base, tmp_path / "reader")
+    host = pl.make_host(pl.current_rg(), dict(config, output_directory=str(work / "out")))
+    data = pl.open_progress_manager(host, work / source_name)
+    opened, messages = [], []
+
+    class Signal:
+        def connect(self, slot):
+            pass
+
+    class Reader:
+        finished = destroyed = Signal()
+
+        def __init__(self, path, **kwargs):
+            opened.append((os.path.basename(path), kwargs))
+
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    class Menu(QMenu):
+        def exec(self, *args, **kwargs):
+            return next((a for a in self.actions() if a.text() == "📖 Open in EPUB reader"), None)
+
+    monkeypatch.setattr(epub_library, "EpubReaderDialog", Reader)
+    monkeypatch.setattr(pl.current_rg(), "QMenu", Menu)
+    monkeypatch.setattr(host, "_show_message", lambda *args, **kwargs: messages.append(args), raising=False)
+    listbox = data["listbox"]
+    row, info = next((i, d) for i, d in enumerate(data["chapter_display_info"])
+                     if d.get("status") == "completed" and str(d.get("output_file")).endswith(".html"))
+
+    def open_row():
+        item = listbox.item(row)
+        listbox.setCurrentItem(item)
+        listbox.customContextMenuRequested.emit(listbox.visualItemRect(item).center())
+        return opened.pop()[1]
+
+    member = info["output_file"].replace("response_", "").split(".")[0].lower()
+    shown = open_row()
+    initial = shown["initial_chapter_filename"].lower()
+    assert member in initial and not shown["initial_show_raw"] and initial in shown["translated_overlay"]
+    os.remove(os.path.join(data["output_dir"], info["output_file"]))
+    shown = open_row()
+    assert shown["initial_chapter_filename"].lower() == initial and shown["initial_show_raw"] is True
+    assert initial not in shown["translated_overlay"] and "(Raw)" in shown["window_title"]
+    assert messages == []
+
+
 def test_row_actions_mirror_the_context_menu(epub_fixture, tmp_path):
     """Menu entries of the real dialog vs ``row_actions`` for every visible row."""
     from PySide6.QtWidgets import QMenu

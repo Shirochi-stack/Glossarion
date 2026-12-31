@@ -100,7 +100,7 @@ def test_the_gallery_ticks_adds_crops_and_removes(tmp_path):
             cards[second].tick.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value=True)))
             cards[first].tick.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value=False)))
             assert [row["on"] for row in store[core.STYLE_REFERENCE_EXPANDED_KEY]] == [False, True, True]
-            assert store[core.STYLE_REFERENCE_EXPANDED_PATH_KEY] == second
+            assert store[core.STYLE_REFERENCE_EXPANDED_PATH_KEY] == str(tmp_path / "gone.png")   # the newest ticked
             gallery.none_button.on_click(None)
             assert not any(row["on"] for row in core.expanded_references(store))
             await gallery.load()
@@ -201,7 +201,8 @@ def test_create_reference_sheet_asks_runs_and_joins_the_gallery_unticked(tmp_pat
     calls = []
     monkeypatch.setattr(runner, "create_reference_sheet",
                         lambda config, folder, picture, **k: calls.append(picture) or runner.FixResult(path=drawn))
-    monkeypatch.setattr(runner, "expand_style_reference", lambda *a, **k: runner.FixResult(path=expanded))
+    monkeypatch.setattr(runner, "expand_style_reference",
+                        lambda *a, **k: k["on_path"](expanded) or runner.FixResult(path=expanded, paths=[expanded]))
 
     class Store:
         def __init__(self, values):

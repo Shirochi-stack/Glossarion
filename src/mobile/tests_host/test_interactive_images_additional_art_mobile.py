@@ -118,9 +118,8 @@ def test_the_button_follows_the_reference_sheets_setting(tmp_path):
             assert mira.more_art_button.tooltip == ("Draw the 1 more reference sheet this profile plans (outfits and "
                                                     "accessories), from the first sheet.")
             assert screen.filter_tiles["interactive_images_reference_sheets"].apply(1)
-            assert mira.more_art_button.disabled and mira.more_art_button.visible
-            assert mira.more_art_button.tooltip == ("Every reference sheet this profile plans is drawn. Raise Reference "
-                                                    "sheets per character for more.")
+            assert mira.more_art_button.visible and not mira.more_art_button.disabled   # one more sheet is always possible
+            assert mira.more_art_button.tooltip == core.additional_art_tooltip(0)
         finally:
             screen.dispose()
 
@@ -138,10 +137,8 @@ def test_a_prose_profile_plans_one_sheet_and_no_profile_says_so(tmp_path):
         try:
             await screen.load_references()
             button = screen.cards["Mira"].more_art_button
-            assert button.visible and button.disabled
-            assert button.tooltip.startswith("Every reference sheet this profile plans is drawn.")
-            # a click on a disabled button submits nothing
-            assert await screen.card_generate("Mira", "additional_art") is None
+            assert button.visible and not button.disabled
+            assert button.tooltip == core.additional_art_tooltip(0)
         finally:
             screen.dispose()
         screen, _ctx, _store, _jobs = _chars()._screen(other, folder2)
@@ -149,8 +146,8 @@ def test_a_prose_profile_plans_one_sheet_and_no_profile_says_so(tmp_path):
             await screen.load_references()
             button = screen.cards["Mira"].more_art_button
             assert core.profile_text(screen.refs, "Mira") == ""
-            assert button.visible and button.disabled
-            assert button.tooltip == "Generate a profile first: the sheets come from its outfits and accessories."
+            assert button.visible and not button.disabled
+            assert button.tooltip == core.additional_art_tooltip(0)
         finally:
             screen.dispose()
 

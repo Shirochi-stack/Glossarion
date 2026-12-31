@@ -998,7 +998,7 @@ impl References {
             }
             if !added.is_empty() {
                 let (_user, drawn) = r.character_images(&key);
-                for rel in drawn {
+                for rel in drawn.into_iter().chain(r.created_sheets(&key)) {
                     r.retire_picture(output_dir, &rel, Some(&key));
                 }
             }

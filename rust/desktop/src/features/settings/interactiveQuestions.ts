@@ -1,12 +1,15 @@
 /** The questions before Interactive Images' paid work (the texts of interactive_images_core.py, the same in every GUI). */
 export const EXPAND_STYLE_LABEL = "✨ Expand Art style reference";
 export const EXPAND_STYLE_TIP =
-  "Draw one picture with over 8 new characters in the art style of the selected picture and add it to your expanded references";
+  "Draw new pictures, each with over 8 new characters, in the art style of the selected picture and add them to your expanded references";
 export const EXPAND_STYLE_TITLE = "Expand Art style reference";
 export const EXPAND_STYLE_QUESTION =
-  "Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-  + "This sends 1 image request to your image model. The new picture is added to your expanded references, which take turns as the art style.";
-export const EXPAND_STYLE_WORKING = "✨ Drawing the expanded art style reference…";
+  "Draw new pictures, each with over 8 new characters, in the art style of the selected reference?\n\n"
+  + "Each picture is 1 image request to your image model. The new pictures are added to your expanded references, which take turns as the art style.";
+/** The question's number field: how many pictures (each its own request). */
+export const EXPAND_STYLE_COUNT = { label: "Pictures to draw:", max: 20 };
+export const expandStyleWorking = (count: number): string =>
+  count > 1 ? `✨ Drawing ${count} expanded art style references…` : "✨ Drawing the expanded art style reference…";
 
 export const CREATE_SHEET_LABEL = "📋 Create Reference sheet";
 export const CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references";

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -7,7 +8,7 @@ import { Segmented, SelectDropdown, Toggle } from "../../components/controls";
 import type { EpubPreviewData } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { ContextMenu } from "../glossary/RelationsDialogs";
-import { AUTO_REDACTION_ENABLED_KEY, AUTO_REDACTION_WORDS_KEY, addLines, addedMessage, blockLines } from "../settings/AutoRedaction";
+import { AUTO_REDACTION_ENABLED_KEY, AUTO_REDACTION_WORDS_KEY, AutoRedactionModal, addLines, addedMessage, blockLines, markStyle, readingRanges, redactedParts, redactionPattern } from "../settings/AutoRedaction";
 import { ReadAloudBar } from "./ReadAloudBar";
 import { useWorkspace } from "../../state/workspace";
 import { READER_LAYOUTS, READER_THEMES, ptToPx, readerPrefs, type ReaderLayout } from "./readerPrefs";
@@ -44,12 +45,13 @@ function savePref(key: string, value: unknown) {
 }
 
 export function EpubStudioWorkspace() {
-  const { api, books, activeBookPath, epubBookPath, runJob, setWorkspace } = useWorkspace(
+  const { api, books, activeBookPath, epubBookPath, epubChapterKey, runJob, setWorkspace } = useWorkspace(
     useShallow((s) => ({
       api: s.api,
       books: s.books,
       activeBookPath: s.activeBookPath,
       epubBookPath: s.epubBookPath,
+      epubChapterKey: s.epubChapterKey,
       runJob: s.runJob,
       setWorkspace: s.setWorkspace,
     })),
@@ -114,6 +116,16 @@ export function EpubStudioWorkspace() {
     setScrollPct(0);
     // the chapter titles come from the book's own TOC when epub_reader_native_toc is on
   }, [api, safeChapterIdx, activeFolder, sourceMode, config.epub_reader_native_toc]);
+
+  // The Progress Manager's "Open in EPUB Studio": the chapter it named, once this book's chapters are known.
+  useEffect(() => {
+    if (!epubChapterKey || !data || (activeFolder && data.folder !== activeFolder)) return;
+    const at = data.chapters.findIndex((c) => c.key === epubChapterKey);
+    useWorkspace.setState({ epubChapterKey: "" });
+    if (at >= 0) setChapterIdx(at);
+    setMode("reader");
+    setSourceMode("translated"); // the original page is shown when the chapter has no translated file
+  }, [data, epubChapterKey, activeFolder]);
 
   const totalChapters = data?.chapters.length ?? 0;
 
@@ -210,7 +222,7 @@ export function EpubStudioWorkspace() {
   const cleanBlocks = useMemo(() => {
     if (!data?.html) return [];
     const doc = new DOMParser().parseFromString(data.html, "text/html");
-    const blocks: Array<{ kind: "heading" | "para" | "img"; text?: string; src?: string; lines?: { text: string; end: number }[] }> = [];
+    const blocks: Array<{ kind: "heading" | "para" | "img"; text?: string; src?: string; readings?: [number, number][]; lines?: { text: string; end: number }[] }> = [];
     for (const el of Array.from(doc.querySelectorAll("p, h1, h2, h3, img, image"))) {
       const tag = el.tagName.toLowerCase();
       if (tag === "img" || tag === "image") {
@@ -226,7 +238,8 @@ export function EpubStudioWorkspace() {
         const text = whole.trim();
         const skipped = whole.length - whole.trimStart().length;
         const lines = blockLines(el).map((line) => ({ ...line, end: line.end - skipped }));
-        if (text) blocks.push({ kind: tag.startsWith("h") ? "heading" : "para", text, lines });
+        const readings = readingRanges(el).map(([start, end]): [number, number] => [start - skipped, end - skipped]);
+        if (text) blocks.push({ kind: tag.startsWith("h") ? "heading" : "para", text, lines, readings });
       }
     }
     return blocks;
@@ -234,11 +247,28 @@ export function EpubStudioWorkspace() {
 
   const currentChapter = data?.chapters[safeChapterIdx];
 
-  // Right click on a line: "Add to auto redaction" (PySide6's reader). The AI is sent the raw text, so the
-  // translated view of a book only names where to do it.
+  // What Auto Redaction hides from the AI is marked on the page, in the inverse of its colour.
+  const hiddenWords = useMemo(
+    () => redactionPattern(config),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [config[AUTO_REDACTION_WORDS_KEY], config[AUTO_REDACTION_ENABLED_KEY]],
+  );
+  const pageText = (block: { text?: string; readings?: [number, number][] }) =>
+    redactedParts(block.text ?? "", hiddenWords, block.readings).map((part, i) =>
+      part.hidden ? <span key={i} data-redacted style={markStyle(readerTheme.bg)}>{part.text}</span> : part.text,
+    );
+
+  /** The drop cap does not take the mark of the span it starts, so it gets the same colours here. */
+  const dropCapMark = (block: { text?: string; readings?: [number, number][] }) => {
+    if (!redactedParts(block.text ?? "", hiddenWords, block.readings)[0]?.hidden) return undefined;
+    const { backgroundColor, color } = markStyle(readerTheme.bg);
+    return { "--cap-bg": backgroundColor, "--cap-fg": color } as React.CSSProperties;
+  };
+
+  // Right click on a line: "Add to auto redaction" (PySide6's reader), in the original and the translated view.
+  const [redactionList, setRedactionList] = useState(false);
   const [lineMenu, setLineMenu] = useState<{ at: { x: number; y: number }; lines: string[] } | null>(null);
   const [redactNote, setRedactNote] = useState("");
-  const rawView = !data?.has_translation || data.source_mode === "original";
   const onLineMenu = (e: React.MouseEvent) => {
     const el = (e.target as HTMLElement).closest<HTMLElement>("[id^='read-block-']");
     if (!el) return;
@@ -252,7 +282,15 @@ export function EpubStudioWorkspace() {
     if (selected.length > 1 && selected.includes(el)) {
       lines = selected.flatMap(linesOf).map((line) => line.text);
     } else if (lines.length > 1) {
-      const offset = document.caretRangeFromPoint?.(e.clientX, e.clientY)?.startOffset ?? 0;
+      // the place in the whole paragraph: a marked word is an element of its own
+      const caret = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+      let offset = 0;
+      if (caret && el.contains(caret.startContainer)) {
+        const before = document.createRange();
+        before.setStart(el, 0);
+        before.setEnd(caret.startContainer, caret.startOffset);
+        offset = before.toString().length;
+      }
       const hit = linesOf(el).find((line) => offset <= line.end) ?? linesOf(el)[0];
       lines = [hit.text];
     }
@@ -526,7 +564,7 @@ export function EpubStudioWorkspace() {
                     {cleanBlocks.map((b, idx) =>
                       b.kind === "heading" ? (
                         <h2 key={idx} id={`read-block-${idx}`} style={{ color: readerTheme.heading }} className={`mb-7 text-center text-[1.4em] font-semibold tracking-tight ${readingCls(idx)}`}>
-                          {b.text}
+                          {pageText(b)}
                         </h2>
                       ) : b.kind === "img" && b.src ? (
                         <figure key={idx} className="my-6 flex justify-center" style={paginated ? { breakInside: "avoid" } : undefined}>
@@ -545,11 +583,12 @@ export function EpubStudioWorkspace() {
                           id={`read-block-${idx}`}
                           className={`mb-5 ${readingCls(idx)} ${
                             dropCaps && idx === 1
-                              ? "first-letter:float-left first-letter:mr-2.5 first-letter:text-[2.8em] first-letter:font-bold first-letter:leading-none"
+                              ? "first-letter:float-left first-letter:mr-2.5 first-letter:text-[2.8em] first-letter:font-bold first-letter:leading-none first-letter:[background-color:var(--cap-bg,transparent)] first-letter:[color:var(--cap-fg,inherit)]"
                               : ""
                           }`}
+                          style={dropCaps && idx === 1 ? dropCapMark(b) : undefined}
                         >
-                          {b.text}
+                          {pageText(b)}
                         </p>
                       ),
                     )}
@@ -792,14 +831,14 @@ export function EpubStudioWorkspace() {
         {data?.folder || "Select a book in Library to preview compiled chapters"} · {totalChapters} chapters
       </footer>
 
+      {redactionList && createPortal(<AutoRedactionModal onClose={() => setRedactionList(false)} />, document.body)}
       {lineMenu && (
         <ContextMenu
           at={lineMenu.at}
           onClose={() => setLineMenu(null)}
           items={[
-            rawView
-              ? { text: "🖍️ Add to auto redaction", run: () => redactLines(lineMenu.lines) }
-              : { text: "🖍️ Add to auto redaction (switch to Original)", run: () => setSourceMode("original") },
+            { text: "🖍️ Add to auto redaction", run: () => redactLines(lineMenu.lines) },
+            { text: "📋 Open auto redaction menu", run: () => setRedactionList(true) },
           ]}
         />
       )}

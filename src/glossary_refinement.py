@@ -46,9 +46,9 @@ SURNAME_TRACKING_PLACEHOLDER = "{surname_tracking_instruction}"
 #: column's name); with the tracker off its line is removed. Owner 2026-12-17: entries that are the same character
 #: (nicknames, titles) get a note in the relations column that links them, based on the description column.
 _RELATIONS_LINKING_INSTRUCTION_TEXT = (
-    "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the "
-    "`{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they "
-    "are linked."
+    "Entries that the descriptions show are the same character (nicknames, titles, aliases, codenames, "
+    "identical clones) get a note in the `{field}` column naming the main entry, written as "
+    "`main raw_name: Nickname` (or Title, Alias, Codename, Clone), so they are linked."
 )
 RELATIONS_LINKING_PLACEHOLDER = "{relations_linking_instruction}"
 
@@ -1204,10 +1204,13 @@ def _record_refinement_relations(entries: List[Dict], field: str, output_path: s
                 tracker = relations_tracking.load_tracker(tracker_path)
                 stats = relations_tracking.record_refinement_links(tracker, rows, field=field,
                                                                    glossary_path=output_path)
-                if stats.get("pairs"):
+                if stats.get("pairs") or stats.get("same_character"):
                     relations_tracking.write_tracker(tracker_path, tracker)
             if stats.get("new"):
                 log(f"🔗 Relations tracker: glossary refinement linked {stats['new']} new pair(s).")
+            elif stats.get("same_character"):
+                log(f"🔗 Relations tracker: glossary refinement linked {stats['same_character']} more name(s) as the "
+                    f"same character.")
         except Exception as exc:
             log(f"⚠️ Could not record the relations glossary refinement returned: {exc}")
     for entry in rows:  # the column is never saved in the glossary file

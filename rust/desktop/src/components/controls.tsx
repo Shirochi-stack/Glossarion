@@ -659,12 +659,25 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", c
 }
 
 /** A question before paid requests: Yes / No in the middle, No unless you pick Yes. */
-export interface Question { title: string; message: string; onYes: () => void }
+/** `count`: a number field (1 to `max`) under the text; its number goes to `onYes`. */
+export interface Question { title: string; message: string; count?: { label: string; max: number }; onYes: (count: number) => void }
 
 export function QuestionModal({ question, onClose }: { question: Question | null; onClose: () => void }) {
+  const [text, setText] = useState("1");
+  useEffect(() => setText("1"), [question]);
+  const field = question?.count;
+  const count = Math.min(field?.max ?? 1, Math.max(1, Math.floor(Number(text)) || 1));
   return (
     <ConfirmModal open={!!question} title={question?.title ?? ""} message={question?.message ?? ""} centered defaultCancel
-      confirmLabel="Yes" cancelLabel="No" onCancel={onClose} onConfirm={() => { onClose(); question?.onYes(); }} />
+      confirmLabel="Yes" cancelLabel="No" onCancel={onClose} onConfirm={() => { onClose(); question?.onYes(count); }}>
+      {field && (
+        <label className="mt-3 flex items-center justify-center gap-2 text-[12.5px] text-fg">
+          {field.label}
+          <input type="number" min={1} max={field.max} value={text} className={`${fieldBase} h-8 w-20 px-2 text-center`}
+            onChange={(e) => setText(e.target.value)} onBlur={() => setText(String(count))} />
+        </label>
+      )}
+    </ConfirmModal>
   );
 }
 

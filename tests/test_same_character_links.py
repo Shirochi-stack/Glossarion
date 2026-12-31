@@ -158,7 +158,8 @@ def test_build_graph_marks_and_always_draws_same_character_edges():
 # ---- refinement -------------------------------------------------------------------------------------------------
 
 def test_refinement_alias_labels_set_the_flag():
-    assert rt.SAME_CHARACTER_LABELS == ("Nickname", "Title", "Alias", "Designation", "Other name", "Same character")
+    assert rt.SAME_CHARACTER_LABELS == ("Nickname", "Title", "Alias", "Designation", "Other name", "Same character",
+                                       "Codename", "Clone")
     assert all(rt.is_same_character_label(label.upper()) for label in rt.SAME_CHARACTER_LABELS)
     assert not rt.is_same_character_label("Older Sister")
     tracker = _book_tracker()
@@ -175,6 +176,73 @@ def test_refinement_alias_labels_set_the_flag():
     again = rt.record_refinement_links(tracker, [{"raw_name": BARI, "relations": f"{MAIN}: Nickname"}],
                                        field="relations")
     assert again["same_character"] == 0 and _flag(tracker, MAIN, BARI) is None
+
+
+def test_refinement_links_a_pair_the_chapters_recorded_under_another_label():
+    """Owner 2026-12-31: "Director Geum" stayed a second entry beside "Dr. Geum" ("Alternate Self")."""
+    tracker = _book_tracker()
+    rt.add_relation(tracker, MAIN, "금 이사관", "Alternate Self", chapter=3)
+    row = {"raw_name": "금 이사관", "translated_name": "Director Geum", "relations": f"{MAIN}: Codename"}
+    assert rt.record_refinement_links(tracker, [dict(row)], field="relations")["same_character"] == 1
+    assert _flag(tracker, MAIN, "금 이사관") is True
+    labels = [o["label"] for o in tracker["entries"][rt.tracker_key(MAIN)]["relations"][rt.tracker_key("금 이사관")][
+        "occurrences"]]
+    assert labels == ["Alternate Self"]                       # what the chapters recorded stays
+    # an ordinary label links nothing; an unlink by hand is remembered, whichever way round the row says it
+    rt.set_same_character(tracker, MAIN, "금 이사관", on=False)
+    assert rt.same_character_groups(tracker) == {}
+    for again in (row, {"raw_name": MAIN, "relations": "금 이사관: Clone"}, dict(row, relations=f"{MAIN}: Rival")):
+        rt.record_refinement_links(tracker, [dict(again)], field="relations")
+        assert rt.same_character_groups(tracker) == {}
+    # linking by hand again works, once
+    assert rt.set_same_character(tracker, MAIN, "금 이사관")["changed"]
+    assert not rt.set_same_character(tracker, MAIN, "금 이사관")["changed"]
+
+
+def _shared_tracker(tmp_path, name="[1] 책"):
+    """A book folder with a glossary.csv copy, and its own glossary with the tracker in Glossary/<book>/."""
+    copy = tmp_path / name / "glossary.csv"
+    own = tmp_path / "Glossary" / name / f"{name}_glossary.csv"
+    text = "type,raw_name,translated_name,gender,description\n" + "".join(
+        f"{e['type']},{e['raw_name']},{e['translated_name']},{e.get('gender', '')},{e.get('description', '')}\n"
+        for e in ENTRIES)
+    for path in (copy, own):
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+    rt.edit_tracker(rt.tracker_path_for_glossary(str(own)), lambda t: t.update(_linked_tracker()))
+    return str(copy), str(own)
+
+
+def test_the_output_copy_uses_the_tracker_of_the_books_own_glossary(tmp_path):
+    """Owner 2026-12-31: with No glossary the diagram opened the output folder's copy and was empty."""
+    import interactive_images_core as core
+    copy, own = _shared_tracker(tmp_path)
+    assert rt.tracked_glossary_path(copy) == own and rt.tracked_glossary_path(own) == own
+    merged = core.load_glossary_entries(os.path.dirname(copy), copy, config={rt.CONFIG_ENABLE: True})
+    assert [e["translated_name"] for e in merged] == ["Dr. Geum", "Researcher Park"]
+    # a tracker beside the copy wins; another book's is never taken
+    other = tmp_path / "[2] 책" / "glossary.csv"
+    other.parent.mkdir()
+    other.write_text("type,raw_name\n", encoding="utf-8")
+    assert rt.tracked_glossary_path(str(other)) == str(other)
+    rt.edit_tracker(rt.tracker_path_for_glossary(copy), lambda t: t.update(_linked_tracker()))
+    assert rt.tracked_glossary_path(copy) == copy
+    assert rt.tracked_glossary_path("") == ""
+
+
+def test_pick_list_keeps_the_other_names_under_the_main_one():
+    import interactive_images_core as core
+    merged = core.merge_same_character_entries(ENTRIES, _linked_tracker())
+    assert core.pick_pool_names(merged) == ["Dr. Geum", "Researcher Park"]
+    assert core.pick_links(merged) == {
+        "Dr. Geum": [("Geum Ba-ri", "character"), ("Paranormal Phenomenon H-1124", "term")]}
+    assert core.pick_links(ENTRIES) == {}
+    # an earlier pick or card of another name belongs to the main one
+    settings = core.settings_from_config({})
+    refs = {"picked": ["Geum Ba-ri"], "characters": {"Geum Ba-ri": ["references/a.png"]}}
+    assert core.selected_reference_characters(merged, settings, refs) == ["Dr. Geum"]
+    assert ("Geum Ba-ri", "(same character as Dr. Geum)") in core.reference_card_rows(merged, settings, refs,
+                                                                                    ["Dr. Geum"])
 
 
 # ---- Interactive Images -----------------------------------------------------------------------------------------

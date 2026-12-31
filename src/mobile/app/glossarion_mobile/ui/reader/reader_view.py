@@ -276,6 +276,7 @@ class ReaderDeps:
     ask_in_chat: Optional[Callable[[str], Any]] = None
     # add_to_glossary(term, book=row): the Glossary Manager's new-entry sheet on the book's glossary (U6)
     add_to_glossary: Optional[Callable[..., Any]] = None
+    open_auto_redaction: Optional[Callable[[], Any]] = None  # the Auto Redaction page over the Reader
     # book_details(bid, {"book": row} | {"path": file}) -> (Book page route id, "") | (None, reason), sync or
     # async (ReaderFeature.book_details); open_book_details(page id) shows that Book page over the Reader
     book_details: Optional[Callable[..., Any]] = None
@@ -410,6 +411,7 @@ class ReaderScreen(Screen):
         self._pending_style: dict = {}
         self._pending_scope = SCOPE_ALL
         self._unsubs: list = []
+        self._redaction_unsub: Optional[Callable[[], None]] = None
         self._wakelock: Any = None
         self._screen_brightness: Any = None  # ft.ScreenBrightness (Android / iOS), made when the panel first needs it
         self._brightness_set = False  # this Reader changed the app's brightness: give it back when it closes
@@ -603,6 +605,7 @@ class ReaderScreen(Screen):
             on_highlight=lambda text, colour: self.highlight_selection(colour),
             on_note=lambda text, colour: self.highlight_selection(colour, note=True),
             on_redact=self._add_to_redaction,
+            on_redact_list=self._open_redaction_list if self.deps.open_auto_redaction is not None else None,
             on_hide=lambda: self.fallback.mark_selected(None),
         )
         self.toc = ChaptersDrawer(on_open=self._on_toc_row, on_native_toc=self._on_native_toc,
@@ -752,6 +755,12 @@ class ReaderScreen(Screen):
             self._spawn(self.open())
         if self._motion_unsub is None:
             self._motion_unsub = motion.subscribe(lambda _reduced: self._apply_turn())
+        if self._redaction_unsub is None and callable(getattr(self.deps.config, "observe_keys", None)):
+            from auto_redaction import ENABLED_KEY, WORDS_KEY
+
+            # the list was changed on its page (or in Settings): the marks follow
+            self._redaction_unsub = self.deps.config.observe_keys(
+                (WORDS_KEY, ENABLED_KEY), lambda key, value: self._post(self._mark_redacted, True))
         signal = self.deps.width_signal
         if signal is not None and not self._unsubs:
             try:
@@ -800,6 +809,9 @@ class ReaderScreen(Screen):
         motion_unsub, self._motion_unsub = self._motion_unsub, None
         if motion_unsub is not None:
             motion_unsub()
+        redaction_unsub, self._redaction_unsub = self._redaction_unsub, None
+        if redaction_unsub is not None:
+            redaction_unsub()
         for unsub in self._unsubs:
             try:
                 unsub()
@@ -1404,6 +1416,7 @@ class ReaderScreen(Screen):
                 self.page_slot.content = self.fallback.control
             self.fallback_chapter = index
             self.fallback.set_size(*self._page_size())
+            self._mark_redacted()
             self.fallback.render(blocks, theme=self.theme, settings=self.settings, images=images,
                                  keep_offset=not fresh, highlights=marks)
             self.fallback_generation = generation
@@ -1859,6 +1872,8 @@ class ReaderScreen(Screen):
             self._bars_touched()  # reading restarts the bars' hide wait
         if kind == "page" and event.page or kind == "scroll" and (event.fraction or 0) > 0:
             self._release_position_hold()  # the reader paged / scrolled away from the start
+        if kind == "ready":
+            self._mark_redacted()
         if kind in ("ready", "page"):
             if event.count is not None:
                 self.page_count = event.count
@@ -1940,13 +1955,22 @@ class ReaderScreen(Screen):
         platform = str(getattr(getattr(self.page, "platform", None), "value", getattr(self.page, "platform", None)) or "")
         self.selection.show(text, original_mode=original, target_language=self._target_language(),
                             rect=self._stack_rect(self._selection_rect), height=self._size()[1],
-                            width=self._stack_width(), can_redact=self._can_redact(),
+                            width=self._stack_width(),
                             above=platform.lower() in ("windows", "macos", "linux"))  # a phone's own toolbar is there
 
-    def _can_redact(self) -> bool:
-        """The AI is sent the raw text: a translated page is not what to list when the book has its raw text too."""
-        session = self.session
-        return session is None or session.flavor != rm.TRANSLATED or not session.has_alternate
+    def _mark_redacted(self, redraw: bool = False) -> None:
+        """Mark the words Auto Redaction hides from the AI on the page (``redraw``: the native page too, which
+        otherwise takes them with its next chapter)."""
+        import auto_redaction
+
+        words = auto_redaction.marked_words({key: self._config_get(key) for key in (
+            auto_redaction.WORDS_KEY, auto_redaction.ENABLED_KEY)})
+        changed, self.fallback.redacted_words = words != self.fallback.redacted_words, words
+        if self.renderer == "webview":
+            if words or changed:
+                self._spawn(self._js(bridge.js_call("redacted", words)))
+        elif redraw and changed:
+            self.fallback.redraw()
 
     def _target_language(self) -> str:
         return str(self._config_get("output_language", "English") or "English").strip() or "English"
@@ -2097,7 +2121,7 @@ class ReaderScreen(Screen):
         self.selection.min_top = self._page_insets()[1]
         self.selection.show(text, original_mode=session is not None and session.flavor == rm.ORIGINAL,
                             target_language=self._target_language(), rect=rect, height=height, width=width,
-                            can_redact=self._can_redact(), above=True, extra=extra)
+                            above=True, extra=extra)
 
     def _edit_from_menu(self, hid: str) -> None:
         self.selection.hide()
@@ -3422,7 +3446,12 @@ class ReaderScreen(Screen):
                 log.exception("saving the redaction list failed")
                 self.notify("The redaction list could not be saved")
                 return
+        self._mark_redacted(redraw=True)
         self.notify(auto_redaction.added_message(lines, added, auto_redaction.load_enabled(words)))
+
+    def _open_redaction_list(self, _text: str = "") -> None:
+        self.selection.hide()
+        self.deps.open_auto_redaction()
 
     def _ask_in_chat(self, text: str) -> None:
         ask = self.deps.ask_in_chat

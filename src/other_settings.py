@@ -436,18 +436,24 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
         return None
 
 
+#: The names of rows ticked together (Pick characters: the names of one character)
+CHECKLIST_LINKED_COLOR = '#5aa9ff'
+
+
 class ChecklistRow:
     """One entry of :func:`build_checklist_dialog`'s list, with a checkbox's few methods (the list draws only the rows
     in view: a checkbox widget for each of a glossary's 1200 names took a second to lay out)."""
 
-    __slots__ = ('dialog', 'value', 'label', 'base', 'tip', 'badge', 'checked', 'hidden')
+    __slots__ = ('dialog', 'value', 'label', 'base', 'tip', 'badge', 'checked', 'hidden', 'main', 'linked')
 
     def __init__(self, dialog, value, label, base, tip, checked):
         self.dialog, self.value, self.label, self.base, self.tip = dialog, value, label.casefold(), base, tip
         self.badge, self.checked, self.hidden = '', checked, False
+        self.main, self.linked = None, ()   # the value of the row it stands under; every row ticked with it (blue)
 
     def text(self):
-        return f"{self.base} · {self.badge}" if self.badge else self.base
+        text = f"↳ {self.base}" if self.main is not None else self.base
+        return f"{text} · {self.badge}" if self.badge else text
 
     def toolTip(self):
         return self.tip
@@ -457,6 +463,8 @@ class ChecklistRow:
 
     def setChecked(self, checked):
         self.checked = bool(checked)
+        for row in self.linked:
+            row.checked = self.checked
         self.dialog.list.viewport().update()
 
     def isHidden(self):
@@ -496,6 +504,7 @@ def _checklist_view(dialog):
 
     class Delegate(QStyledItemDelegate):
         BOX = 14
+        INDENT = 22   # a row under a main one, its checkbox included (the Progress Manager's chunk rows)
 
         def sizeHint(self, option, index):
             return QSize(120, option.fontMetrics.height() + 9)
@@ -506,10 +515,12 @@ def _checklist_view(dialog):
             rect = option.rect
             if hovered or option.state & QStyle.State_HasFocus:
                 painter.fillRect(rect, QColor('#2a2d33'))
+            if row.main is not None:
+                rect = rect.adjusted(self.INDENT, 0, 0, 0)
             paint_check_box(painter, QRect(rect.left() + 6, rect.center().y() - self.BOX // 2, self.BOX, self.BOX),
                             row.checked, hovered)
             text = rect.adjusted(6 + self.BOX + 8, 0, -4, 0)
-            painter.setPen(QColor('#e2e8f0'))
+            painter.setPen(QColor(CHECKLIST_LINKED_COLOR if row.linked else '#e2e8f0'))
             painter.setFont(option.font)
             painter.drawText(text, int(Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine),
                              option.fontMetrics.elidedText(row.text(), Qt.ElideRight, text.width()))
@@ -557,7 +568,9 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     order of sort ``index`` (until then, and for an index never given one, ``items`` order) and
     ``dlg.set_badges({value: text})`` puts " · text" after a box's label. A new order moves the boxes and keeps
     their ticks. ``items`` None: the dialog opens with the spinning Halgakos over ``loading`` and Save greyed out,
-    until ``dlg.set_items(items, checked, kinds, groups, prompt)`` fills it (give ``kinds`` / ``groups`` ``{}`` here
+    until ``dlg.set_items(items, checked, kinds, groups, prompt, links)`` fills it (``links``: ``{value: main
+    value}``, more names of one entry: listed right after the main one in any order, all of them blue, shown, ticked
+    and unticked together, and left out of ``dlg.selected``; give ``kinds`` / ``groups`` ``{}`` here
     to have their dropdowns). Not shown:
     ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
     else None. ``dlg.checkboxes`` maps each value to its :class:`ChecklistRow`; ``dlg.shown_values()`` lists the
@@ -630,11 +643,16 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
         rows = [dlg.checkboxes[value] for value in order if value in dlg.checkboxes]
         listed = {id(row) for row in rows}
         rows += [row for row in dlg.checkboxes.values() if id(row) not in listed]
+        rows = [each for row in rows if row.main is None
+                for each in (row, *(other for other in row.linked if other is not row))]
+
+        def matches(row):
+            return ((kind is None or dlg.item_kinds.get(row.value) == kind)
+                    and (group is None or (dlg.item_groups.get(row.value) or '') == group)
+                    and (not query or query in row.label or query in row.tip.casefold()))
         shown = []
         for row in rows:
-            row.hidden = not ((kind is None or dlg.item_kinds.get(row.value) == kind)
-                              and (group is None or (dlg.item_groups.get(row.value) or '') == group)
-                              and (not query or query in row.label or query in row.tip.casefold()))
+            row.hidden = not any(matches(each) for each in row.linked or (row,))
             if not row.hidden:
                 shown.append(row)
         model = dlg.list.model()
@@ -655,7 +673,7 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             row.badge = '' if badge is None else str(badge)
         dlg.list.viewport().update()
 
-    def _set_items(items, checked=(), kinds=None, groups=None, prompt=None):
+    def _set_items(items, checked=(), kinds=None, groups=None, prompt=None, links=None):
         if prompt:
             prompt_label.setText(prompt)
         dlg.item_kinds, dlg.item_groups = dict(kinds or {}), dict(groups or {})
@@ -666,6 +684,14 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
             group = dlg.item_groups.get(value) or ''
             dlg.checkboxes[value] = ChecklistRow(dlg, value, label, f"{label} ({group})" if group else label,
                                                  str(item[2]) if len(item) > 2 and item[2] else '', value in ticked)
+        together = {}
+        for value, main in (links or {}).items():
+            if value in dlg.checkboxes and main in dlg.checkboxes and value != main:
+                dlg.checkboxes[value].main = main
+                together.setdefault(main, [dlg.checkboxes[main]]).append(dlg.checkboxes[value])
+        for main, linked in together.items():
+            for row in linked:
+                row.linked, row.checked = tuple(linked), dlg.checkboxes[main].checked
         if dlg.kind_combo is not None:
             counts = {}
             for kind in dlg.item_kinds.values():
@@ -743,7 +769,7 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     dlg.selected = None
 
     def _save():
-        dlg.selected = [value for value, row in dlg.checkboxes.items() if row.checked]
+        dlg.selected = [value for value, row in dlg.checkboxes.items() if row.checked and row.main is None]
         dlg.accept()
     save_btn.clicked.connect(_save)
     cancel_btn.clicked.connect(dlg.reject)
@@ -6179,19 +6205,8 @@ def _create_response_handling_section(self, parent):
         "Each one is sent as a placeholder and put back in the reply."
     )
     def _open_auto_redaction():
-        try:
-            from multi_api_key_manager import AutoRedactionDialog
-            if getattr(self, '_auto_redaction_dialog', None) is None:
-                self._auto_redaction_dialog = AutoRedactionDialog(None, self)
-                self._auto_redaction_dialog.setWindowModality(Qt.NonModal)
-            elif not self._auto_redaction_dialog.isVisible():
-                self._auto_redaction_dialog._reload_from_config()
-            self._auto_redaction_dialog.show()
-            self._auto_redaction_dialog.raise_()
-            self._auto_redaction_dialog.activateWindow()
-        except Exception as e:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.critical(None, "Error", f"Failed to open Auto Redaction management: {e}")
+        from multi_api_key_manager import open_auto_redaction
+        open_auto_redaction(self)
     auto_redaction_btn.clicked.connect(_open_auto_redaction)
     section_v.addWidget(auto_redaction_btn)
 

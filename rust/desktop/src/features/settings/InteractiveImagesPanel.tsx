@@ -24,7 +24,7 @@ import {
 } from "./InteractiveGallery";
 import {
   CARD_SHEET_CROP_HINT, CARD_SHEET_CROP_TITLE, CARD_SHEET_LABEL, CARD_SHEET_TIP, CARD_SHEET_TITLE, cardSheetQuestion, CREATE_SHEET_LABEL, CREATE_SHEET_TIP, CREATE_SHEET_TITLE, CREATE_SHEET_WORKING, createSheetDone, createSheetQuestion,
-  EXPAND_STYLE_DONE, EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, EXPAND_STYLE_WORKING, GENERATE_REFERENCES_TITLE,
+  EXPAND_STYLE_COUNT, EXPAND_STYLE_DONE, EXPAND_STYLE_LABEL, EXPAND_STYLE_QUESTION, EXPAND_STYLE_TIP, EXPAND_STYLE_TITLE, expandStyleWorking, GENERATE_REFERENCES_TITLE,
   generateReferencesQuestion, type ReferenceChoice, REFERENCE_CHOICES, regenerateSelectedCharactersQuestion,
 } from "./interactiveQuestions";
 import { actionClass, MENU_ITEM, PictureViewer, type PictureAction, savePicture, type ViewerItem } from "./InteractivePictureViewer";
@@ -759,14 +759,19 @@ export function pickCountLabel(p: PoolEntry, count?: number): string {
   return count === undefined ? pickLabel(p) : `${pickLabel(p)} · ${count.toLocaleString("en-US")}`;
 }
 
-/** One Pick characters row. */
-const PickRow = memo(function PickRow({ p, on, count, showKind, onTick }: {
-  p: PoolEntry; on: boolean; count: number | undefined; showKind: boolean; onTick: (name: string, on: boolean) => void;
+/** The tooltip of a blue row (PySide6 core.pick_link_tooltip). */
+export const pickLinkTooltip = (main: string) =>
+  `The same character as ${main} (linked in the relations diagram): ticked together, one reference sheet.`;
+
+/** One Pick characters row; `linked`: one of the names of one character (blue, one tick for all). */
+const PickRow = memo(function PickRow({ p, on, count, showKind, linked, onTick }: {
+  p: PoolEntry; on: boolean; count: number | undefined; showKind: boolean; linked: boolean;
+  onTick: (name: string, on: boolean) => void;
 }) {
   return (
-    <label className="flex h-7 cursor-pointer items-center gap-2 rounded-[6px] px-1.5 text-[13px] text-fg hover:bg-card-hover">
-      <input type="checkbox" className="accent-[var(--accent)]" checked={on} onChange={(e) => onTick(p.name, e.target.checked)} />
-      <span className="min-w-0 flex-1 truncate">{pickCountLabel(p, count)}</span>
+    <label title={p.main ? pickLinkTooltip(p.main) : undefined} className={`flex h-7 cursor-pointer items-center gap-2 rounded-[6px] pr-1.5 text-[13px] text-fg hover:bg-card-hover ${p.main ? "pl-7" : "pl-1.5"}`}>
+      <input type="checkbox" className="accent-[var(--accent)]" checked={on} onChange={(e) => onTick(p.main ?? p.name, e.target.checked)} />
+      <span className={`min-w-0 flex-1 truncate ${linked ? "text-[#5aa9ff]" : ""}`}>{p.main ? "↳ " : ""}{pickCountLabel(p, count)}</span>
       {showKind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
     </label>
   );
@@ -780,7 +785,11 @@ function PickRows({ shown, ticked, counts, showKind, empty, onTick }: {
   const box = useRef<HTMLDivElement>(null);
   const long = shown.length > PICK_VIRTUAL_ROWS;
   const rows = useVirtualizer({ count: long ? shown.length : 0, getScrollElement: () => box.current, estimateSize: () => 28, overscan: 8 });
-  const row = (p: PoolEntry) => <PickRow p={p} on={ticked.has(p.name)} count={counts?.[p.name]} showKind={showKind} onTick={onTick} />;
+  const mains = useMemo(() => new Set(shown.map((p) => p.main).filter(Boolean)), [shown]);
+  const row = (p: PoolEntry) => (
+    <PickRow p={p} on={ticked.has(p.main ?? p.name)} count={counts?.[p.name]} showKind={showKind}
+      linked={Boolean(p.main) || mains.has(p.name)} onTick={onTick} />
+  );
   return (
     <div ref={box} className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
       {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{empty}</p>}
@@ -841,9 +850,10 @@ export function PickCharactersModal({ pool: loaded, error = "", onSave, onClose,
   const ordered = useMemo(() => {
     if (sort !== PICK_SORT_TEXTS[0] || !frequency) return pool;
     const rank = new Map(frequency.order.map((n, i) => [n, i]));
+    const at = (e: { p: PoolEntry; i: number }) => rank.get(e.p.main ?? e.p.name) ?? pool.length + e.i;
     return pool
       .map((p, i) => ({ p, i }))
-      .sort((a, b) => (rank.get(a.p.name) ?? pool.length + a.i) - (rank.get(b.p.name) ?? pool.length + b.i))
+      .sort((a, b) => at(a) - at(b) || a.i - b.i)   // the other names of an entry stay under it
       .map(({ p }) => p);
   }, [pool, sort, frequency]);
   const counts = new Map<string, number>();
@@ -855,12 +865,15 @@ export function PickCharactersModal({ pool: loaded, error = "", onSave, onClose,
   const genderOptions = useMemo(() => pickGenderOptions(pool), [pool]);
   const q = query.trim().toLowerCase();
   // the search reads the name only, never the "(Female)" after it
-  const shown = ordered.filter((p) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
-    && (!q || p.name.toLowerCase().includes(q)));
+  const matches = (p: PoolEntry) => (!kind || p.kind === kind) && (!gender || genderValue(p.gender) === gender)
+    && (!q || p.name.toLowerCase().includes(q));
+  // the names of one character are shown together when one of them matches
+  const found = new Set(ordered.filter(matches).map((p) => p.main ?? p.name));
+  const shown = ordered.filter((p) => found.has(p.main ?? p.name));
   const setShown = (on: boolean) =>
     setChanged((c) => {
       const n = new Map(c);
-      for (const p of shown) n.set(p.name, on);
+      for (const p of shown) n.set(p.main ?? p.name, on);
       return n;
     });
   return (
@@ -910,7 +923,7 @@ export function PickCharactersModal({ pool: loaded, error = "", onSave, onClose,
         <button type="button" className={BTN} onClick={onClose}>Cancel</button>
         <button type="button" className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
           disabled={!loaded} title={loaded ? undefined : "The list is still loading"}
-          onClick={() => onSave(pool.filter((p) => ticked.has(p.name)).map((p) => p.name))}>
+          onClick={() => onSave(pool.filter((p) => !p.main && ticked.has(p.name)).map((p) => p.name))}>
           💾 Save
         </button>
       </div>
@@ -1011,7 +1024,7 @@ function generateTips(drawn: boolean, count: number): { profile: string; art: st
   };
 }
 
-/** The card button that draws the planned sheets a character with drawn art has not got yet (PySide6 ADDITIONAL_ART_LABEL). */
+/** The card button that draws the planned sheets not drawn yet, else one more (PySide6 ADDITIONAL_ART_LABEL). */
 export const ADDITIONAL_ART_LABEL = "Add additional art";
 /** The card's status line while its job runs (PySide6's card status). */
 export const CARD_WORKING_TEXT = "working…";
@@ -1028,19 +1041,17 @@ export function referenceSheetsSetting(value: unknown): number {
   return Number.isFinite(n) ? Math.min(MAX_REFERENCE_SHEETS, Math.max(1, Math.round(n))) : 4;
 }
 
-/** The sheets Add additional art would draw for `c` with Reference sheets per character `cap` (core.additional_sheets). */
+/** The planned sheets of `c` not drawn yet with Reference sheets per character `cap` (core.planned_additions). */
 export function additionalArtCount(c: InteractiveCharacter, cap: number): number {
-  if (!c.has_drawn_art) return 0;
   return c.additional_sheets?.[cap - 1] ?? 0;
 }
 
 /** The Add additional art tooltip (PySide6 core.additional_art_tooltip, verbatim). */
-export function additionalArtTooltip(hasProfile: boolean, count: number): string {
-  if (!hasProfile) return "Generate a profile first: the sheets come from its outfits and accessories.";
+export function additionalArtTooltip(count: number): string {
   if (count > 0) {
     return `Draw the ${count} more reference ${count === 1 ? "sheet" : "sheets"} this profile plans (outfits and accessories), from the first sheet.`;
   }
-  return "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.";
+  return "Draw one more reference sheet of this character and add it; the pictures on the card stay.";
 }
 
 /** A card's own job: Add additional art (`stopping` once Stop was pressed). */
@@ -1165,7 +1176,7 @@ interface CardProps {
 const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onToggle, onDraft, edit, addPicture, pic, onPicture,
   onReorder, onArt, replaceArt, onReplaceArt, sheets, job, busy, status, onAdditionalArt, onStop, selected, selectedCount, onSelect,
   onGenerate, notVisibleLabel, notVisibleClear, notVisibleTip }: CardProps) {
-  // Add additional art: shown with drawn art; on while its profile plans sheets not drawn yet and no job runs
+  // Add additional art: shown with a picture; it draws the planned sheets not drawn yet, else one more
   const hasProfile = !!c.profile.trim();
   const extra = additionalArtCount(c, sheets);
   // every picture in the card's order; with more than one drawn picture each tooltip names its reference sheet
@@ -1263,9 +1274,9 @@ const CharacterCard = memo(function CharacterCard({ c, open, draft, bookRef, onT
                   {batchButtonText("Generate art", count)}
                 </button>
               )}
-              {c.has_drawn_art && (
+              {pictures.length > 0 && (
                 <button type="button" className={ACCENT_BTN}
-                  disabled={!hasProfile || extra === 0 || busy} title={additionalArtTooltip(hasProfile, extra)}
+                  disabled={busy} title={additionalArtTooltip(extra)}
                   data-testid={`additional-art-${c.name}`} onClick={() => onAdditionalArt(c.name)}>
                   {batchButtonText(ADDITIONAL_ART_LABEL, count)}
                 </button>
@@ -1956,7 +1967,8 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         // (a Stop that came after its picture: "stopped", with the picture)
         if (job.outputs?.length) {
           void adoptExpandedPicture(api, mine.style)
-            .then((items) => { setStyleDrawn(true); setStyleNote(sheet ? createSheetDone(items.length === 1) : EXPAND_STYLE_DONE); })
+            .then((items) => { setStyleDrawn(true); setStyleNote(sheet ? createSheetDone(items.length === 1)
+              : job.phase?.includes("in your expanded references") ? job.phase : EXPAND_STYLE_DONE); })
             .catch((e) => { setStyleDrawn(false); setStyleNote(e instanceof Error ? e.message : String(e)); });
         } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped; no reference sheet was created." : "Stopped; the art style reference is unchanged.");
         else setStyleNote(`${sheet ? "The reference sheet was not created" : "The art style reference was not expanded"}: ${job.error || "failed (see the log)"}`);
@@ -2087,10 +2099,10 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   const startStyleNote = () => { setStyleNote(""); setStyleDrawn(false); };
   const openGallery = () => { setExpandedNote(""); setExpandedOpen(true); };
   const askExpand = () => setQuestion({
-    title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION,
-    onYes: () => {
+    title: EXPAND_STYLE_TITLE, message: EXPAND_STYLE_QUESTION, count: EXPAND_STYLE_COUNT,
+    onYes: (count) => {
       startStyleNote();
-      void startCardJob([], () => api.interactiveExpandStyle(bookRef), undefined, false, EXPAND_STYLE_JOB).then(setStyleNote);
+      void startCardJob([], () => api.interactiveExpandStyle(bookRef, count), undefined, false, EXPAND_STYLE_JOB).then(setStyleNote);
     },
   });
   const askSheet = async () => {
@@ -2489,7 +2501,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
             </button>
           )}
           {cardJob?.style
-            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : EXPAND_STYLE_WORKING}</span>
+            ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : expandStyleWorking(jobProgress?.total ?? 1)}</span>
             : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped;") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
               {styleNote}
               {styleDrawn && <> <button type="button" className="text-accent hover:underline" onClick={openGallery}>Open the gallery</button></>}

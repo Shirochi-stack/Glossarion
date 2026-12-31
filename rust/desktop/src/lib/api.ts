@@ -685,9 +685,9 @@ export interface InteractiveCharacter {
   priority?: number;
   /** The reference sheet each of `drawn_images` is ("school uniform + red headband"; '' = not a sheet). */
   drawn_sheets?: string[];
-  /** Glossarion drew a picture of it (a sheet, or one from before sheets): the card shows Add additional art. */
+  /** It has a drawn picture or a created reference sheet: the card's button is Regenerate art, which replaces them. */
   has_drawn_art?: boolean;
-  /** The sheets Add additional art would draw for each Reference sheets per character value (index 0 = 1 sheet). */
+  /** The planned sheets not drawn yet for each Reference sheets per character value (index 0 = 1 sheet; 0 = Add additional art draws one more). */
   additional_sheets?: number[];
   /** Every picture in the card's order (the order you set), with what its menu and the viewer offer. */
   pictures?: InteractivePicture[];
@@ -826,8 +826,11 @@ export interface InteractiveReplaceArt {
 
 /** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
 export interface InteractivePick {
-  /** `gender`: the glossary gender ("Female"…), '' = unknown. */
-  pool: Array<{ name: string; kind: string; ticked: boolean; gender?: string }>;
+  /**
+   * `gender`: the glossary gender ("Female"…), '' = unknown. `main`: this is another name of that entry (linked as the
+   * same character): listed under it, ticked with it, never saved itself.
+   */
+  pool: Array<{ name: string; kind: string; ticked: boolean; gender?: string; main?: string }>;
   /** The book has a pick (Max characters is not used). */
   picked: boolean;
   /** The line beside the button ("Picked by you: 2 of 30 glossary entries …"). */
@@ -1193,7 +1196,7 @@ export interface QaDiffData {
 export interface EpubPreviewData {
   folder: string;
   title: string;
-  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string; special?: boolean }>;
+  chapters: Array<{ index: number; key?: string; spine_index?: number; name: string; title: string; translated?: boolean; status?: string; special?: boolean }>;
   /** Book Details shows special files ("Show special files" or "Translate Special Files"). */
   show_special_files?: boolean;
   illustrations: string[];
@@ -1933,9 +1936,9 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, step, missing: true }),
     });
-  /** ✨ Expand Art style reference: starts the job; its output is the new picture, already stored as the art style. */
-  interactiveExpandStyle = (folder: string) =>
-    this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder }) });
+  /** ✨ Expand Art style reference: starts the job; its outputs are the `count` new pictures, already stored as the art style. */
+  interactiveExpandStyle = (folder: string, count: number) =>
+    this.request<JobInfo>("/api/interactive-images/expand-style", { method: "POST", body: JSON.stringify({ folder, count }) });
   /** 📋 Create Reference sheet: a job that draws a sheet of the character in your picture at `path`. */
   interactiveCreateSheet = (folder: string, path: string) =>
     this.request<JobInfo>("/api/interactive-images/create-sheet", { method: "POST", body: JSON.stringify({ folder, path }) });

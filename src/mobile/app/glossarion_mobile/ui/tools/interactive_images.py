@@ -341,6 +341,31 @@ async def ask_yes_no(ctx: Any, title: str, body: str, extras: Optional[Sequence[
     return await ask(ctx, title=title, body=body, centered=True, extras=extras)
 
 
+async def ask_count(ctx: Any, title: str, body: str, label: str, most: int) -> int:
+    """:func:`ask_yes_no` with a number (1 to ``most``) under the text: − and + or typed. The number, 0 for No."""
+    from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard
+
+    field = ft.TextField(value="1", width=72, dense=True, text_align=ft.TextAlign.CENTER,
+                         keyboard_type=number_keyboard(), key="ask-count")
+
+    def number() -> int:
+        text = "".join(ch for ch in str(field.value or "") if ch.isdigit())
+        return max(1, min(most, int(text or 1)))
+
+    def step(by: int) -> None:
+        field.value = str(max(1, min(most, number() + by)))
+        ctx.push(field)
+
+    row = ft.Row([ft.Text(label),
+                  ft.IconButton(icon=ft.Icons.REMOVE, tooltip="Fewer", size_constraints=HIT_TARGET,
+                                on_click=lambda e: step(-1)),
+                  field,
+                  ft.IconButton(icon=ft.Icons.ADD, tooltip="More", size_constraints=HIT_TARGET,
+                                on_click=lambda e: step(1))],
+                 alignment=ft.MainAxisAlignment.CENTER, spacing=4, wrap=True)
+    return number() if await ask_yes_no(ctx, title, body, extras=[row]) else 0
+
+
 def missing_characters(config: Any, folder: str) -> int:
     """Blocking: how many characters a run makes a missing profile or picture for before its chapters."""
     import interactive_images_runner as runner
@@ -736,7 +761,7 @@ class _CharacterCard:
         self.art_versions_button = ft.FilledTonalButton(
             content="▾", key=f"ix-ref-art-versions-{n}", tooltip=core.REGENERATE_VERSIONS_TIP,
             style=style, width=32, on_click=lambda e: ctx.spawn(screen.card_versions(n)))
-        # Add additional art: only on a card with drawn art; draws the planned sheets not drawn yet
+        # Add additional art: only on a card with a picture; draws the planned sheets not drawn yet, else one more
         self.more_art_button = ft.FilledTonalButton(
             content=core.ADDITIONAL_ART_LABEL, style=style, key=f"ix-ref-more-art-{n}", visible=False,
             on_click=lambda e: ctx.spawn(screen.card_generate(n, core.ADDITIONAL_ART_STEP)))
@@ -826,14 +851,15 @@ class _CharacterCard:
         self.priority.disabled = busy
         has_profile = core.get_profile(screen.refs, n) is not None
         self.profile_base = "Regenerate profile" if has_profile else "Generate profile"
-        self.art_base = "Regenerate art" if self.drawn else "Generate art"
+        redraws = core.has_sheets(screen.refs, n)
+        self.art_base = "Regenerate art" if redraws else "Generate art"
         self.show_selection(push=False)
         for button in (self.profile_button, self.art_button, self.art_versions_button):
             # the Generate buttons wait for the job service and a free queue
             button.disabled = reason is not None
             button.tooltip = reason
         if reason is None:
-            self.art_button.tooltip = ART_TIP_AGAIN if self.drawn else ART_TIP_NEW
+            self.art_button.tooltip = ART_TIP_AGAIN if redraws else ART_TIP_NEW
             self.art_versions_button.tooltip = core.REGENERATE_VERSIONS_TIP
         self._refresh_more_art(reason, settings)
         self._refresh_undo(busy)
@@ -859,20 +885,19 @@ class _CharacterCard:
                 log.debug("the selection of %s is frozen", self.name)
 
     def _refresh_more_art(self, reason: Optional[str], settings: Any) -> None:
-        """**Add additional art** (desktop ``CharacterCard``): shown when Glossarion drew art of this character, on
-        when its profile plans sheets (up to Reference sheets per character) not drawn yet and no job runs."""
+        """**Add additional art** (desktop ``CharacterCard``): shown when this character has a picture, on when no
+        job runs; it draws the planned sheets (up to Reference sheets per character) not drawn yet, else one more."""
         core = _core()
         screen, n, button = self.screen, self.name, self.more_art_button
-        button.visible = core.has_drawn_art(screen.refs, n)
+        button.visible = bool(core.character_pictures(screen.refs, n))
         if not button.visible:
             button.disabled = True
             return
         if settings is None:
             settings = screen.character_settings()
-        has_profile = bool(core.profile_text(screen.refs, n))
-        count = len(core.additional_sheets(screen.refs, n, settings)) if has_profile else 0
-        button.disabled = reason is not None or not has_profile or count <= 0
-        button.tooltip = reason if reason is not None else core.additional_art_tooltip(has_profile, count)
+        count = len(core.planned_additions(screen.refs, n, settings))
+        button.disabled = reason is not None
+        button.tooltip = reason if reason is not None else core.additional_art_tooltip(count)
 
     def _refresh_undo(self, busy: bool) -> None:
         """**◀ Previous** / "v2 / 5" / **Next ▶** / **View versions** (desktop ``CharacterCard``):
@@ -1227,7 +1252,8 @@ class InteractiveImagesScreen(Screen):
                 self.refs_job = snap.id
                 self.working = set(params["references"].get("names") or ())
             elif params.get("expand_style_reference") or params.get("create_reference_sheet"):
-                self._show_expanding(snap.id, sheet=bool(params.get("create_reference_sheet")))
+                self._show_expanding(snap.id, sheet=bool(params.get("create_reference_sheet")),
+                                     count=int(params.get("count") or 1))
         out = self.match.get("out") if self.match is not None else None
         if out:
             self.ctx.spawn(self.preselect_book(out))
@@ -2726,7 +2752,7 @@ class InteractiveImagesScreen(Screen):
         spellings = core.pick_spellings(entries, names)
         return (pool, names, core.selected_reference_characters(entries, settings, refs, hand_added=False),
                 core.entry_genders(entries, names), spellings,
-                _ipc().remembered_pick_frequencies(folder, spellings) if names else None)
+                _ipc().remembered_pick_frequencies(folder, spellings) if names else None, core.pick_links(entries))
 
     async def _fill_pick(self, editor: Any, folder: str) -> None:
         """The open Pick characters sheet gets its list once the book is read; Save is off until then."""
@@ -2739,7 +2765,7 @@ class InteractiveImagesScreen(Screen):
             if self.book_loading:
                 editor.set_failed(self.refs_error or "The characters could not be read")
                 return
-            pool, names, current, genders, spellings, remembered = await self.ctx.io(
+            pool, names, current, genders, spellings, remembered, linked = await self.ctx.io(
                 self._read_pick, folder, list(self.glossary_entries), self.character_settings(),
                 copy.deepcopy(self.refs))
         except Exception as exc:
@@ -2748,9 +2774,16 @@ class InteractiveImagesScreen(Screen):
             return
         if editor.closed or folder != self.folder:
             return
-        editor.set_options(names, current, kinds=dict(pool), groups=genders,
+        # the other names of a character: blue, under the main one, one tick for all (one reference sheet)
+        kinds, links, options = dict(pool), {}, list(names)
+        for main, others in linked.items():
+            for name, kind in others:
+                options.append(name)
+                links[name], kinds[name], genders[name] = main, kind, genders.get(main, "")
+        editor.set_options(options, current, kinds=kinds, groups=genders, links=links,
+                           link_tooltip=core.pick_link_tooltip,
                            prompt=(f"Tick the glossary entries that get a profile and a reference picture in this book "
-                                   f"({len(pool)} entries of every type)."))
+                                   f"({len(options)} entries of every type)."))
         if names:
             if remembered is not None:
                 self._show_pick_counts(editor, names, remembered)
@@ -3362,8 +3395,8 @@ class InteractiveImagesScreen(Screen):
     async def card_generate(self, name: str, step: str, versions: int = 1) -> Optional[str]:
         """A card's Generate / Regenerate: you asked, so an existing profile is replaced (after a question when it
         is your own) and the pictures Glossarion drew are replaced (as a new version); your own pictures stay. **Add
-        additional art** (``step`` ``additional_art``) draws only the planned sheets not drawn yet, from the first
-        sheet. ``versions`` above 1 (Regenerate art ▾): that many new versions, the current art kept."""
+        additional art** (``step`` ``additional_art``) draws the planned sheets not drawn yet, from the first
+        sheet, else one more. ``versions`` above 1 (Regenerate art ▾): that many new versions, the current art kept."""
         if not self._need_book():
             return None
         core = _core()
@@ -3680,7 +3713,7 @@ class InteractiveImagesScreen(Screen):
         config = self.ctx.config_snapshot()
         values = core.settings_values(config)
         if values[core.STYLE_REFERENCE_KEY] == core.STYLE_REFERENCE_EXPANDED:   # the first in rotation
-            return next(iter(core.expanded_rotation(config)), None) or values[core.STYLE_REFERENCE_EXPANDED_PATH_KEY]
+            return core.newest_expanded_reference(config) or values[core.STYLE_REFERENCE_EXPANDED_PATH_KEY]
         return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY],
                                                 self.folder or None, self.refs,   # Book's own image: this book's cover
                                                 values[core.STYLE_REFERENCE_EXPANDED_PATH_KEY])
@@ -3831,10 +3864,10 @@ class InteractiveImagesScreen(Screen):
         self.expand_ring.visible, self.expand_link.visible = running, link
         self.ctx.push(self.expand_note)
 
-    def _show_expanding(self, job_id: str, *, sheet: bool = False) -> None:
+    def _show_expanding(self, job_id: str, *, sheet: bool = False, count: int = 1) -> None:
         self.expand_job, self.expand_sheet = job_id, sheet
-        self._show_expand_note(_core().CREATE_SHEET_DRAWING if sheet else
-                               "Drawing one picture with over 8 new characters…", running=True)
+        self._show_expand_note(_core().CREATE_SHEET_DRAWING if sheet else _core().expand_style_working(count),
+                               running=True)
 
     async def create_reference_sheet(self) -> Optional[str]:
         """**📋 Create Reference sheet** (its Stop while it runs): pick a picture, a question, then the job draws a
@@ -3865,11 +3898,13 @@ class InteractiveImagesScreen(Screen):
                 self.stop_references(self.expand_job)
             return None
         core = _core()
-        if self.expand_reason() is not None \
-                or not await ask_yes_no(self.ctx, core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION) \
-                or self.expand_reason() is not None:
+        if self.expand_reason() is not None:
             return None
-        return await self._submit_style_job(core.EXPAND_STYLE_TITLE, {"expand_style_reference": True})
+        count = await ask_count(self.ctx, core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION,
+                                core.EXPAND_STYLE_COUNT_LABEL, core.EXPAND_STYLE_MAX)
+        if not count or self.expand_reason() is not None:
+            return None
+        return await self._submit_style_job(core.EXPAND_STYLE_TITLE, {"expand_style_reference": True, "count": count})
 
     async def _submit_style_job(self, title: str, params: dict, *, sheet: bool = False) -> Optional[str]:
         from glossarion_mobile.services.jobs import JobSpec
@@ -3878,7 +3913,7 @@ class InteractiveImagesScreen(Screen):
             kind=KIND, title=f"{title} · {self.target.title}", inputs=(self.folder,), params=params,
             origin={"type": "tool", "label": "Tools · Interactive Images", "bid": self.target.bid}))
         if job_id:
-            self._show_expanding(job_id, sheet=sheet)
+            self._show_expanding(job_id, sheet=sheet, count=int(params.get("count") or 1))
             self.watch.watch(job_id)
             self._render_book()
         return job_id
@@ -3890,15 +3925,18 @@ class InteractiveImagesScreen(Screen):
         result = dict((getattr(snap, "result", None) or {}).get(
             "create_reference_sheet" if sheet else "expand_style_reference") or {})
         error = str(result.get("error") or getattr(snap, "error", None) or "")
-        if result.get("path"):
-            self._show_expand_note(core.reference_sheet_added_note(self.ctx.config_snapshot(), result["path"]) if sheet
-                                   else "The new picture is in your expanded references, in rotation.", link=True)
-        elif error and not result.get("stopped"):
-            self._show_expand_note(("The reference sheet was not created: " if sheet else
-                                    "The art style reference was not expanded: ") + error, error=True)
+        stopped = bool(result.get("stopped"))
+        if not sheet:
+            drawn = int(result.get("drawn") or 0)
+            stopped = stopped or not (drawn or error)
+            self._show_expand_note(core.expand_style_note(drawn, int(result.get("wanted") or 1), stopped, error),
+                                   error=not drawn and not stopped, link=drawn > 0)
+        elif result.get("path"):
+            self._show_expand_note(core.reference_sheet_added_note(self.ctx.config_snapshot(), result["path"]), link=True)
+        elif error and not stopped:
+            self._show_expand_note("The reference sheet was not created: " + error, error=True)
         else:
-            self._show_expand_note("Stopped. No reference sheet was created." if sheet else
-                                   "Stopped. The art style reference is unchanged.")
+            self._show_expand_note("Stopped. No reference sheet was created.")
         self.ctx.spawn(self.load_style_thumb())
         if self.expanded_gallery is not None and self.expanded_gallery.sheet is not None:
             self.ctx.spawn(self.expanded_gallery.load())

@@ -171,7 +171,7 @@ def test_the_gallery_and_an_open_viewer_say_how_a_reference_sheet_went(tmp_path,
     batch = _batch()
     folder, (first, _second) = _book(tmp_path)
     gate = threading.Event()
-    painter = batch.Painter(fail=("reference sheet of the character",), gate=lambda count: gate.wait(20))
+    painter = batch.Painter(fail=("reference sheet of",), gate=lambda count: gate.wait(20))
     monkeypatch.setattr(runner, "_default_client_factory", painter.factory)
     monkeypatch.setattr(runner, "configure_image_key_pool", lambda config, log: None)
 

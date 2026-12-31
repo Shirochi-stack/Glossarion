@@ -18,9 +18,9 @@ import relations_tracking
 
 GENDER_LINE = ("- In the description column, fix pronouns that contradict a character's gender column and translate "
                "the same name or term the same way everywhere.")
-LINKING_TEXT = ("Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in "
-                "the `{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), "
-                "so they are linked.")
+LINKING_TEXT = ("Entries that the descriptions show are the same character (nicknames, titles, aliases, codenames, "
+                "identical clones) get a note in the `{field}` column naming the main entry, written as "
+                "`main raw_name: Nickname` (or Title, Alias, Codename, Clone), so they are linked.")
 #: The built-in Refinement system prompt before 2026-12-17 (what a user who saved it still has).
 OLD_DEFAULT = refinement.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT.replace(
     GENDER_LINE + "\n- {relations_linking_instruction}\n", "")
@@ -52,7 +52,7 @@ def test_default_prompt_has_the_gender_line_and_the_linking_placeholder_line():
     # right after the "Do not invent" rule (fixing a pronoun to match the gender column invents nothing)
     assert "content.\n" + GENDER_LINE in prompt
     assert refinement._RELATIONS_LINKING_INSTRUCTION_TEXT == LINKING_TEXT
-    assert (len(OLD_DEFAULT), len(prompt), len(LINKING_TEXT)) == (1379, 1560, 220)
+    assert (len(OLD_DEFAULT), len(prompt), len(LINKING_TEXT)) == (1379, 1560, 266)
 
 
 def test_linking_line_is_removed_with_the_tracker_off(monkeypatch):
