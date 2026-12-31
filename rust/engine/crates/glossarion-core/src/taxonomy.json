@@ -1179,7 +1179,7 @@
             {
               "key": "multipass_mode",
               "label": "Multipass Mode",
-              "tooltip": "After the normal translation finishes, run a second pass using refinement output mode.Full: refine translated output using all currently translated chapters.Full + raw: refine every translated chapter while also sending its matching raw source HTML using the configured raw prompt role.Failed: run a QA quick scan first, then only refine chapters still marked as QA failed.Partial: like Failed, but only targets chapters with foreign-character QA issues and sends affected HTML tag entries one request at a time.Partial.b: batches all affected entries for each chapter into one placeholder-tagged HTML request.Partial.b2: batches all affected entries across the refinement run into dynamically sized JSON request(s) with per-entry QA issue prompts and placeholder-tagged HTML.",
+              "tooltip": "After the normal translation finishes, run a second pass using refinement output mode.\n\nFull: refine translated output using all currently translated chapters.\nFull + raw: refine every translated chapter while also sending its matching raw source HTML using the configured raw prompt role.\nFailed: run a QA quick scan first, then only refine chapters still marked as QA failed.\nPartial: like Failed, but only targets chapters with foreign-character QA issues and sends affected HTML tag entries one request at a time.\nPartial.b: batches all affected entries for each chapter into one placeholder-tagged HTML request.\nPartial.b2: batches all affected entries across the refinement run into dynamically sized JSON request(s) with per-entry QA issue prompts and placeholder-tagged HTML.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -2601,7 +2601,7 @@
             {
               "key": "gemini_long_decode",
               "label": "Long Decode (Gemini 4)",
-              "tooltip": "Gemini 4 models write at most 65,536 output tokens per decode hop. Long Decode lets the answer continue in further hops (continuation token) up to the output token limit; each hop is billed and re-reads the prompt.Auto: on when the output token limit is above 65,536.Off: the answer stops after one hop (handled as truncated).On: always continue.Gemini API and Vertex AI through the google-genai SDK only (not the gRPC transport).",
+              "tooltip": "Gemini 4 models write at most 65,536 output tokens per decode hop. Long Decode lets the answer continue in further hops (continuation token) up to the output token limit; each hop is billed and re-reads the prompt.\nAuto: on when the output token limit is above 65,536.\nOff: the answer stops after one hop (handled as truncated).\nOn: always continue.\nGemini API and Vertex AI through the google-genai SDK only (not the gRPC transport).",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
@@ -2658,7 +2658,7 @@
             {
               "key": "gemini_service_tier",
               "label": "OpenAI / Gemini / OpenRouter Service Tier",
-              "tooltip": "Also sends the selected service tier to OpenAI/Gemini models through NanoGPT and OpenRouter.off: do not send service_tier.standard: explicitly request the base tier (sent as default to OpenAI/NanoGPT).flex: lower-cost, variable-capacity processing where supported.fast: higher-priority processing where supported.priority: legacy name for fast on OpenAI routes.Availability and pricing depend on the model and provider. OpenRouter may use its standard tier when a model has no Flex endpoint.",
+              "tooltip": "Also sends the selected service tier to OpenAI/Gemini models through NanoGPT and OpenRouter.\noff: do not send service_tier.\nstandard: explicitly request the base tier (sent as default to OpenAI/NanoGPT).\nflex: lower-cost, variable-capacity processing where supported.\nfast: higher-priority processing where supported.\npriority: legacy name for fast on OpenAI routes.\nAvailability and pricing depend on the model and provider. OpenRouter may use its standard tier when a model has no Flex endpoint.",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
@@ -2855,7 +2855,7 @@
             {
               "key": "extraction_workers",
               "label": "Workers",
-              "tooltip": "Worker threads. Detected CPU cores: 12.",
+              "tooltip": "Worker threads. Best kept at or below the number of CPU cores.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -3215,7 +3215,7 @@
             {
               "key": "convert_br_to_paragraphs",
               "label": "Convert <br> Tags to <p> Paragraphs",
-              "tooltip": "When enabled, &lt;p&gt;First&lt;br/&gt;Second&lt;/p&gt; becomes &lt;p&gt;First&lt;/p&gt;&lt;p&gt;Second&lt;/p&gt;. When disabled, the &lt;br/&gt; remains inside its original paragraph. Applies to both Markdown converters.",
+              "tooltip": "When enabled, <p>First<br/>Second</p> becomes <p>First</p><p>Second</p>. When disabled, the <br/> remains inside its original paragraph. Applies to both Markdown converters.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -3495,7 +3495,7 @@
             {
               "key": "html2text_escape_snob",
               "label": "Escape Markdown Specials (Escape_snob)",
-              "tooltip": "When on, html2text escapes Markdown specials like (), [], * Enable to avoid accidental formatting; disable for plainer text output.",
+              "tooltip": "When on, html2text escapes Markdown specials like (), [], *. Enable to avoid accidental formatting; disable for plainer text output.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -3723,7 +3723,7 @@
             {
               "key": "gemini_safety_category_thresholds",
               "label": "Gemini Safety Category Thresholds",
-              "tooltip": "Gemini threshold for 12 (12). Same as threshold = the Threshold dropdown.",
+              "tooltip": "Gemini safety threshold of each category. Same as threshold = the Threshold dropdown.",
               "type": "dict",
               "widget": "kv",
               "managed_by": "",
@@ -4209,7 +4209,7 @@
             {
               "key": "remove_excessive_empty_tags_all_models",
               "label": "Remove excessive empty p and br tags (all models)",
-              "tooltip": "Chapter text sent to the model keeps at most 2 line breaks for each run of\nempty paragraphs /  tags (empty  tags are removed). Source files are unchanged.",
+              "tooltip": "Chapter text sent to the model keeps at most 2 line breaks for each run of\nempty paragraphs / <br> tags (empty <p> tags are removed). Source files are unchanged.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -4231,7 +4231,7 @@
             {
               "key": "remove_excessive_empty_tags_on_device",
               "label": "Remove excessive empty p and br tags (On-device)",
-              "tooltip": "Chapter text sent to the on-device model keeps at most 2 line breaks for each run of\nempty paragraphs /  tags (empty  tags are removed). Source files are unchanged.",
+              "tooltip": "Chapter text sent to the on-device model keeps at most 2 line breaks for each run of\nempty paragraphs / <br> tags (empty <p> tags are removed). Source files are unchanged.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -4253,7 +4253,7 @@
             {
               "key": "skip_markdown_to_html",
               "label": "SKIP Markdown -> HTML Tag Conversion",
-              "tooltip": "Skip the markdown→HTML tag converter. The safety passes still run (invalid angle-bracket escaping, html2text strip, image/ruby restore), but markdown (#, **, lists, &gt; quotes) is left as-is instead of being turned into &lt;h1&gt;/&lt;strong&gt;/&lt;li&gt; tags.",
+              "tooltip": "Skip the markdown→HTML tag converter. The safety passes still run (invalid angle-bracket escaping, html2text strip, image/ruby restore), but markdown (#, **, lists, > quotes) is left as-is instead of being turned into <h1>/<strong>/<li> tags.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -4375,7 +4375,7 @@
             {
               "key": "use_markdown2_converter",
               "label": "Use Markdown2 Converter (Legacy)",
-              "tooltip": "When enabled, uses the markdown2 library for conversion.When disabled, falls back to the standard markdown library.",
+              "tooltip": "When enabled, uses the markdown2 library for conversion.\nWhen disabled, falls back to the standard markdown library.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -4534,7 +4534,7 @@
             {
               "key": "emergency_glossary_compliance",
               "label": "Emergency Glossary Compliance",
-              "tooltip": "Emergency Glossary CompliancePre-edits the source chapter text with the active glossary’s raw → translated replacements before sending it to the translation API, helping character / term / location names stay consistent when the model ignores the glossary prompt.Mode controls which entry types are substituted:· Characters — only character-name entries (safest; minimal chance of mangling unrelated text).· All — every entry in the glossary (terms, locations, abilities, items, organizations, titles, books…). Maximum coverage, higher risk of over-substitution in ambiguous phrases.· Custom — pick specific entry types via the Configure… dialog (the list is populated from the glossary file currently attached to the selected EPUB).Minimum raw entry length skips shorter glossary keys. A value of 0 includes all lengths; it cannot resolve ambiguous longer matches.Substitutions happen in-memory; the original source file on disk is never modified. Turn this OFF for prose where aggressive name-replacement would corrupt wordplay, honorifics, or puns.",
+              "tooltip": "Emergency Glossary Compliance\n\nPre-edits the source chapter text with the active glossary’s raw → translated replacements before sending it to the translation API, helping character / term / location names stay consistent when the model ignores the glossary prompt.\n\nMode controls which entry types are substituted:\n· Characters — only character-name entries (safest; minimal chance of mangling unrelated text).\n· All — every entry in the glossary (terms, locations, abilities, items, organizations, titles, books…). Maximum coverage, higher risk of over-substitution in ambiguous phrases.\n· Custom — pick specific entry types via the Configure… dialog (the list is populated from the glossary file currently attached to the selected EPUB).\n\nMinimum raw entry length skips shorter glossary keys. A value of 0 includes all lengths; it cannot resolve ambiguous longer matches.\n\nSubstitutions happen in-memory; the original source file on disk is never modified. Turn this OFF for prose where aggressive name-replacement would corrupt wordplay, honorifics, or puns.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -4874,7 +4874,7 @@
             {
               "key": "REMOVE_AI_ARTIFACTS",
               "label": "Remove AI Artifacts",
-              "tooltip": "Off – Only strips &lt;think&gt;/&lt;thinking&gt; tags (always done).Low – Strips all thinking/reasoning tags (&lt;thoughts&gt;, &lt;reasoning&gt;, &lt;analysis&gt;, &lt;reflection&gt;, [thinking], [ANALYSIS], etc.) and stray code-block markers.Medium – Low + structural AI patterns: role prefixes (System:/Assistant:), [PART 1/2] markers, &lt;!DOCTYPE&gt;, and single-word artifacts (html, text, content).High – Medium + conversational AI filler: \"Sure, here is the translation\", \"I'll help you\", \"Translation note\", etc.",
+              "tooltip": "Off – Only strips <think>/<thinking> tags (always done).\n\nLow – Strips all thinking/reasoning tags (<thoughts>, <reasoning>, <analysis>, <reflection>, [thinking], [ANALYSIS], etc.) and stray code-block markers.\n\nMedium – Low + structural AI patterns: role prefixes (System:/Assistant:), [PART 1/2] markers, <!DOCTYPE>, and single-word artifacts (html, text, content).\n\nHigh – Medium + conversational AI filler: \"Sure, here is the translation\", \"I'll help you\", \"Translation note\", etc.",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
@@ -5512,7 +5512,7 @@
             {
               "key": "output_mode",
               "label": "Output Mode",
-              "tooltip": "Output Mode📝 Text – Normal text translation👁️ Vision – Translate text from images (OCR)🖼️ Image – Image generation output🎬 Video – Video generation output🔊 Audio – Generate TTS audio from translated output✨ Refinement – Improve existing translated outputSynced with Other Settings → Image Translation section.",
+              "tooltip": "Output Mode\n📝 Text – Normal text translation\n👁️ Vision – Translate text from images (OCR)\n🖼️ Image – Image generation output\n🎬 Video – Video generation output\n🔊 Audio – Generate TTS audio from translated output\n✨ Refinement – Improve existing translated output\n\nSynced with Other Settings → Image Translation section.",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
@@ -6760,7 +6760,7 @@
             {
               "key": "enable_unified_glossary",
               "label": "Enable Unified Glossary",
-              "tooltip": "Merge every book's glossary into one deduplicated glossary_unified.csv per language\n(Glossary/Unified Glossary/-/) and send it alongside the main glossary\nwith the same compression settings.\nUpdated at the start and end of each glossary run; the copy sent to the API leaves out\nentries the book's own glossary already has.",
+              "tooltip": "Merge every book's glossary into one deduplicated glossary_unified.csv per language\n(Glossary/Unified Glossary/<source>-<target>/) and send it alongside the main glossary\nwith the same compression settings.\nUpdated at the start and end of each glossary run; the copy sent to the API leaves out\nentries the book's own glossary already has.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -8390,7 +8390,7 @@
             {
               "key": "glossary_skip_title_header_only",
               "label": "Skip Title/header-only Chapters",
-              "tooltip": "Skip glossary API requests when a chapter's only text is inside the  tag, heading tags (-), or both.\nImage-only chapters are always skipped and recorded separately.",
+              "tooltip": "Skip glossary API requests when a chapter's only text is inside the <title> tag, heading tags (<h1>-<h6>), or both.\nImage-only chapters are always skipped and recorded separately.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -8412,7 +8412,7 @@
             {
               "key": "glossary_use_smart_filter",
               "label": "Smart Filtering (Off: Send the Full Text)",
-              "tooltip": "Bypass all text filtering and send the entire novel to the extractor.\nExtremely expensive; use only for debugging edge cases.",
+              "tooltip": "On: only the useful parts of the text are sent to the extractor.\nOff: all text filtering is bypassed and the entire novel is sent. Extremely expensive; use only for debugging edge cases.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -11125,7 +11125,7 @@
             {
               "key": "qa_scanner_settings.sdlxliff_tag_retention_threshold",
               "label": "Minimum source tags retained (0-1, 1 = strict)",
-              "tooltip": "Allows this percentage of extra output p and h1-h6 tags relative to the source. 5% allows up to 5 extra tags per 100 source tags.",
+              "tooltip": "How many of the source p and h1-h6 tags the output must keep. 1 = all of them (strict); 0.9 allows up to 10% of them to be missing.",
               "type": "float",
               "widget": "float",
               "managed_by": "",
@@ -11652,7 +11652,7 @@
             {
               "key": "qa_scanner_settings.sdlxliff_min_source_paragraph_tags",
               "label": "SDLXLIFF Min Source Paragraph Tags",
-              "tooltip": "Skips this SDLXLIFF tag-count check when the source file contains fewer non-empty  and  text-unit tags than this value.",
+              "tooltip": "Skips this SDLXLIFF tag-count check when the source file contains fewer non-empty <p> and <li> text-unit tags than this value.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -12429,7 +12429,7 @@
             {
               "key": "qa_scanner_settings.word_count_multipliers",
               "label": "Word-count Multipliers (Per Language)",
-              "tooltip": "Allows this percentage of extra output p and h1-h6 tags relative to the source. 5% allows up to 5 extra tags per 100 source tags.",
+              "tooltip": "Expected translation length per source language (translated words ÷ source words). 1 = same length as the source; 1.5 = 1.5x longer. Used when the automatic multipliers are off.",
               "type": "dict",
               "widget": "kv",
               "managed_by": "",
@@ -13199,7 +13199,7 @@
             {
               "key": "manga_settings.ocr.enable_fallback_ocr",
               "label": "Enable fallback OCR for empty blocks (Azure only)",
-              "tooltip": "When enabled, if RT-DETR detects text bubbles but Azure OCR finds no text,\nthe system will re-run OCR on those specific regions with padding and upscaling.\n\n⚠️ WARNING: This adds extra API calls and may increase costs.\n\n🎯 Only applies to: Azure Computer Vision, Azure Document Intelligence\n   (when using RT-DETR guidance)\n\nUse cases:\n• Small or faint text that full-image OCR misses\n• Text at unusual angles or perspectives\n• Low-quality scans where upscaling helps\n\nNote: Disabled by default to reduce API costs. Enable only if experiencing\nmissing text in detected bubbles.",
+              "tooltip": "When enabled, if RT-DETR detects text bubbles but Azure OCR finds no text,\nthe system will re-run OCR on those specific regions with padding and upscaling.\n\n⚠️ WARNING: This adds extra API calls and may increase costs.\n\n🎯 Only applies to: Azure Computer Vision, Azure Document Intelligence\n(when using RT-DETR guidance)\n\nUse cases:\n• Small or faint text that full-image OCR misses\n• Text at unusual angles or perspectives\n• Low-quality scans where upscaling helps\n\nNote: Disabled by default to reduce API costs. Enable only if experiencing\nmissing text in detected bubbles.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -14507,7 +14507,7 @@
             {
               "key": "manga_settings.advanced.max_workers",
               "label": "Max Workers",
-              "tooltip": "Maximum worker threads. Detected CPU cores: 12.",
+              "tooltip": "Maximum worker threads. Best kept at or below the number of CPU cores.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -15518,7 +15518,7 @@
             {
               "key": "manga_settings.ocr.use_rtdetr_for_ocr_regions",
               "label": "Use RT-DETR to guide OCR (Google/Azure only - others already do this)",
-              "tooltip": "When enabled, RT-DETR first detects all text regions (text bubbles + free text), \nthen your OCR provider reads each region separately.\n\n🎯 Applies to: Google Cloud Vision, Azure Computer Vision\n✓ Already enabled: Qwen2-VL, Custom API, EasyOCR, PaddleOCR, DocTR, manga-ocr\n\nBenefits:\n• More accurate text detection (trained specifically for manga/comics)\n• Better separation of overlapping text\n• Improved handling of different text types (bubbles vs. free text)\n• Focused OCR on actual text regions (faster, more accurate)\n\nNote: Requires bubble detection to be enabled and uses the selected detector above.",
+              "tooltip": "When enabled, RT-DETR first detects all text regions (text bubbles + free text),\nthen your OCR provider reads each region separately.\n\n🎯 Applies to: Google Cloud Vision, Azure Computer Vision\n✓ Already enabled: Qwen2-VL, Custom API, EasyOCR, PaddleOCR, DocTR, manga-ocr\n\nBenefits:\n• More accurate text detection (trained specifically for manga/comics)\n• Better separation of overlapping text\n• Improved handling of different text types (bubbles vs. free text)\n• Focused OCR on actual text regions (faster, more accurate)\n\nNote: Requires bubble detection to be enabled and uses the selected detector above.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -17089,7 +17089,7 @@
             {
               "key": "use_p_tag_toc_fallback",
               "label": "Use TOC Fallback Titles (Legacy)",
-              "tooltip": "When enabled, the TOC may fall back to the first  tag and generic Chapter N titles\nif no header tags are present. Disable to avoid any fallback titles.",
+              "tooltip": "When enabled, the TOC may fall back to the first <p> tag and generic Chapter N titles\nif no header tags are present. Disable to avoid any fallback titles.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -17468,7 +17468,7 @@
             {
               "key": "skip_title_tag_translation",
               "label": "Skip Title Tag Translation",
-              "tooltip": "When enabled, HTML/XHTML  tags are preserved without translation.\nThis does not affect book metadata, visible headings, or image filenames.",
+              "tooltip": "When enabled, HTML/XHTML <title> tags are preserved without translation.\nThis does not affect book metadata, visible headings, or image filenames.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -17534,7 +17534,7 @@
             {
               "key": "use_title",
               "label": "Use Title Tag",
-              "tooltip": "When enabled, HTML/XHTML  tags are preserved without translation.\nThis does not affect book metadata, visible headings, or image filenames.",
+              "tooltip": "The opposite of Skip title tag translation: when on, HTML/XHTML <title> tags are translated.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -17683,7 +17683,7 @@
             {
               "key": "epub_layout_mode",
               "label": "EPUB Layout",
-              "tooltip": "Controls the internal folder structure of the compiled EPUB:\n\n• Auto — Detect the layout from the source EPUB and preserve it.\n  If the source uses OEBPS/Text/, the output will too.\n\n• EPUB2 — Force a legacy EPUB2-style structure (OEBPS/Text/).\n  Chapter files are placed under OEBPS/Text/ for compatibility\n  with older e-readers.\n\n• EPUB3 — Force a modern flat OEBPS/ structure.\n  Chapter files sit directly inside OEBPS/.\n\nDefault: Auto (falls back to EPUB3 if detection fails).",
+              "tooltip": "Controls the internal folder structure of the compiled EPUB:\n\n• Auto — Detect the layout from the source EPUB and preserve it.\nIf the source uses OEBPS/Text/, the output will too.\n\n• EPUB2 — Force a legacy EPUB2-style structure (OEBPS/Text/).\nChapter files are placed under OEBPS/Text/ for compatibility\nwith older e-readers.\n\n• EPUB3 — Force a modern flat OEBPS/ structure.\nChapter files sit directly inside OEBPS/.\n\nDefault: Auto (falls back to EPUB3 if detection fails).",
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
@@ -18437,7 +18437,7 @@
             {
               "key": "pdf_extraction_workers",
               "label": "Extraction Workers",
-              "tooltip": "Number of parallel PDF workers: the Rapid Workspace Compiler lays out this many shards of the book at once. Enter 1 through 12, or use Auto (half of the CPU cores).",
+              "tooltip": "Number of parallel PDF workers: the Rapid Workspace Compiler lays out this many shards of the book at once. Enter 1 up to the number of CPU cores, or use Auto (half of the CPU cores).",
               "type": "str",
               "widget": "str",
               "managed_by": "",
@@ -22065,7 +22065,7 @@
             {
               "key": "authnd_token_timeout",
               "label": "AuthND Token Timeout (s)",
-              "tooltip": "",
+              "tooltip": "Maximum seconds for one AuthND browser helper to load the NVIDIA page and acquire an hCaptcha token.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -22241,7 +22241,7 @@
             {
               "key": "preserve_asterisk_separator_lines",
               "label": "Keep Asterisk-only Lines as Text (Prevent <hr>)",
-              "tooltip": "When enabled, standalone lines containing three or more consecutive asterisks—such as *****—remain literal text instead of becoming an HTML &lt;hr&gt; element. Applies to both Markdown converters.",
+              "tooltip": "When enabled, standalone lines containing three or more consecutive asterisks—such as *****—remain literal text instead of becoming an HTML <hr> element. Applies to both Markdown converters.",
               "type": "bool",
               "widget": "bool",
               "managed_by": "",
@@ -22373,7 +22373,7 @@
             {
               "key": "authnd_token_concurrency",
               "label": "Token Concurrency",
-              "tooltip": "Automatically set AuthND token helper limits from CPU cores (token flows capped at 4, helper subprocesses capped at 8).",
+              "tooltip": "Maximum simultaneous AuthND browser token mint flows.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
@@ -22395,7 +22395,7 @@
             {
               "key": "authnd_token_subprocess_concurrency",
               "label": "Token Subprocess Limit",
-              "tooltip": "Automatically set AuthND token helper limits from CPU cores (token flows capped at 4, helper subprocesses capped at 8).",
+              "tooltip": "Maximum helper child processes AuthND may launch for token minting.",
               "type": "int",
               "widget": "int",
               "managed_by": "",
