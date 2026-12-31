@@ -778,7 +778,7 @@ async fn drive_access(st: &AppState) -> anyhow::Result<drive::DriveClient> {
     let client = drive_oauth_client(st).ok_or_else(|| anyhow::anyhow!("Enter your own OAuth client ID first."))?;
     let http = http_client();
     match drive::refresh_access_token(&http, &client, &refresh).await {
-        Ok(token) => Ok(drive::DriveClient::new(http, token)),
+        Ok(token) => Ok(drive::DriveClient::new(http, token).renewing(client, refresh)),
         Err(e) => {
             if drive::is_sign_in_required(&e) {
                 cfg_set(st, vec![("gdrive_refresh_token", json!(""))]);

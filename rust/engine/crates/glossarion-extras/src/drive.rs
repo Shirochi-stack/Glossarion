@@ -493,7 +493,45 @@ fn mime_for(path: &Path) -> &'static str {
 
 pub struct DriveClient {
     http: reqwest::Client,
-    token: String,
+    token: std::sync::Mutex<String>,
+    renewal: Option<(OAuthClient, String)>,
+}
+
+/// A dropped connection or a busy server: the same step is tried again after these waits.
+#[cfg(not(test))]
+const RETRY_WAITS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+#[cfg(test)]
+const RETRY_WAITS: &[Duration] = &[Duration::from_millis(5); 5];
+
+/// Drive could not be reached after every retry: the next file would fail the same way.
+#[derive(Debug)]
+struct ConnectionLost;
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The connection to Google Drive kept breaking. Sync again to send the rest; files that arrived are not sent twice.",
+        )
+    }
+}
+
+impl std::error::Error for ConnectionLost {}
+
+fn connection_lost(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<reqwest::Error>() { anyhow::Error::new(ConnectionLost) } else { e }
+}
+
+fn may_retry(answer: &Result<reqwest::Response>) -> bool {
+    match answer {
+        Ok(resp) => resp.status().as_u16() == 429 || resp.status().is_server_error(),
+        Err(e) => e.is::<reqwest::Error>(),
+    }
 }
 
 fn api_error(status: u16, action: &str) -> anyhow::Error {
@@ -509,7 +547,98 @@ fn api_error(status: u16, action: &str) -> anyhow::Error {
 
 impl DriveClient {
     pub fn new(http: reqwest::Client, token: String) -> Self {
-        Self { http, token }
+        Self { http, token: std::sync::Mutex::new(token), renewal: None }
+    }
+
+    /// Gets a new access token when Google ends this one (after an hour), so a long sync goes on.
+    pub fn renewing(mut self, client: OAuthClient, refresh: String) -> Self {
+        self.renewal = Some((client, refresh));
+        self
+    }
+
+    fn token(&self) -> String {
+        self.token.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    async fn send_once(&self, request: &reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let copy = || request.try_clone().ok_or_else(|| anyhow!("The request cannot be repeated."));
+        let resp = copy()?.bearer_auth(self.token()).send().await?;
+        let Some((client, refresh)) = self.renewal.as_ref().filter(|_| resp.status().as_u16() == 401) else {
+            return Ok(resp);
+        };
+        let fresh = refresh_access_token(&self.http, client, refresh).await?;
+        if let Ok(mut token) = self.token.lock() {
+            token.clone_from(&fresh);
+        }
+        Ok(copy()?.bearer_auth(fresh).send().await?)
+    }
+
+    /// One request; with `again` (it is safe to repeat) a dropped connection or a busy server gets more tries.
+    async fn send(&self, request: reqwest::RequestBuilder, again: bool) -> Result<reqwest::Response> {
+        let mut waits = if again { RETRY_WAITS } else { &[] }.iter();
+        loop {
+            let answer = self.send_once(&request).await;
+            if !may_retry(&answer) {
+                return answer;
+            }
+            match waits.next() {
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => return answer.map_err(connection_lost),
+            }
+        }
+    }
+
+    /// Sends the whole file to its upload address. After a dropped connection Drive is asked how much of it arrived,
+    /// so a file that did arrive is not sent again and no second copy is made.
+    async fn put_all(&self, location: &str, mime: &str, bytes: bytes::Bytes) -> Result<reqwest::Response> {
+        let size = bytes.len();
+        let mut waits = RETRY_WAITS.iter();
+        let mut request = self.http.put(location).header(reqwest::header::CONTENT_TYPE, mime).body(bytes.clone());
+        loop {
+            let answer = self.send_once(&request).await;
+            if let Ok(resp) = &answer {
+                let status = resp.status().as_u16();
+                if status == 308 {
+                    // "bytes=0-99": the first 100 bytes are there; no header: none
+                    let have = resp
+                        .headers()
+                        .get(reqwest::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.rsplit('-').next()?.parse::<usize>().ok())
+                        .map_or(0, |last| last + 1);
+                    if have >= size {
+                        bail!("Google Drive did not finish the upload.");
+                    }
+                    request = self
+                        .http
+                        .put(location)
+                        .header(reqwest::header::CONTENT_TYPE, mime)
+                        .header(reqwest::header::CONTENT_RANGE, format!("bytes {have}-{}/{size}", size - 1))
+                        .body(bytes.slice(have..));
+                    if waits.next().is_none() {
+                        return answer.map_err(connection_lost);
+                    }
+                    continue;
+                }
+                if !may_retry(&answer) {
+                    return if status == 200 || status == 201 { answer } else { Err(api_error(status, "upload the file")) };
+                }
+            } else if !may_retry(&answer) {
+                return answer;
+            }
+            let Some(wait) = waits.next() else {
+                return match answer {
+                    Ok(resp) => Err(api_error(resp.status().as_u16(), "upload the file")),
+                    Err(e) => Err(connection_lost(e)),
+                };
+            };
+            tokio::time::sleep(*wait).await;
+            request = self
+                .http
+                .put(location)
+                .header(reqwest::header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(bytes::Bytes::new());
+        }
     }
 
     async fn find_in_folder(&self, name: &str, parent: &str, folder: bool) -> Result<Option<DriveFile>> {
@@ -524,18 +653,13 @@ impl DriveClient {
             drive_q_escape(parent)
         );
         let fields = format!("files({FILE_FIELDS})");
-        let resp = self
-            .http
-            .get(format!("{API_BASE}/files"))
-            .bearer_auth(&self.token)
+        let resp = self.send(self.http.get(format!("{API_BASE}/files"))
             .query(&[
                 ("q", q.as_str()),
                 ("fields", fields.as_str()),
                 ("pageSize", "10"),
                 ("spaces", "drive"),
-            ])
-            .send()
-            .await?;
+            ]), true).await?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(api_error(status, "look for a file"));
@@ -556,13 +680,8 @@ impl DriveClient {
         if !valid_id(id) {
             return Ok(None);
         }
-        let resp = self
-            .http
-            .get(format!("{API_BASE}/files/{id}"))
-            .bearer_auth(&self.token)
-            .query(&[("fields", FILE_FIELDS)])
-            .send()
-            .await?;
+        let resp = self.send(self.http.get(format!("{API_BASE}/files/{id}"))
+            .query(&[("fields", FILE_FIELDS)]), true).await?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(None);
@@ -574,14 +693,9 @@ impl DriveClient {
     }
 
     async fn create_folder(&self, name: &str, parent: &str) -> Result<String> {
-        let resp = self
-            .http
-            .post(format!("{API_BASE}/files"))
-            .bearer_auth(&self.token)
+        let resp = self.send(self.http.post(format!("{API_BASE}/files"))
             .query(&[("fields", "id")])
-            .json(&json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent] }))
-            .send()
-            .await?;
+            .json(&json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent] })), false).await?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(api_error(status, "create a folder"));
@@ -639,20 +753,14 @@ impl DriveClient {
     ) -> Result<String> {
         let mime = mime_for(local);
         let init = match existing {
-            Some(id) if valid_id(id) => self
-                .http
-                .patch(format!("{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields=id"))
-                .bearer_auth(&self.token)
+            Some(id) if valid_id(id) => self.http.patch(format!("{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields=id"))
                 .header("X-Upload-Content-Type", mime)
                 .json(&json!({})),
-            _ => self
-                .http
-                .post(format!("{UPLOAD_BASE}/files?uploadType=resumable&fields=id"))
-                .bearer_auth(&self.token)
+            _ => self.http.post(format!("{UPLOAD_BASE}/files?uploadType=resumable&fields=id"))
                 .header("X-Upload-Content-Type", mime)
                 .json(&json!({ "name": name, "parents": [parent], "mimeType": mime })),
         };
-        let resp = init.send().await?;
+        let resp = self.send(init, true).await?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(api_error(status, "start the upload"));
@@ -666,18 +774,7 @@ impl DriveClient {
         if !location.starts_with("https://www.googleapis.com/") {
             bail!("Google Drive did not return an upload address.");
         }
-        let put = self
-            .http
-            .put(&location)
-            .bearer_auth(&self.token)
-            .header(reqwest::header::CONTENT_TYPE, mime)
-            .body(bytes)
-            .send()
-            .await?;
-        let status = put.status().as_u16();
-        if status != 200 && status != 201 {
-            return Err(api_error(status, "upload the file"));
-        }
+        let put = self.put_all(&location, mime, bytes.into()).await?;
         let payload: Value = put.json().await?;
         let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if !valid_id(&id) {
@@ -691,13 +788,8 @@ impl DriveClient {
         if !valid_id(id) {
             bail!("Google Drive did not return a file ID.");
         }
-        let resp = self
-            .http
-            .post(format!("{API_BASE}/files/{id}/permissions"))
-            .bearer_auth(&self.token)
-            .json(&json!({ "role": "reader", "type": "anyone" }))
-            .send()
-            .await?;
+        let resp = self.send(self.http.post(format!("{API_BASE}/files/{id}/permissions"))
+            .json(&json!({ "role": "reader", "type": "anyone" })), true).await?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(api_error(status, "share the file"));
@@ -710,13 +802,8 @@ impl DriveClient {
         if !valid_id(id) {
             return Ok(false);
         }
-        let resp = self
-            .http
-            .patch(format!("{API_BASE}/files/{id}"))
-            .bearer_auth(&self.token)
-            .json(&json!({ "trashed": true }))
-            .send()
-            .await?;
+        let resp = self.send(self.http.patch(format!("{API_BASE}/files/{id}"))
+            .json(&json!({ "trashed": true })), true).await?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(false);
@@ -881,8 +968,8 @@ pub async fn run_plan(
                 Ok(Some(f)) => target = Some(f),
                 Ok(None) => {}
                 Err(e) => {
-                    if is_sign_in_required(&e) {
-                        res.sign_in_lost = true;
+                    if is_sign_in_required(&e) || e.is::<ConnectionLost>() {
+                        res.sign_in_lost = is_sign_in_required(&e);
                         res.error = e.to_string();
                         res.finished = now();
                         return res;
@@ -915,8 +1002,8 @@ pub async fn run_plan(
                 state.insert(file_key, Value::String(id));
             }
             Err(e) => {
-                if is_sign_in_required(&e) {
-                    res.sign_in_lost = true;
+                if is_sign_in_required(&e) || e.is::<ConnectionLost>() {
+                    res.sign_in_lost = is_sign_in_required(&e);
                     res.error = e.to_string();
                     res.finished = now();
                     return res;
@@ -1025,5 +1112,52 @@ mod tests {
         assert!(remote.contains(&"MyBook/RAW/MyBook.epub".to_string()));
         assert!(!remote.iter().any(|r| r.ends_with("x.tmp")));
         assert!(plan.folders.contains(&vec!["MyBook".to_string(), "MyBook".to_string(), "images".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_upload_asks_drive_what_arrived_and_goes_on() {
+        // each script line answers one request: None drops the connection
+        async fn run(script: Vec<Option<&'static str>>) -> (Result<u16>, Vec<String>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!("http://{}/up", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for answer in script {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).to_lowercase();
+                        let Some(end) = text.find("\r\n\r\n") else { continue };
+                        let length = text.split("content-length: ").nth(1).map_or(0, |v| v.lines().next().unwrap().parse().unwrap());
+                        if n == 0 || got.len() >= end + 4 + length {
+                            let range = text.split("content-range: ").nth(1).map_or("", |v| v.lines().next().unwrap());
+                            seen.push(format!("{range}|{}", &text[end + 4..]));
+                            break;
+                        }
+                    }
+                    if let Some(answer) = answer {
+                        let reply = format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        sock.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+                seen
+            });
+            let client = DriveClient::new(reqwest::Client::new(), "t".into());
+            let status = client.put_all(&url, "text/html", bytes::Bytes::from_static(b"0123456789")).await.map(|r| r.status().as_u16());
+            let seen = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            (status, seen)
+        }
+        // it had arrived: only asked, never sent twice
+        let (status, seen) = run(vec![None, Some("200 OK")]).await;
+        assert_eq!((status.unwrap(), seen), (200, vec!["|0123456789".into(), "bytes */10|".into()]));
+        // half of it had arrived: only the rest goes
+        let (status, seen) = run(vec![None, Some("308 Resume\r\nRange: bytes=0-3"), Some("200 OK")]).await;
+        assert_eq!((status.unwrap(), seen[2].as_str()), (200, "bytes 4-9/10|456789"));
+        // it keeps breaking: a plain reason, and the sync stops there
+        let (status, _) = run(vec![None; 6]).await;
+        assert!(status.unwrap_err().is::<ConnectionLost>());
     }
 }

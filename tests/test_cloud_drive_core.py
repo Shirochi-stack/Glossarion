@@ -59,6 +59,7 @@ class FakeGoogle:
         self.revoked = []
         self.requests = []  # (method, path, query)
         self.token_calls = []
+        self.drop_before = self.drop_after = 0
         self.hold = None  # threading.Event: PUT waits for it
         self.held = threading.Event()
         self._n = 0
@@ -264,13 +265,26 @@ class FakeGoogle:
                                             "mime": self.headers.get("X-Upload-Content-Type") or ""}
                 return self._send(200, b"", {"Location": f"{fake.base}/upload/drive/v3/files?upload_id={upload_id}"})
 
+            def _drop(self):
+                import socket
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+
             def _put(self, upload_id, body):
+                if fake.drop_before:
+                    fake.drop_before -= 1        # the connection breaks and Drive has nothing of it
+                    return self._drop()
                 if fake.hold is not None:
                     fake.held.set()
                     fake.hold.wait(10)
                 session = fake.sessions.get(upload_id)
                 if session is None:
                     return self._send(404, {"error": {"code": 404}})
+                asked = self.headers.get("Content-Range", "").startswith("bytes */") and session["size"]
+                if asked and "done" in session:
+                    return self._send(200, fake.meta(session["done"]))
+                if asked and not session["data"]:
+                    return self._send(308, b"")
                 session["data"] += body
                 if len(session["data"]) < session["size"]:
                     return self._send(308, b"", {"Range": f"bytes=0-{len(session['data']) - 1}"})
@@ -283,7 +297,10 @@ class FakeGoogle:
                     fake.files[fid] = {"name": session["meta"]["name"], "mime": session["mime"],
                                        "parents": session["meta"].get("parents") or ["root"],
                                        "content": session["data"], "trashed": False}
-                del fake.sessions[upload_id]
+                session["done"] = fid
+                if fake.drop_after:
+                    fake.drop_after -= 1         # the file arrived, its answer did not
+                    return self._drop()
                 return self._send(200, fake.meta(fid))
 
         return Handler
@@ -560,7 +577,36 @@ def test_a_revoked_grant_stops_the_sync_and_asks_to_sign_in_again(google, tmp_pa
     assert not google.drive_requests()
 
 
-def test_a_network_failure_ends_in_the_result_not_an_exception(tmp_path):
+def test_a_dropped_connection_does_not_stop_the_sync_or_make_a_second_copy(google, tmp_path, monkeypatch):
+    """Owner 2026-12-31: chapter 228's connection broke after it was sent, and every chapter after it was left out."""
+    monkeypatch.setattr(gdc, "RETRY_WAITS", (0.01, 0.01, 0.01))
+    root = tmp_path / "Novel"
+    for n in range(5):
+        _write(root / f"ch{n}.html", b"chapter %d" % n)
+    google.drop_after = 1
+    result = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert result.ok and result.uploaded == 5, result
+    google.drop_before = 2
+    _write(root / "ch1.html", b"fixed")
+    again = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert again.ok and (again.updated, again.unchanged) == (1, 4), again
+    names = [f["name"] for f in google.files.values() if f["name"].endswith(".html")]
+    assert sorted(names) == [f"ch{n}.html" for n in range(5)]
+    # a big file goes on where it stopped
+    data = os.urandom(1000)
+    client, _ = _client(google, chunk_size=300)
+    google.drop_before = 1
+    sent = client.upload(_write(tmp_path / "big.bin", data), name="big.bin")
+    assert google.files[sent.id]["content"] == data
+    # one that keeps breaking ends the sync with a plain reason
+    google.drop_before = 99
+    _write(root / "ch2.html", b"fixed too")
+    lost = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert not lost.ok and "Sync again to send the rest" in lost.error, lost
+
+
+def test_a_network_failure_ends_in_the_result_not_an_exception(tmp_path, monkeypatch):
+    monkeypatch.setattr(gdc, "RETRY_WAITS", (0.01,))
     epub = _write(tmp_path / "Book.epub", b"x")
     import socket
 

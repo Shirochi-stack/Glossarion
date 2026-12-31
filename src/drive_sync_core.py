@@ -481,6 +481,10 @@ class DriveSyncRunner:
             if exc.code == "cancelled" or cancel.cancelled:
                 result.cancelled = True
                 result.error_code = "cancelled"
+            elif exc.code == "maybe_uploaded":
+                result.error = ("The connection to Google Drive kept breaking. Sync again to send the rest; files that "
+                                "arrived are not sent twice.")
+                result.error_code = exc.code
             else:
                 result.error, result.error_code = exc.message, exc.code
         except OSError as exc:
