@@ -189,7 +189,7 @@ def test_rename_delete_and_undo_bring_the_sheet_and_its_file_back(tmp_path):
             assert await screen.picture_action("Mira", order[1], "rename") == "Battle gear (night)"
             assert core.load_references(str(folder))[core.PICTURE_NAMES_KEY] == {order[1]: "Battle gear (night)"}
             tile = card.pictures.controls[1]
-            assert tile.tooltip.startswith("Reference sheet: Battle gear (night)\ndrawn by Glossarion")
+            assert tile.tooltip.message.startswith("Reference sheet: Battle gear (night)\ndrawn by Glossarion")
             assert core.picture_caption(screen.refs, "Mira", order[1]) == "Mira (Battle gear (night))"
             # an empty name brings the generated label back
             _answers(ctx, "")

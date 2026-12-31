@@ -64,8 +64,8 @@ from glossarion_mobile.ui.components.scroll_anchor import anchored_column
 from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.glossary.common import quiet
 from glossarion_mobile.ui.library import thumbs
-from glossarion_mobile.ui.library.book_pictures import menu_label
-from glossarion_mobile.ui.library.images_gallery import small_style
+from glossarion_mobile.ui.library.book_pictures import DISABLED_OPACITY, menu_label
+from glossarion_mobile.ui.library.images_gallery import small_style, text_color
 from glossarion_mobile.ui.responsive import SizeClass, is_wide
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
@@ -143,9 +143,7 @@ CARD_THUMB_BATCH = 24
 SEARCH_CARDS, SEARCH_STEP = 12, 6
 LOADING_CHARACTERS = "Loading characters…"
 #: the character search filters the cards this long after the typing stops
-SEARCH_DEBOUNCE = 0.2
-ADD_CHARACTER_LABEL = "+ Add character…"
-ADD_CHARACTER_TIP = "Add a character that is not in the glossary"
+SEARCH_DEBOUNCE = 0.15
 DELETE_CHARACTER_TIP = "Remove this character's reference images and profile"
 #: a folded character card's picture box (width, height): a 16:9 reference sheet fills it
 FOLDED_PICTURE = (114, 64)
@@ -664,26 +662,6 @@ def picture_sheets_submitter(ctx: Any, folder: str, title: str, bid: Any,
     return create
 
 
-def raw_names(entries: Sequence[dict]) -> dict:
-    """``{shown name, folded: its entries' original names}`` of the glossary: what the search finds besides the name."""
-    names: dict = {}
-    for entry in entries or ():
-        raw = str(entry.get("raw_name") or "")
-        names.setdefault(" ".join(str(entry.get("translated_name") or raw).split()).casefold(), []).append(raw)
-    return names
-
-
-def search_characters(names: Sequence[str], raws: dict, text: str) -> list:
-    """The ``names`` with every word of ``text`` (any order, any case) in the name or its original name."""
-    words = text.casefold().split()
-    found = []
-    for name in names:
-        both = "\n".join([name, *raws.get(name.casefold(), ())]).casefold()
-        if all(word in both for word in words):
-            found.append(name)
-    return found
-
-
 class _CharacterCard:
     """One character of the Characters tab (desktop ``CharacterCard``), folded by default: a row with the chevron,
     the first picture, the name, the glossary gender, the note, the status, the profile state, the Priority slider
@@ -1012,7 +990,7 @@ class _CharacterCard:
         self.add_button = ft.TextButton(content="Add own image…", key=f"ix-ref-img-{n}",
                                         on_click=lambda e: ctx.spawn(screen.add_images(n)))
         self.delete_button = ft.TextButton(content="🗑 Delete", key=f"ix-ref-delete-{n}", tooltip=DELETE_CHARACTER_TIP,
-                                           style=ft.ButtonStyle(color=ft.Colors.ERROR),
+                                           style=ft.ButtonStyle(color=text_color(ft.Colors.ERROR)),
                                            on_click=lambda e: ctx.spawn(screen.remove_character(n)))
         self.details = ft.Column([
             self.pictures, self.no_pictures, self.profile,
@@ -1038,6 +1016,7 @@ class _CharacterCard:
         self.profile.read_only = self.busy and n in screen.working
         for button in (self.replace_button, self.add_button, self.delete_button):
             button.disabled = self.busy
+        self.replace_button.content.opacity = DISABLED_OPACITY if self.busy else 1.0
         core = _core()
         empty = screen.replace_empty
         note = core.replace_art_note(empty)
@@ -1094,8 +1073,10 @@ class _CharacterCard:
                     ft.Container(content=menu, width=THUMB_PX, height=STRIP_HEIGHT - THUMB_PX - 4,
                                  alignment=ft.Alignment.CENTER_RIGHT),
                 ], spacing=2, tight=True),
-                tooltip=name_line + ("drawn by Glossarion" if state["drawn"] else "your image")
-                + " · tap: open · ⋯: actions · drag: reorder",
+                # shown by the mouse only: a tooltip that opens on a long press takes the drag away on a phone
+                tooltip=ft.Tooltip(message=name_line + ("drawn by Glossarion" if state["drawn"] else "your image")
+                                   + " · tap: open · ⋯: actions · drag: reorder",
+                                   trigger_mode=ft.TooltipTriggerMode.MANUAL),
                 key=f"ix-ref-thumb-{n}-{base}", ink=True,
                 on_click=lambda e, r=rel: screen.open_reference_image(r, n)))
         self.pictures.controls = tiles
@@ -2393,13 +2374,14 @@ class InteractiveImagesScreen(Screen):
         """The search field over the cards and + Add character… (an icon on phones). While it filters, a line says how
         many cards are shown; in the one-list layout, where the toolbar gives way to the cards found, that line has the
         job's status and Stop too."""
+        core = _core()
         self.search = ""          # what the cards are filtered by (spaces tidied)
         self.search_wait = 0      # the pause that may filter (a newer edit ends the older)
         self.search_focused = False
-        self.search_clear = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Clear search", size_constraints=HIT_TARGET,
+        self.search_clear = ft.IconButton(icon=ft.Icons.CLOSE, tooltip=core.CLEAR_SEARCH_LABEL, size_constraints=HIT_TARGET,
                                           visible=False, on_click=quiet(self.clear_search), key="ix-search-clear")
         self.search_field = ft.TextField(
-            hint_text="Search characters…", prefix_icon=ft.Icons.SEARCH, dense=True, expand=True, key="ix-search",
+            hint_text=core.CHARACTER_SEARCH_HINT.removeprefix("🔍 "), prefix_icon=ft.Icons.SEARCH, dense=True, expand=True, key="ix-search",
             suffix_icon=self.search_clear, size_constraints=ft.BoxConstraints(min_height=tokens.SIZES["hit_target"]),
             on_change=quiet(self.search_changed), on_focus=quiet(lambda: setattr(self, "search_focused", True)),
             on_blur=quiet(lambda: setattr(self, "search_focused", False)))
@@ -2407,9 +2389,9 @@ class InteractiveImagesScreen(Screen):
         def add(_e: Any = None) -> None:
             self.ctx.spawn(self.add_character())
 
-        self.add_button = ft.FilledTonalButton(content=ADD_CHARACTER_LABEL, tooltip=ADD_CHARACTER_TIP, on_click=add,
+        self.add_button = ft.FilledTonalButton(content=core.ADD_CHARACTER_LABEL, tooltip=core.ADD_CHARACTER_TIP, on_click=add,
                                                key="ix-ref-add")
-        self.add_icon = ft.IconButton(icon=ft.Icons.ADD, tooltip=ADD_CHARACTER_TIP, size_constraints=HIT_TARGET,
+        self.add_icon = ft.IconButton(icon=ft.Icons.ADD, tooltip=core.ADD_CHARACTER_TIP, size_constraints=HIT_TARGET,
                                       on_click=add, key="ix-ref-add-icon")
         small = ft.TextThemeStyle.LABEL_MEDIUM
         self.search_count = ft.Text("", theme_style=small, key="ix-search-count")
@@ -2468,8 +2450,7 @@ class InteractiveImagesScreen(Screen):
 
     def _filter_cards(self) -> None:
         """``shown_order`` for the current search; of the cards not made yet, the shown ones come first."""
-        self.shown_order = search_characters(self.card_order, raw_names(self.glossary_entries), self.search) \
-            if self.search else list(self.card_order)
+        self.shown_order = _core().characters_matching(self.glossary_entries, self.card_order, self.search)
         if self.search:
             shown = set(self.shown_order)
             self.cards_waiting.sort(key=lambda row: row[0] not in shown)
@@ -2865,8 +2846,8 @@ class InteractiveImagesScreen(Screen):
         elif self.book_loading or len(cards) < len(self.shown_order):
             cards.append(self.cards_loader)
         elif self.search and self.card_order and not cards:
-            cards = [ft.Row([hint_text(f'No character matches "{self.search}"', key="ix-search-none"),
-                             ft.TextButton(content="Clear search", on_click=quiet(self.clear_search),
+            cards = [ft.Row([hint_text(_core().no_character_match_text(self.search), key="ix-search-none"),
+                             ft.TextButton(content=_core().CLEAR_SEARCH_LABEL, on_click=quiet(self.clear_search),
                                            key="ix-search-none-clear")], wrap=True, spacing=8,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER)]
         self.refs_list.controls = cards or [hint_text(
@@ -3012,7 +2993,7 @@ class InteractiveImagesScreen(Screen):
         count = self.selected_count = len(self.selected_in_order())
         ticked = {name.casefold() for name in self.selected}
         hidden = count - sum(1 for name in self.shown_order if name.casefold() in ticked)
-        self.selection_text.value = f"{count} selected" + (f" ({hidden} hidden)" if hidden else "")
+        self.selection_text.value = _core().selection_count_text(count, hidden)
         self.clear_selection_button.disabled = count == 0
         self.select_all_button.disabled = count - hidden == len(self.shown_order)
         reason = self.build_reason() or (None if count else "Tick characters first")
@@ -3486,11 +3467,12 @@ class InteractiveImagesScreen(Screen):
 
     def _references_done(self, snap: Any) -> None:
         result = dict((getattr(snap, "result", None) or {}).get("references") or {})
-        error = getattr(snap, "error", None)
+        error, note = getattr(snap, "error", None), ""
         if result.get("note"):   # Create reference sheet
             status = result["note"]
             if result.get("failed"):
                 self.ctx.say(status)
+                note = status
         elif result:
             status = (
                 f"Done: {result.get('profiles', 0)} profile(s), {result.get('images', 0)} picture(s)"
@@ -3505,13 +3487,15 @@ class InteractiveImagesScreen(Screen):
         if error and not result:
             self.ctx.say(str(error))
         if self.folder:
-            self.ctx.spawn(self._load_after_job())
+            self.ctx.spawn(self._load_after_job(note))
 
-    async def _load_after_job(self) -> None:
-        """What the job wrote, then (after the usual pause) the profiles typed while it ran."""
+    async def _load_after_job(self, note: str = "") -> None:
+        """What the job wrote (``note``: what failed, for an open viewer: the page is behind it), then (after the usual
+        pause) the profiles typed while it ran."""
         await self.load_references()
-        if self.viewer is not None and self.viewer.sheet.open:
-            self.viewer.refresh_items()
+        if self.viewer is not None and self.viewer._remove_keys is not None \
+                and self.viewer.refresh_items() and note:
+            self.viewer.say(note)
         for name in self.drafts:
             self.ctx.spawn(self._autosave_after_pause(name, self._next_autosave(name)))
 
@@ -3540,17 +3524,20 @@ class InteractiveImagesScreen(Screen):
         self._render_refs()
 
     async def add_character(self) -> int:
-        """**+ Add character…**: asks for the name; a character that has a card is scrolled to instead."""
+        """**+ Add character…**: asks for the name; a character that has a card (also by its original name or an alias) is
+        scrolled to instead."""
         from glossarion_mobile.ui.glossary.common import prompt_text
 
         core = _core()
         if not self._need_idle_book():
             return 0
         folder = self.folder
-        name = await prompt_text(self.ctx, title="Add character", label="Character name", ok="Add")
+        name = await prompt_text(self.ctx, title=core.ADD_CHARACTER_TITLE, label="Character name", ok="Add")
         name = " ".join(str(name or "").split())
         if not name or folder != self.folder or not self._need_idle_book():
             return 0
+        spellings = core.glossary_name_map(self.glossary_entries)   # an original name or alias: its character
+        name = spellings.get(core.lookup_name(spellings, name), name)
         there = core.lookup_name(dict.fromkeys(self.card_order), name)
         if there is not None:
             await self.show_character(there)

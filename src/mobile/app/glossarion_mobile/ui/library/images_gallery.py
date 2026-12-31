@@ -71,8 +71,15 @@ def _caption(image: Any) -> str:
     return image.caption
 
 
+def text_color(color: Any) -> dict:
+    """A text button's own ``color``, greyed as the others while it is off (a plain colour stays when it is)."""
+    return {ft.ControlState.DISABLED: ft.Colors.with_opacity(0.38, ft.Colors.ON_SURFACE), ft.ControlState.DEFAULT: color}
+
+
 def small_style(**colors: Any) -> ft.ButtonStyle:
     """The compact buttons of the gallery, the viewer and the character cards."""
+    if "color" in colors:
+        colors["color"] = text_color(colors["color"])
     return ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=4), text_style=ft.TextStyle(size=12),
                           visual_density=ft.VisualDensity.COMPACT, **colors)
 
@@ -305,6 +312,8 @@ class ImagesGallery:
 
     async def load(self) -> list:
         """Read the book's images and glossary names (off the UI thread) and draw the grid; the thumbnails follow."""
+        if not self.closed:
+            self._adopt_jobs()   # a picture's action may have started one: it can be over before the next poll
         async with self._load_lock:   # one read after the other: the last one started is the last one shown
             return await self._load()
 
@@ -760,12 +769,15 @@ class ImagesGallery:
         if snap is None:
             return
         done, total = int(getattr(snap.progress, "completed", 0) or 0), int(getattr(snap.progress, "total", 0) or 0)
-        redraw = (getattr(snap.spec, "params", None) or {}).get("redraw_images")
-        if isinstance(redraw, dict):
-            files = list(redraw.get("files") or ())
+        params = getattr(snap.spec, "params", None) or {}
+        redraw, sheets = params.get("redraw_images"), _picture_sheets(params)
+        if isinstance(redraw, dict) or sheets:
             if str(getattr(snap.state, "value", snap.state)).endswith("STOPPING"):
                 self._say(STOPPING_NOTE)   # a picture that still finishes does not take the answer to Stop away
+            elif sheets:   # Create reference sheet
+                self._say(_core().CREATE_SHEET_DRAWING, stop=True)
             else:
+                files = list(redraw.get("files") or ())
                 self._say(self._redraw_text(done, total or len(files), redraw.get("prompt") is not None), stop=True)
         if (snap.id, done) != self._progress_seen:
             self._progress_seen = (snap.id, done)
@@ -799,6 +811,9 @@ class ImagesGallery:
                 note = str(told.get("summary") or getattr(snap, "error", "") or "")
             note += self._left_out if note else ""
             self._left_out = ""
+        elif _picture_sheets(params):   # Create reference sheet
+            note = str((result.get("references") or {}).get("note") or getattr(snap, "error", "")
+                       or "Stopped; the picture is unchanged.")
         else:
             for key, noun in (("fix_image", "fix"), ("regenerate_image", "regeneration")):
                 if key not in params and key not in result:
@@ -812,6 +827,8 @@ class ImagesGallery:
                     note = f"{file} was not {verb}: {one.get('error') or getattr(snap, 'error', '') or 'failed'}"
         self._say(note)
         await self.load()
+        if note and _picture_sheets(params) and self.viewer is not None and self.viewer._remove_keys is not None:
+            self.viewer.say(note)   # the gallery's note is behind it
 
     async def step_picture_version(self, image: Any, delta: int) -> Any:
         """◀ Previous / Next ▶ of a regenerated chapter picture: that version goes into the chapter.
@@ -849,9 +866,9 @@ class ImagesGallery:
 
     def viewer_items(self, image: Any) -> list:
         """The viewer's set: the gallery's current (filtered) list (↑ / ↓ go from character to character only from a
-        card)."""
+        card), also when ``image`` was replaced or deleted meanwhile (the viewer then shows the one at its place)."""
         items = self.visible()
-        return items if any(item.id == image.id for item in items) else [image]
+        return items if any(item.id == image.id for item in items) or not os.path.isfile(image.path) else [image]
 
     def close_viewer(self) -> None:
         viewer, self.viewer = self.viewer, None
@@ -942,6 +959,12 @@ def _is_chapter_picture(image: Any) -> bool:
     return image is not None and getattr(image, "kind", "image") == "image"
 
 
+def _picture_sheets(params: Any) -> Any:
+    """The pictures of a Create reference sheet job (its ``params``); None for every other job."""
+    references = (params or {}).get("references")
+    return references.get("pictures") if isinstance(references, dict) else None
+
+
 def _read_picture(path: str) -> tuple:
     """Blocking: ``(bytes or None, (width, height))`` of the picture ((0, 0) when it cannot be read)."""
     try:
@@ -1001,6 +1024,7 @@ class ImageViewer:
         self._load_serial = 0
         self._stamp: Any = None
         self._shown_path = ""
+        self._said = ("", "")   # the picture and what :meth:`say` told about it
         self._delete = delete
         self._use_version = use_version
         self._regenerate_image = regenerate_image
@@ -1173,6 +1197,7 @@ class ImageViewer:
 
     def show_image(self, image: Any, *, push: bool = True) -> None:
         """Show ``image`` (fitted) with its set, title and actions."""
+        self._said = ("", "")
         self.image = image
         self.items = self._host_items(image)
         if not any(_image_id(item) == _image_id(image) for item in self.items):
@@ -1189,8 +1214,11 @@ class ImageViewer:
         items = self._host_items(self.image)
         if _is_sheet(self.image):
             items = [item for item in items if os.path.isfile(item.path)]
-            if character:
-                items = [item for item in items if getattr(item, "character", "") == character] or items
+            own = [item for item in items if character and getattr(item, "character", "") == character]
+            if own:   # its place among them
+                items = own
+                before = [_image_id(item) for item in self.items if getattr(item, "character", "") == character]
+                index = before.index(_image_id(self.image)) if _image_id(self.image) in before else 0
         found = next((item for item in items if _image_id(item) == _image_id(self.image)), None)
         if found is None:
             items = [item for item in items if _image_id(item) != _image_id(self.image) and os.path.isfile(item.path)]
@@ -1444,6 +1472,8 @@ class ImageViewer:
         version = _is_version(image)
         if version:
             self.info.value = f"v{image.version + 1}: {image.chapter_title}" + (" (current)" if image.current else "")
+        if self._said[0] == image.path:   # read again: what was said stays
+            self.info.value = self._said[1]
         self.info.tooltip = self.info.value
         # Go to chapter: a chapter picture's; on a reference sheet (from the gallery) it shows why it cannot
         self.chapter_button.visible = self._go_to_chapter is not None and not other
@@ -1542,6 +1572,7 @@ class ImageViewer:
             return None
         if what in ("left", "right") and self.pictures.busy():
             return None
+        self._said = ("", "")
         result = await self.pictures.run_action(self.image.character, self.image.file, what, argument)
         if self._after_change is not None:
             try:
@@ -1558,14 +1589,21 @@ class ImageViewer:
             return None
         return self._go_to_chapter(self.image)
 
+    def say(self, text: str) -> None:
+        """``text`` in the line under the picture, until the next picture or action."""
+        self._said = (self.image.path, text)
+        self.info.value = self.info.tooltip = text
+        self._push(self.info)
+
     async def save_image(self) -> bool:
         """**💾 Save image…**; the line under the picture says how it went (a snackbar is behind the sheet)."""
         image = self.image
+        self._said = ("", "")   # how an earlier save went
+        self._show_details()
 
         def say(text: str) -> None:
             if self.image.path == image.path:   # (the same picture may have been read again meanwhile)
-                self.info.value = self.info.tooltip = text
-                self._push(self.info)
+                self.say(text)
 
         name = os.path.basename(str(getattr(image, "file", "") or ""))   # (a cropped copy's own name is a hash)
         same_type = os.path.splitext(name)[1].lower() == os.path.splitext(image.path)[1].lower()

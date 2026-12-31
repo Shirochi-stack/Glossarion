@@ -22,6 +22,7 @@ if str(SRC_DIR) not in sys.path:
 pytest.importorskip("flet")
 pytest.importorskip("interactive_images_core")
 
+import flet as ft  # noqa: E402
 import interactive_images_core as core  # noqa: E402
 import interactive_images_runner as runner  # noqa: E402
 
@@ -126,6 +127,13 @@ def test_a_picture_of_yours_becomes_a_reference_sheet(tmp_path, monkeypatch):
             assert spec.params["references"]["pictures"] == [[first, [0.0, 0.0, 0.5, 1.0]], [second, None]]
             assert core.STYLE_REFERENCE_CROPS_KEY not in _store   # for this request only
             assert screen.cards["Mira"].status.value == "working…" and not screen.stop_button.disabled
+            screen.set_card_open("Mira", True)
+            card = screen.cards["Mira"]
+            assert all(tile.tooltip.trigger_mode is ft.TooltipTriggerMode.MANUAL   # a long press drags the picture
+                       for tile in card.pictures.controls)
+            # its buttons below the pictures look off too
+            assert card.replace_button.disabled and card.replace_button.content.opacity < 0.5
+            assert card.delete_button.disabled and ft.ControlState.DISABLED in card.delete_button.style.color
             state = screen.pictures.state("Mira", second)
             entry = {str(i.key): i for i in picture_menu_items(state, lambda what: None, key="m")}["m-create_sheet"]
             assert entry.disabled and entry.content.tooltip == core.PICTURE_BUSY_NOTE
@@ -151,17 +159,62 @@ def test_a_picture_of_yours_becomes_a_reference_sheet(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_the_search_finds_words_in_the_name_and_the_original_name():
-    from glossarion_mobile.ui.tools.interactive_images import raw_names, search_characters
+def test_the_gallery_and_an_open_viewer_say_how_a_reference_sheet_went(tmp_path, monkeypatch):
+    """The Library's gallery has no status line of the Characters screen: a failed sheet said nothing there."""
+    import threading
 
-    names = ["Kim Mira", "Mira Stone", "Tomas"]
-    raws = raw_names([{"translated_name": "Kim Mira", "raw_name": "김미라", "description": "Tomas"},
-                      {"translated_name": "Tomas", "raw_name": "토마스"}])
-    assert search_characters(names, raws, "MIRA") == names[:2]
-    assert search_characters(names, raws, "mira kim") == names[:1]
-    assert search_characters(names, raws, "미라") == names[:1]
-    assert search_characters(names, raws, "토마 tom") == ["Tomas"]   # not the description
-    assert search_characters(names, raws, "zed") == []
+    import interactive_images_progress_core as ipc
+    from glossarion_mobile.ui.library.book_pictures import BookPictures
+    from glossarion_mobile.ui.library.images_gallery import ImagesGallery
+    from glossarion_mobile.ui.tools import interactive_images as ix
+
+    batch = _batch()
+    folder, (first, _second) = _book(tmp_path)
+    gate = threading.Event()
+    painter = batch.Painter(fail=("reference sheet of the character",), gate=lambda count: gate.wait(20))
+    monkeypatch.setattr(runner, "_default_client_factory", painter.factory)
+    monkeypatch.setattr(runner, "configure_image_key_pool", lambda config, log: None)
+
+    async def scenario():
+        u7 = batch._base()._u7()
+        config = {**batch._base().CONFIG, "delay": 0}
+        _conn, session = u7._tb()._fake_session("android")
+        ctx = u7._tools_ctx(session.page, jobs=batch.running_jobs(config, painter), store=dict(config))
+        ctx.page = None
+        pictures = BookPictures(ctx, str(folder), create_sheets=ix.picture_sheets_submitter(ctx, str(folder), "B", "b"))
+        gallery = ImagesGallery(ctx, str(folder), pictures=pictures)
+        await gallery.load()
+        gallery.set_chapter(ipc.GALLERY_SHEETS_KEY)
+        image = next(item for item in gallery.images if item.file == first)
+        viewer = gallery.open_viewer(image)
+        viewer._page, viewer._remove_keys = types.SimpleNamespace(), lambda: None   # it is on
+        monkeypatch.setattr(viewer, "_push", lambda *controls: None)
+
+        place = [item.file for item in gallery.images].index(first)
+
+        async def create():
+            before = pictures.crop_sheet
+            ctx.extras["answers"] = [True]
+            asking = asyncio.ensure_future(viewer.sheet_action("create_sheet"))
+            await batch._until(lambda: pictures.crop_sheet is not before)
+            await pictures.crop_sheet.loading
+            await pictures.crop_sheet.save()
+            await asking
+        await create()
+        assert gallery.note.value == core.CREATE_SHEET_DRAWING and gallery.stop_button.visible
+        assert viewer.create_sheet_button.disabled
+        gate.set()
+        await batch._until(lambda: "refused" in str(viewer.info.value))
+        assert "picture is unchanged" in gallery.note.value and not gallery.stop_button.visible
+        assert viewer.image.file == first and not viewer.create_sheet_button.disabled
+        painter.fail = ()
+        await create()
+        await batch._until(lambda: viewer.info.value == core.picture_sheet_note(1))
+        order = [rel for rel, _ in core.character_pictures(core.load_references(str(folder)), "Mira")]
+        assert gallery.note.value == viewer.info.value and viewer.image.file == order[place] != first
+        assert viewer._remove_keys is not None   # it stays open, on the sheet at the picture's place
+
+    asyncio.run(scenario())
 
 
 def test_the_search_filters_the_cards_and_keeps_ticks_and_drafts(tmp_path, monkeypatch):
@@ -242,11 +295,16 @@ def test_add_character_asks_for_the_name_and_goes_to_its_card(tmp_path):
         try:
             await screen.load_references()
             screen._scroll_to = scroll
+            next(e for e in screen.glossary_entries if e["translated_name"] == "Mira")["aliases"] = ["Lamp Girl"]
             screen.set_search("tomas")
-            ctx.extras["answers"] = [False, " mira ", "Zed  Marrow"]
+            ctx.extras["answers"] = [False, " mira ", "토마스", "lamp girl", "Zed  Marrow"]
             assert await screen.add_character() == 0 and screen.search == "tomas"   # cancelled
             assert await screen.add_character() == 0   # Mira has a card
             assert went[-1] == "ix-ref-Mira" and screen.search == "" and "Mira" in _names(screen)
+            for name in ("Tomas", "Mira"):   # the original name, an alias
+                screen.set_search("zzz")
+                assert await screen.add_character() == 0
+                assert went[-1] == f"ix-ref-{name}" and set(screen.refs["characters"]) == {"Mira"}
             screen.set_search("tomas")
             assert await screen.add_character() == 1
             assert went[-1] == "ix-ref-Zed Marrow" and "Zed Marrow" in _names(screen) and not screen.search

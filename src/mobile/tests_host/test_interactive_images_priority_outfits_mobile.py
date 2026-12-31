@@ -292,9 +292,9 @@ def test_an_open_card_shows_every_sheet_with_its_name(tmp_path):
             mira = screen.cards["Mira"]
             tiles = mira.pictures.controls
             assert len(tiles) == 3
-            labels = [t.tooltip.split("\n")[0] for t in tiles]
+            labels = [t.tooltip.message.split("\n")[0] for t in tiles]
             assert labels == [f"Reference sheet: {s['label']}" for s in plan]
-            assert all("drawn by Glossarion" in t.tooltip for t in tiles)
+            assert all("drawn by Glossarion" in t.tooltip.message for t in tiles)
             assert mira.art_button.content == "Regenerate art" and "reference sheets" in mira.art_button.tooltip
             # Tomas has no art: the tooltip says what Generate art draws
             assert screen.cards["Tomas"].art_button.tooltip == _ix().ART_TIP_NEW
@@ -313,7 +313,7 @@ def test_a_single_sheet_has_no_sheet_name(tmp_path):
             await screen.load_references()
             await _chars()._opened(screen, "Mira")
             [tile] = screen.cards["Mira"].pictures.controls
-            assert tile.tooltip.startswith("drawn by Glossarion")
+            assert tile.tooltip.message.startswith("drawn by Glossarion")
         finally:
             screen.dispose()
 

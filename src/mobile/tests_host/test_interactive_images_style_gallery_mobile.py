@@ -273,7 +273,6 @@ def test_the_viewer_and_the_picture_menu_save_the_file(tmp_path):
             await _batch()._until(lambda: ctx.files.saved)
             assert ctx.files.saved == [("save", path)] and viewer.info.value == "Image saved"
             ctx.files.saves = [SaveResult(False), SaveResult(False, error="disk full")]
-            viewer._show_details()
             assert not await viewer.save_image() and viewer.info.value == os.path.basename(path)   # cancelled
             assert not await viewer.save_image() and "disk full" in viewer.info.value
             # a card's ⋯ menu
