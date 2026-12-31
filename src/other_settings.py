@@ -8194,11 +8194,11 @@ def _create_prompt_management_section(self, parent):
     skip_title_tag_cb = self._create_styled_checkbox(
         "Skip title tag translation"
     )
-    skip_title_tag_cb.setToolTip(
+    skip_title_tag_cb.setToolTip(_wrapped_tooltip_html(
         "When enabled, HTML/XHTML <title> tags are preserved without "
         "translation.\nThis does not affect book metadata, visible headings, "
         "or image filenames."
-    )
+    ))
     skip_title_tag_cb.setChecked(
         bool(self.skip_title_tag_translation_var)
     )
@@ -8240,10 +8240,10 @@ def _create_prompt_management_section(self, parent):
     configure_title_prompt_btn.setFixedWidth(
         configure_title_prompt_btn.sizeHint().width() + 12
     )
-    configure_title_prompt_btn.setToolTip(
+    configure_title_prompt_btn.setToolTip(_wrapped_tooltip_html(
         "Configure the dedicated system prompt used only for a non-empty "
         "<title> in an otherwise image-only HTML/XHTML chapter."
-    )
+    ))
     configure_title_prompt_btn.clicked.connect(
         lambda: self.configure_image_only_title_tag_prompt()
     )
@@ -8465,10 +8465,10 @@ def _create_prompt_management_section(self, parent):
         self.use_p_tag_toc_fallback_var = self.config.get('use_p_tag_toc_fallback', False)
 
     p_fallback_cb = self._create_styled_checkbox("Use TOC fallback titles (Legacy)")
-    p_fallback_cb.setToolTip(
+    p_fallback_cb.setToolTip(_wrapped_tooltip_html(
         "When enabled, the TOC may fall back to the first <p> tag and generic Chapter N titles\n"
         "if no header tags are present. Disable to avoid any fallback titles."
-    )
+    ))
     try:
         p_fallback_cb.setChecked(bool(self.use_p_tag_toc_fallback_var))
     except Exception:
@@ -11018,7 +11018,7 @@ def _create_processing_options_section(self, parent):
     escape_snob_cb = self._create_styled_checkbox("Escape Markdown specials (escape_snob)")
     escape_snob_cb.setToolTip(
         "<qt><p style='white-space: normal; max-width: 32em; margin: 0;'>"
-        "When on, html2text escapes Markdown specials like (), [], * "
+        "When on, html2text escapes Markdown specials like (), [], *. "
         "Enable to avoid accidental formatting; disable for plainer text output."
         "</p></qt>"
     )

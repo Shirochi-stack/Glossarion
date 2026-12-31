@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { HelpText } from "../../components/HelpTip";
 import { Modal } from "../../components/Modal";
 import { ConfirmModal, type Question, QuestionModal, SelectDropdown, Toggle } from "../../components/controls";
 import type {
@@ -9,6 +10,7 @@ import type {
   InteractiveStylePicture, InteractiveStyles, JobInfo,
 } from "../../lib/api";
 import { isTauri, openFile, pickPaths } from "../../lib/platform";
+import { SHORT_HINTS } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { adoptExpandedPicture, CREATE_SHEET_JOB, EXPAND_STYLE_JOB, useWorkspace } from "../../state/workspace";
 import { PlaceholderTextModal } from "../glossary/PlaceholderTextModal";
@@ -90,12 +92,11 @@ function useBookRef(): string {
   return useWorkspace((s) => s.activeBookPath);
 }
 
-function Section({ title, children, hint }: { title: string; hint?: string; children: React.ReactNode }) {
+function Section({ title, children, hint, short }: { title: string; hint?: string; short?: string; children: React.ReactNode }) {
   return (
-    <section className="surface-card mb-5 rounded-[12px] p-5">
-      <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">{title}</div>
-      {hint && <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">{hint}</div>}
-      <div className="mt-3 space-y-3">{children}</div>
+    <section className="surface-card mb-4 rounded-[12px] px-5 py-3.5">
+      <HelpText label={title} full={hint} short={short} labelClass="text-[13.5px] font-medium tracking-[-0.01em] text-fg" />
+      <div className="mt-2.5 space-y-2.5">{children}</div>
     </section>
   );
 }
@@ -469,7 +470,7 @@ function NameModal({ title, hint, label, initial = "", maxLength, saveLabel, req
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
       <p className="mt-1.5 text-[12.5px] text-muted">{hint}</p>
       <input autoFocus aria-label={label} value={text} maxLength={maxLength}
-        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") onClose(); }}
+        onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.nativeEvent.isComposing) return; if (e.key === "Enter") save(); if (e.key === "Escape") onClose(); }}
         className="mt-3 w-full rounded-[7px] border border-hairline bg-card px-2.5 py-1.5 text-[13px] text-fg" />
       <div className="mt-5 flex justify-end gap-2">
         <button type="button" onClick={onClose} className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover">Cancel</button>
@@ -526,7 +527,7 @@ export function CharacterSearch({ value, onSearch }: { value: string; onSearch: 
       <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
       <input ref={box} aria-label="Search characters" className={`${FIELD} pr-7 pl-7`} placeholder="Search characters…" value={text}
         onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Escape" && text) { e.stopPropagation(); clear(); } }} />
+        onKeyDown={(e) => { if (e.key === "Escape" && text && !e.nativeEvent.isComposing) { e.stopPropagation(); clear(); } }} />
       {text && (
         <button type="button" aria-label="Clear the character search" title="Clear search" onClick={() => { clear(); box.current?.focus(); }}
           className="absolute top-1/2 right-2 -translate-y-1/2 text-muted hover:text-fg">
@@ -546,7 +547,7 @@ export function InteractivePromptsEditor({ api }: { api: Api }) {
     api.interactivePrompts().then((r) => setPrompts(r.prompts)).catch(() => setPrompts([]));
   }, [api]);
   return (
-    <Section title="Prompts" hint="The texts sent to the planner, the image model and the profile writer. The {placeholders} are filled in for each request.">
+    <Section title="Prompts" short={SHORT_HINTS.interactive_prompts} hint="The texts sent to the planner, the image model and the profile writer. The {placeholders} are filled in for each request.">
       <div>
         <button type="button" className={BTN} onClick={() => setPlaceholdersOpen(true)}>{PLACEHOLDER_TEXT_MENU_ACTION}</button>
       </div>
@@ -662,7 +663,7 @@ export function InteractiveStylesEditor({ api }: { api: Api }) {
     }
   };
   return (
-    <Section title="Interactive styles" hint="CSS only: every rule is scoped under a .glx- class. The planner may give paragraphs the classes the chosen style defines.">
+    <Section title="Interactive styles" short={SHORT_HINTS.interactive_styles} hint="CSS only: every rule is scoped under a .glx- class. The planner may give paragraphs the classes the chosen style defines.">
       <div className="flex flex-wrap items-center gap-2">
         <SelectDropdown label="Style preset" value={styles.active} onChange={pick} className="w-60"
           options={styles.presets.map((p) => ({ value: p.name, label: p.builtin ? p.name : `${p.name} (yours)` }))} />
@@ -1715,22 +1716,18 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
   });
   /** The card of `name` scrolled into view, also when the search hides it. */
   const goToCard = (name: string) => {
-    if (!shownNames.has(name)) setQuery("");
+    if (!shownRef.current.has(name)) setQuery("");
     setGoTo(name);
   };
-  /** + Add character…: a name that has a card goes to that card. */
+  /** + Add character…: a name that has a card (also its original name or an alias, which the engine knows) goes to that card. */
   const addCharacter = async (name: string) => {
     setAdding(false);
-    const find = (list: InteractiveCharacter[]) => list.find((c) => foldName(c.name) === foldName(name))?.name;
-    const there = find(refsRef.current?.characters ?? []);
-    if (there) {
-      goToCard(there);
-      return;
-    }
-    const added = find((await editRefs({ folder: bookRef, action: "add_character", name }))?.characters ?? []);
-    if (!added) return;
-    setQuery("");
-    setGoTo(added);
+    const cards = (refsRef.current?.characters ?? []).map((c) => c.name);
+    const card = cards.find((n) => foldName(n) === foldName(name))
+      ?? (await editRefs({ folder: bookRef, action: "add_character", name }))?.character;
+    if (!card) return;
+    if (!cards.includes(card)) setQuery("");   // a new one shows whatever was searched
+    goToCard(card);
   };
   // a card's job: Add additional art, Regenerate sheet (from…)
   const startCardJob = useCallback(async (names: string[], start: () => Promise<JobInfo>, pictures?: InteractiveGalleryItem[], fix?: boolean, style?: string, step?: GenerateStep, sheet?: boolean) => {
@@ -1961,7 +1958,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           void adoptExpandedPicture(api, mine.style)
             .then((items) => { setStyleDrawn(true); setStyleNote(sheet ? createSheetDone(items.length === 1) : EXPAND_STYLE_DONE); })
             .catch((e) => { setStyleDrawn(false); setStyleNote(e instanceof Error ? e.message : String(e)); });
-        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped: no reference sheet was created." : "Stopped: the art style reference is unchanged.");
+        } else if (job.state === "stopped") setStyleNote(sheet ? "Stopped; no reference sheet was created." : "Stopped; the art style reference is unchanged.");
         else setStyleNote(`${sheet ? "The reference sheet was not created" : "The art style reference was not expanded"}: ${job.error || "failed (see the log)"}`);
       } else if (!pictures && !worked.length && job.state === "failed") setError(job.error || "failed (see the log)");
       readRefs();
@@ -2138,7 +2135,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
         </h3>
       )}
       <div className="divide-y divide-[var(--hairline)]">
-        {pickRow && <div className="px-5 py-3.5">{pickRow}</div>}
+        {pickRow && <div className="px-5 py-2">{pickRow}</div>}
         {whichCharacters?.rows}
       </div>
     </section>
@@ -2389,7 +2386,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     <div className="grid grid-cols-1 gap-x-5 @4xl:grid-cols-[minmax(380px,2fr)_minmax(0,3fr)] @4xl:items-start">
     <div className="min-w-0" data-testid="characters-settings-column">
       {whichBox(pickRow)}
-      <Section title="Art style" hint={refs.style_reference_hint}>
+      <Section title="Art style" short={SHORT_HINTS.interactive_art_style} hint={refs.style_reference_hint}>
         <div className="flex flex-wrap items-center gap-3">
           <SelectDropdown label="Art style reference" value={choice} className="w-64"
             options={styleOptions} onChange={(v) => { startStyleNote(); setValue("interactive_images_style_reference", v); }} />
@@ -2493,7 +2490,7 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
           )}
           {cardJob?.style
             ? <span className="text-[12px] text-accent" data-testid="style-expand-note">{cardJob.style === CREATE_SHEET_JOB ? CREATE_SHEET_WORKING : EXPAND_STYLE_WORKING}</span>
-            : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped:") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
+            : styleNote && <span className={`text-[12px] ${styleDrawn || styleNote.startsWith("Stopped;") ? "text-muted" : "text-danger"}`} data-testid="style-expand-note">
               {styleNote}
               {styleDrawn && <> <button type="button" className="text-accent hover:underline" onClick={openGallery}>Open the gallery</button></>}
             </span>}
@@ -2513,15 +2510,15 @@ export function InteractiveReferencesEditor({ api, bookRef, whichCharacters }: {
     <section className="surface-card mb-5 flex min-w-0 flex-col rounded-[12px] p-5 @4xl:sticky @4xl:top-0 @4xl:z-10 @4xl:h-[calc(100vh-170px)] @4xl:min-h-[420px]"
       data-testid="characters-cards-column">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex-1 text-[13.5px] font-medium tracking-[-0.01em] whitespace-nowrap text-fg">Character references</div>
+          <div className="flex-1 whitespace-nowrap">
+            <HelpText label="Character references" short={SHORT_HINTS.interactive_references} labelClass="text-[13.5px] font-medium tracking-[-0.01em] text-fg"
+              full="Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too." />
+          </div>
           <GenerateReferencesSplit running={!!cardsJob} stopping={!!cardsJob?.stopping} disabled={busy} onGenerate={askReferences} onStop={stopCardJob} />
           <button type="button" className={BTN} title="The book's pictures and, under Reference sheets, the characters' pictures"
             onClick={() => setGalleryOpen(true)}>
             🖼 Gallery…
           </button>
-        </div>
-        <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
-          Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.
         </div>
         {refs.glossary_note && <div className="mt-0.5 text-[11.5px] text-muted" data-testid="glossary-note">{refs.glossary_note}</div>}
         <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -2698,7 +2695,7 @@ export function InteractiveImagesPanel({ whichCharacters }: { whichCharacters?: 
   if (!api) return null;
   return (
     <div data-testid="interactive-images-panel">
-      <Section title="Narration" hint="Reads each finished chapter aloud with the Text-to-Speech settings and adds a player to the chapter (and to the compiled EPUB).">
+      <Section title="Narration" short={SHORT_HINTS.interactive_narration} hint="Reads each finished chapter aloud with the Text-to-Speech settings and adds a player to the chapter (and to the compiled EPUB).">
         <div className="flex items-center justify-between gap-3">
           <span className="text-[12.5px] text-fg">Narrate chapters (TTS)</span>
           <Toggle label="Narrate chapters (TTS)" checked={config.interactive_images_tts === true}

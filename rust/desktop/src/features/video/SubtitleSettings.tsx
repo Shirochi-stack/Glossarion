@@ -3,8 +3,10 @@
 import { useEffect, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { SelectDropdown } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import { Modal, useEscape } from "../../components/Modal";
 import type { SettingMeta } from "../../lib/api";
+import { SHORT_DESCRIPTIONS, SHORT_HINTS } from "../../lib/shortDescriptions";
 import { FORMAT_KEY, styleSettings } from "../../lib/subtitleStyle";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
@@ -184,9 +186,10 @@ function OcrPrompts({ meta, locked }: ControlProps) {
       </button>
       {texts && createPortal(
         <Modal onClose={() => setTexts(null)} label={meta.label} maxWidth={760} className={PANEL}>
-          <h3 className="px-5 pt-5 text-[15px] font-semibold tracking-[-0.015em] text-fg">{meta.label}</h3>
+          <div className="px-5 pt-5">
+            <HelpText label={meta.label} full={meta.tooltip} short={SHORT_DESCRIPTIONS[meta.key]} labelClass="text-[15px] font-semibold tracking-[-0.015em] text-fg" />
+          </div>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-3">
-            <p className="text-[12.5px] leading-relaxed text-muted">{meta.tooltip}</p>
             {field(SYSTEM_PROMPT, "System prompt", 12)}
             {field(USER_PROMPT, "User prompt", 5)}
           </div>
@@ -246,10 +249,10 @@ export function SubtitlesIntro() {
   const goTo = useSettings((s) => s.goTo);
   return (
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-      <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-muted">
-        Video and audio files: what is translated, who transcribes, what is made, how the subtitles look and what reads picture
-        subtitles. The questions of a run change these too.
-      </p>
+      <div className="min-w-0 flex-1">
+        <HelpText label="Video and audio files" short={SHORT_HINTS.subtitles} labelClass="text-[13.5px] font-medium text-fg"
+          full="Video and audio files: what is translated, who transcribes, what is made, how the subtitles look and what reads picture subtitles. The questions of a run change these too." />
+      </div>
       <button type="button" className={SMALL_BUTTON} onClick={() => goTo("video_transcribe_backend")}>🔑 Transcription Keys</button>
       <button type="button" className={SMALL_BUTTON} onClick={() => goTo("qa_scan_keys")}>🔑 Vision Keys</button>
     </div>

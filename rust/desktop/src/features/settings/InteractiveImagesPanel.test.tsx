@@ -1994,11 +1994,30 @@ describe("Character search", () => {
     await waitFor(() => expect(visible().length).toBe(5));
     expect(api.editInteractiveReferences).not.toHaveBeenCalled();
     await type("vale", ["Mira Vale", "Tomas Vale"]);
-    api.editInteractiveReferences.mockResolvedValue({ ...cast, characters: [...cast.characters, ch("Newcomer")] });
+    api.editInteractiveReferences.mockResolvedValue({ ...cast, characters: [...cast.characters, ch("Newcomer")], character: "Newcomer" });
     add("Newcomer");
     await waitFor(() => expect(visible()).toContain("Newcomer"));
     expect(field().value).toBe("");
     expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "add_character", name: "Newcomer" });
+    // the original name or an alias: the engine answers with its character, whose card is there
+    api.editInteractiveReferences.mockResolvedValue({ ...cast, character: "Kael" });
+    await type("kael", ["Kael"]);
+    add("카엘");
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenLastCalledWith({ folder: "/books/a.epub", action: "add_character", name: "카엘" }));
+    await act(async () => {});
+    expect([field().value, visible()]).toEqual(["kael", ["Kael"]]);
+    await type("vale", ["Mira Vale", "Tomas Vale"]);
+    add("The Smith");
+    await waitFor(() => expect(visible().length).toBe(5));
+    expect(field().value).toBe("");
+    // the Enter that ends a Korean or Japanese syllable is not the one that saves
+    fireEvent.click(screen.getByRole("button", { name: ADD_CHARACTER_LABEL }));
+    const input = screen.getByLabelText("Character name");
+    fireEvent.change(input, { target: { value: "하" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(screen.getByRole("dialog", { name: "Add character" })).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.queryByRole("dialog", { name: "Add character" })).toBeNull();
   });
 
   it("finds a card that is not built yet among hundreds at once", async () => {

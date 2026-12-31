@@ -37,12 +37,12 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QLayout, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-# Context menus without the empty icon gutter (Progress Manager rows, the QA scanner's glossary
-# name review)
 #: an entry that cannot be used now: grey text (and icon), no hover highlight. After the :selected rule of a menu's sheet
 MENU_DISABLED_STYLE = ("QMenu::item:disabled, QMenu::item:disabled:selected { color: rgba(255, 255, 255, 80); "
                        "background-color: transparent; }")
 
+# Context menus without the empty icon gutter (Progress Manager rows, the QA scanner's glossary
+# name review)
 CONTEXT_MENU_STYLE = (
     "QMenu {"
     "  padding: 4px;"

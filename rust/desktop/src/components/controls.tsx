@@ -4,9 +4,12 @@ import { Check, ChevronDown, Eye, EyeOff, Plus, Search, X } from "lucide-react";
 import type { SettingMeta } from "../lib/api";
 import { Modal } from "./Modal";
 
-const fieldBase =
-  "h-8.5 rounded-[7px] border border-hairline bg-field px-3 text-[13px] text-fg outline-none transition-colors " +
+/** A field's height: a settings row sets --field-h to a lower one. */
+const fieldHeight = "h-[var(--field-h,34px)]";
+const fieldLook =
+  "rounded-[7px] border border-hairline bg-field px-3 text-[13px] text-fg outline-none transition-colors " +
   "focus:border-accent disabled:opacity-45";
+const fieldBase = `${fieldHeight} ${fieldLook}`;
 
 const ACRONYM_MAP: Record<string, string> = {
   ai: "AI", api: "API", apis: "APIs", aws: "AWS", b2: "B2", cjk: "CJK", cli: "CLI",
@@ -81,7 +84,7 @@ export function Segmented<T extends string>({ options, value, onChange, disabled
           aria-selected={o.value === value}
           disabled={disabled}
           onClick={() => onChange(o.value)}
-          className={`whitespace-nowrap rounded-[6px] px-3 py-1 text-[12.5px] font-medium transition-all duration-150 disabled:opacity-45 ${
+          className={`whitespace-nowrap rounded-[6px] px-3 py-[var(--segment-py,4px)] text-[12.5px] font-medium transition-all duration-150 disabled:opacity-45 ${
             o.value === value
               ? "bg-card text-fg shadow-[0_1px_3px_rgba(0,0,0,0.3)]"
               : "text-muted hover:text-fg"
@@ -132,6 +135,8 @@ export interface SelectOption {
   disabled?: boolean;
   /** Second line under the label (e.g. why it is disabled, or a download size). */
   detail?: string;
+  /** The hover text when it says more than `detail`. */
+  title?: string;
 }
 
 /** Custom portaled dropdown — never clipped by overflow-hidden or content-visibility! */
@@ -309,7 +314,7 @@ export function SelectDropdown({ options, value, onChange, disabled, label, clas
                 aria-selected={o.value === value}
                 aria-disabled={o.disabled || undefined}
                 disabled={o.disabled}
-                title={o.detail}
+                title={o.title || o.detail}
                 onClick={() => { onChange(o.value); setOpen(false); }}
                 className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   o.value === value ? "bg-accent-soft font-medium text-fg" : "text-fg/85 hover:bg-[var(--hairline)]"
@@ -395,7 +400,7 @@ export function TagListField({ label, value, onChange, disabled, renderItem, ref
             type="button"
             onClick={add}
             disabled={!draft.trim()}
-            className="flex h-8.5 items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            className={`flex ${fieldHeight} items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40`}
           >
             <Plus size={13} /> Add
           </button>
@@ -498,7 +503,7 @@ export function KeyValueField({ value, onChange, disabled }: {
               type="button"
               onClick={addTyped}
               disabled={!newKey.trim()}
-              className="flex h-8.5 items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+              className={`flex ${fieldHeight} items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40`}
             >
               <Plus size={13} /> Add
             </button>
@@ -571,7 +576,7 @@ export function KeyValueField({ value, onChange, disabled }: {
             type="button"
             onClick={add}
             disabled={!newKey.trim()}
-            className="flex h-8.5 items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            className={`flex ${fieldHeight} items-center gap-1 rounded-[7px] border border-hairline bg-card px-3 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40`}
           >
             <Plus size={13} /> Add
           </button>
@@ -760,7 +765,7 @@ function StringField({ meta, value, onChange, disabled, placeholder }: {
         aria-label={meta.label}
         spellCheck={false}
         rows={Math.min(8, Math.max(3, str.split("\n").length))}
-        className={`${fieldBase} h-auto w-full resize-y py-2 font-mono text-[12.5px] leading-relaxed`}
+        className={`${fieldLook} block w-full resize-y py-2 font-mono text-[12.5px] leading-relaxed`}
         value={text}
         placeholder={placeholder}
         disabled={disabled}

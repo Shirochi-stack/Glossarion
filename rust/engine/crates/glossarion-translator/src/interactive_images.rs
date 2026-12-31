@@ -2654,10 +2654,12 @@ impl<'a> SpellingIndex<'a> {
         gender_of(&self.entries_of(name))
     }
 
-    /// The original (raw) name of `name`'s entry (several entries: each once, ", " between them), '' when it has none.
+    /// The original (raw) name of the entry shown as `name` (several entries: each once, ", " between them), '' when it
+    /// has none. An entry that only has `name` as an alias is another character.
     pub fn raw_name(&self, name: &str) -> String {
+        let shown = fold(&norm_space(name));
         let mut raws: Vec<String> = Vec::new();
-        for e in self.entries_of(name) {
+        for e in self.entries_of(name).into_iter().filter(|e| fold(&e.display()) == shown) {
             let raw = norm_space(&e.raw);
             if !raw.is_empty() && !raws.contains(&raw) {
                 raws.push(raw);
@@ -2714,6 +2716,22 @@ pub fn glossary_name_map(entries: &[GEntry], refs: &References) -> Vec<(String, 
         }
     }
     names
+}
+
+/// The shown name of the glossary entry `typed` stands for (any case): its shown name, else its original (raw) name or an
+/// alias, the character rows first. None: the glossary does not have it.
+pub fn glossary_character(entries: &[GEntry], typed: &str) -> Option<String> {
+    let folded = fold(&norm_space(typed));
+    if folded.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&GEntry> = entries.iter().collect();
+    ordered.sort_by_key(|e| if e.kind.starts_with("char") { 0 } else { 1 });
+    ordered
+        .iter()
+        .find(|e| fold(&e.display()) == folded)
+        .or_else(|| ordered.iter().find(|e| entry_spellings(e).contains(&folded)))
+        .map(|e| e.display())
 }
 
 /// Display names of the glossary's characters (`{character_names}`), then the hand-added ones.
@@ -5633,6 +5651,27 @@ impl References {
         }
         self.characters.push((name.to_string(), Vec::new()));
         true
+    }
+
+    /// The name of the card shown as `name` (any case): a character, a profile or a "Not a visible thing" mark.
+    fn card_name(&self, name: &str) -> Option<String> {
+        let folded = fold(name);
+        let mut cards = self.characters.iter().map(|(n, _)| n).chain(self.profiles.iter().map(|(n, _)| n)).chain(&self.not_visible);
+        cards.find(|n| fold(n) == folded).cloned()
+    }
+
+    /// **+ Add character…**: the card of `typed`, the one that is there (its shown name, or the original name or an alias of
+    /// its glossary entry) or a new one. Its name ('' when `typed` is empty).
+    pub fn add_typed_character(&mut self, entries: &[GEntry], typed: &str) -> String {
+        let typed = norm_space(typed);
+        if let Some(name) = self.card_name(&typed) {
+            return name;
+        }
+        let name = glossary_character(entries, &typed).unwrap_or(typed);
+        self.card_name(&name).unwrap_or_else(|| {
+            self.add_character(&name);
+            name
+        })
     }
 
     /// Remove a character: its pictures (files too) and its profile.
@@ -11223,6 +11262,31 @@ mod tests {
         assert_eq!(g["Tomas"], "Male");
         assert_eq!(g["Kael"], "");
         assert_eq!(g["Rin"], "");
+    }
+
+    #[test]
+    fn a_typed_character_is_the_card_of_its_shown_original_or_other_name() {
+        let mut mira = entry("character", "Mira Vale", "미라", "", "");
+        mira.aliases = vec!["Lamp Girl".into(), "Hana".into()];
+        let entries = vec![entry("place", "Lamp Girl", "성", "", ""), mira, entry("character", "Hana", "하나", "", ""), entry("character", "Rin", "린", "", "")];
+        let mut refs = References::default();
+        refs.add_character("Mira Vale");
+        refs.set_profile("Hana", "Tall.");
+        let count = |refs: &References| refs.characters.len();
+        for typed in ["mira vale", " 미라 ", "Mira  Vale"] {
+            assert_eq!(refs.add_typed_character(&entries, typed), "Mira Vale", "{typed}");
+        }
+        // a shown name before another entry's alias, also for a card that has a profile only
+        assert_eq!(refs.add_typed_character(&entries, "hana"), "Hana");
+        assert_eq!(count(&refs), 1);
+        // no card yet: the glossary's name gets it, once; an unknown name is a new character
+        assert_eq!((refs.add_typed_character(&entries, "린"), refs.add_typed_character(&entries, "rin")), ("Rin".into(), "Rin".into()));
+        assert_eq!(count(&refs), 2);
+        assert_eq!(refs.add_typed_character(&entries, " New  One "), "New One");
+        assert_eq!((refs.add_typed_character(&entries, "  "), count(&refs)), (String::new(), 3));
+        // the search's original name is the card's own entry's, not that of an entry with this alias
+        let index = SpellingIndex::new(&entries);
+        assert_eq!((index.raw_name("hana"), index.raw_name("Mira Vale"), index.raw_name("Nobody")), ("하나".into(), "미라".into(), String::new()));
     }
 
     #[test]

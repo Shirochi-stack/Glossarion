@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Globe, LogIn, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import { ConfirmModal, SelectDropdown } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import type { AuthStart, AuthStatus, ProviderManifest } from "../../lib/api";
 import { getRemoteConfig, remoteModeAvailable, setRemoteConfig } from "../../lib/platform";
+import { SHORT_HINTS } from "../../lib/shortDescriptions";
 import { useWorkspace } from "../../state/workspace";
 import { authUnavailableReason } from "./authUnavailable";
 
@@ -391,27 +393,24 @@ export function ProvidersRemotePanel() {
       {/* Modular Providers (TOML) */}
       <section className="surface-card rounded-[12px] p-5">
         <div className={`flex flex-wrap items-center justify-between gap-2 ${providersOpen ? "mb-3" : ""}`}>
-          <button
-            type="button"
-            onClick={toggleProvidersOpen}
-            className="flex items-start gap-2 text-left group"
-          >
-            <span className="mt-0.5 text-muted group-hover:text-fg">
-              {providersOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-            </span>
-            <div>
-              <h3 className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                <Server size={15} className="text-accent" />
-                Modular Providers (User-Swappable TOML)
-                <span className="rounded-full bg-[var(--hairline)] px-2 py-0.5 text-[11px] font-medium text-muted tabular-nums">
-                  {providers.length}
-                </span>
-              </h3>
-              <p className="mt-0.5 text-[12px] text-muted">
-                Add any OpenAI-compatible proxy, LiteRouter, vLLM, or custom endpoint without rebuilding.
-              </p>
-            </div>
-          </button>
+          <div>
+            <HelpText name="Modular Providers" short={SHORT_HINTS.providers} lineClass="pl-[23px]"
+              label={(
+                <button type="button" onClick={toggleProvidersOpen} aria-expanded={providersOpen} className="group flex items-start gap-2 text-left">
+                  <span className="mt-0.5 text-muted group-hover:text-fg">
+                    {providersOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                  </span>
+                  <h3 className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.01em] text-fg">
+                    <Server size={15} className="text-accent" />
+                    Modular Providers (User-Swappable TOML)
+                    <span className="rounded-full bg-[var(--hairline)] px-2 py-0.5 text-[11px] font-medium text-muted tabular-nums">
+                      {providers.length}
+                    </span>
+                  </h3>
+                </button>
+              )}
+              full="Add any OpenAI-compatible proxy, LiteRouter, vLLM, or custom endpoint without rebuilding." />
+          </div>
           {providersOpen && (
             <div className="flex items-center gap-2">
               <button className={btnCls} onClick={() => void loadProviders()} disabled={loading}>

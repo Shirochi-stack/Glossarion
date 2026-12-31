@@ -465,14 +465,16 @@ def _is_reference(value: Any) -> bool:
 
 
 _TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>")
+_CLOSING_TAG = re.compile(r"</[A-Za-z][A-Za-z0-9]*\s*>")
 _BREAK = re.compile(r"(?i)<(?:br\s*/?|/p|/li|/div|/tr|/h[1-6]|/ul|/ol)\s*>")
 _ITEM = re.compile(r"(?i)<li\b[^>]*>")
 
 
 def plain_text(text: Any) -> str:
-    """Qt rich-text tooltips (``<qt><p>…<br>…``) as plain text; plain text passes through."""
+    """Qt rich-text tooltips (``<qt><p>…<br>…``) as plain text; plain text passes through, also with a tag it only
+    names (``the <title> tag``): rich text starts with a tag or closes one."""
     value = str(text or "")
-    if _TAG.search(value):
+    if _TAG.match(value.lstrip()) or _CLOSING_TAG.search(value):
         value = _BREAK.sub("\n", value)
         value = _ITEM.sub("• ", value)
         value = _TAG.sub("", value)

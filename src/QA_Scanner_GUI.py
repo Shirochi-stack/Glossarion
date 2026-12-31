@@ -3951,10 +3951,10 @@ class QAScannerMixin:
                 current_min_source_paragraph_tags
             )
             sdlxliff_min_source_paragraph_spinbox.setMinimumWidth(90)
-            sdlxliff_min_source_paragraph_spinbox.setToolTip(
+            sdlxliff_min_source_paragraph_spinbox.setToolTip(_wrapped_tooltip_html(
                 "Skips this SDLXLIFF tag-count check when the source file contains fewer "
                 "non-empty <p> and <li> text-unit tags than this value."
-            )
+            ))
             disable_wheel_event(sdlxliff_min_source_paragraph_spinbox)
             sdlxliff_min_source_paragraph_layout.addWidget(
                 sdlxliff_min_source_paragraph_spinbox

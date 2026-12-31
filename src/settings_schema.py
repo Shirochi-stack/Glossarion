@@ -909,7 +909,29 @@ LABEL_FIXES = {
 }
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
+# The first group replaces a text the generator took from a neighbouring control, that describes the inverted
+# desktop checkbox, or that holds a value only the running desktop dialog knows.
 TOOLTIP_OVERRIDES = {
+    "glossary_use_smart_filter": (
+        "On: only the useful parts of the text are sent to the extractor.\nOff: all text filtering is bypassed and the "
+        "entire novel is sent. Extremely expensive; use only for debugging edge cases."),
+    "qa_scanner_settings.sdlxliff_tag_retention_threshold": (
+        "How many of the source p and h1-h6 tags the output must keep. 1 = all of them (strict); 0.9 allows up to 10% "
+        "of them to be missing."),
+    "qa_scanner_settings.word_count_multipliers": (
+        "Expected translation length per source language (translated words ÷ source words). 1 = same length as the "
+        "source; 1.5 = 1.5x longer. Used when the automatic multipliers are off."),
+    "use_title": "The opposite of Skip title tag translation: when on, HTML/XHTML <title> tags are translated.",
+    "authnd_token_concurrency": "Maximum simultaneous AuthND browser token mint flows.",
+    "authnd_token_subprocess_concurrency": "Maximum helper child processes AuthND may launch for token minting.",
+    "authnd_token_timeout": (
+        "Maximum seconds for one AuthND browser helper to load the NVIDIA page and acquire an hCaptcha token."),
+    "gemini_safety_category_thresholds": (
+        "Gemini safety threshold of each category. Same as threshold = the Threshold dropdown."),
+    "extraction_workers": "Worker threads. Best kept at or below the number of CPU cores.",
+    "manga_settings.advanced.max_workers": "Maximum worker threads. Best kept at or below the number of CPU cores.",
+    "pdf_extraction_workers": (
+        "Number of parallel PDF page-range workers. Enter 1 up to the number of CPU cores, or use Auto."),
     # Refinement Prompt dialog › Enhanced tab
     "refinement_enhanced_system_prompt": (
         "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as "

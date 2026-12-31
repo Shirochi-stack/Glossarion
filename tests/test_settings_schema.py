@@ -420,3 +420,68 @@ def test_import_hygiene():
     result = subprocess.run([sys.executable, "-c", code, str(SRC)], capture_output=True, text=True,
                             env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_no_description_holds_a_placeholder_or_the_text_of_another_setting():
+    import settings_schema as schema
+
+    texts = {key: schema.spec(key).tooltip or '' for key in schema.keys()}
+    assert [key for key, text in texts.items() if '{…}' in text] == []
+    for key in ('qa_scanner_settings.sdlxliff_tag_retention_threshold', 'qa_scanner_settings.word_count_multipliers'):
+        assert texts[key] and texts[key] != texts['qa_scanner_settings.sdlxliff_tag_surplus_tolerance']
+    assert texts['use_title'] != texts['skip_title_tag_translation']
+    assert texts['authnd_token_concurrency'] != texts['authnd_token_concurrency_auto']
+
+
+def test_the_rust_descriptions_kept_their_line_breaks_and_tag_names():
+    import json
+    import re
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / 'rust/engine/crates/glossarion-core/src/taxonomy.json'
+    if not path.is_file():
+        import pytest
+        pytest.skip('no Rust sources')
+    texts = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            if 'key' in node and node.get('tooltip'):
+                texts[node['key']] = node['tooltip']
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(json.loads(path.read_text(encoding='utf-8')))
+    # an HTML entity, a lost tag name (two spaces) or a lost line break ("conversion.When")
+    garbled = re.compile(r'&(?:lt|gt|amp|nbsp);|\S  +\S|[a-z]{3}\.(?:When|Off|On|Auto|Full|Low|High)\b|Detected CPU cores: \d')
+    assert {key: text for key, text in texts.items() if garbled.search(text)} == {}
+    assert '<title>' in texts['skip_title_tag_translation']
+
+
+def test_no_desktop_tooltip_names_a_tag_in_plain_text():
+    """Qt takes a tooltip whose first tag it knows for rich text: "the <title> tag" ends at "the "."""
+    import ast
+    import re
+    from pathlib import Path
+
+    def text_of(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.JoinedStr):
+            return ''.join(part.value if isinstance(part, ast.Constant) else 'X' for part in node.values)
+        return ''
+
+    source = Path(__file__).resolve().parents[1] / 'src'
+    known = re.compile(r'^[^\n<]*<(?:title|p|li|h[1-6]|br|b|i|img|body|head|html|div|span|a|table|ul|ol|hr)\b[^>]*>')
+    found = []
+    for name in ('other_settings.py', 'QA_Scanner_GUI.py', 'GlossaryManager_GUI.py', 'translator_gui.py'):
+        for node in ast.walk(ast.parse((source / name).read_text(encoding='utf-8-sig'))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'setToolTip'
+                    and node.args):
+                text = text_of(node.args[0])
+                if not text.lstrip().startswith('<') and known.match(text) and '</' not in text:
+                    found.append((name, node.lineno, text[:60]))
+    assert found == []

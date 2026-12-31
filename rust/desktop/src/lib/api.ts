@@ -884,6 +884,8 @@ export interface InteractiveExpandedReferences {
 export interface InteractiveReferences {
   /** After replace_art: the pictures it put on the card. */
   added?: string[];
+  /** After add_character: the card of the typed name (the original name or an alias finds its character). */
+  character?: string;
   /** The glossary the characters come from (also when Glossary Mode keeps it out of translation). */
   glossary_note?: string;
   pick: InteractivePick;

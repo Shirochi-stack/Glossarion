@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, BookCopy, FolderOpen, Globe2, Lock, RefreshCw, RotateCcw, Save, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import { Modal } from "../../components/Modal";
 import {
   ApiError,
@@ -13,6 +14,7 @@ import {
   type UnifiedGlossaryStatus,
 } from "../../lib/api";
 import { pickGlossaryFile, pickPaths } from "../../lib/platform";
+import { SHORT_HINTS } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import {
   effectiveToggle,
@@ -39,20 +41,14 @@ const primaryBtn =
   "inline-flex items-center gap-1.5 rounded-[7px] bg-accent px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40";
 const inputCls = "rounded-[7px] border border-hairline bg-field px-2 py-1 text-[12.5px] text-fg";
 
-function Row({ label, hint, children, locked }: { label: string; hint?: string; children: ReactNode; locked?: string }) {
+/** `hint`: the description (`short`: its short version when it is long); `status`: what is set now, always shown. */
+function Row({ label, hint, short, status, children, locked }: { label: string; hint?: string; short?: string; status?: string; children: ReactNode; locked?: string }) {
   return (
-    <div className="flex items-start justify-between gap-4 border-b border-hairline py-2.5 last:border-b-0">
+    <div className="flex items-center justify-between gap-4 border-b border-hairline py-1.5 last:border-b-0">
       <div className="min-w-0">
-        <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
-          {label}
-          {locked && (
-            <span title={locked} className="inline-flex items-center text-muted">
-              <Lock size={11} />
-            </span>
-          )}
-        </div>
-        {hint && <div className="mt-0.5 text-[11.5px] text-muted">{hint}</div>}
-        {locked && <div className="mt-0.5 text-[11px] text-muted">{locked}</div>}
+        <HelpText label={label} full={hint} short={short} line={locked || status} labelClass="text-[12.5px] font-medium text-fg" lineClass="[overflow-wrap:anywhere]">
+          {locked && <Lock size={11} className="shrink-0 text-muted" aria-label="Locked" />}
+        </HelpText>
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -329,6 +325,7 @@ export function GlossaryFilesModal({
             </Row>
             <Row
               label="Fuzzy Auto-Mapping"
+              short={SHORT_HINTS.glossary_fuzzy_mapping}
               hint="When no glossary name matches exactly, take the closest one at or above the threshold."
               locked={lockText(locks.fuzzy_auto_mapping.value)}
             >
@@ -362,7 +359,7 @@ export function GlossaryFilesModal({
                 onChange={(v) => setValue("save_glossary_in_output", v)}
               />
             </Row>
-            <Row label="Manual Glossary Path" hint="The glossary a run uses for an input without its own glossary or auto-mapped file.">
+            <Row label="Manual Glossary Path" short={SHORT_HINTS.glossary_manual_path} hint="The glossary a run uses for an input without its own glossary or auto-mapped file.">
               <div className="flex items-center gap-1.5">
                 <span className="max-w-[320px] truncate text-[11.5px] text-muted" title={String(config.manual_glossary_path ?? "")}>
                   {String(config.manual_glossary_path ?? "") || "—"}
@@ -382,7 +379,7 @@ export function GlossaryFilesModal({
                 </button>
               </div>
             </Row>
-            <Row label="This book's glossary file" hint={bookSource || "Select a book on the Glossary page."}>
+            <Row label="This book's glossary file" status={bookSource || "Select a book on the Glossary page."}>
               <div className="flex items-center gap-1.5">
                 <span className="max-w-[320px] truncate text-[11.5px] text-muted" title={mappedFile ?? ""}>
                   {mappedFile || "—"}
@@ -505,11 +502,8 @@ export function GlossaryFilesModal({
 
         {tab === "unified" && (
           <div>
-            <p className="mb-2 text-[12px] text-muted">
-              One deduplicated glossary shared by every novel, kept per source and target language. It is updated at the
-              start and end of each glossary run and sent alongside the main glossary with the same compression settings.
-            </p>
-            <Row label="Enable Unified Glossary">
+            <Row label="Enable Unified Glossary" short={SHORT_HINTS.glossary_unified}
+              hint="One deduplicated glossary shared by every novel, kept per source and target language. It is updated at the start and end of each glossary run and sent alongside the main glossary with the same compression settings.">
               <Toggle
                 label="Enable Unified Glossary"
                 checked={Boolean(config.enable_unified_glossary ?? false)}
@@ -531,7 +525,7 @@ export function GlossaryFilesModal({
                 onChange={(v) => setValue("unified_glossary_source_language", v)}
               />
             </Row>
-            <Row label="Combine all languages" hint="(Workaround if auto-detection fails: one glossary_unified.csv for every source language)">
+            <Row label="Combine all languages" short={SHORT_HINTS.glossary_combine_languages} hint="(Workaround if auto-detection fails: one glossary_unified.csv for every source language)">
               <Toggle
                 label="Combine all languages"
                 checked={Boolean(config.unified_glossary_combine_all_languages ?? false)}

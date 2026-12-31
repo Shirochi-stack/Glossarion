@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Cloud, ExternalLink, Link2, Trash2 } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
 import type { DriveState, ShareConsent, ShareState } from "../../lib/api";
+import { SHORT_HINTS, SHORT_SHARE } from "../../lib/shortDescriptions";
 import { useWorkspace } from "../../state/workspace";
 
 const inputCls =
@@ -17,12 +19,12 @@ export function formatExpiry(seconds: number): string {
   return `${Math.round(seconds / 60)} min`;
 }
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+/** `hint`: the description (`short`: its short version when it is long); `status`: the state now, always shown. */
+function Row({ label, hint, short, status, children }: { label: string; hint?: string; short?: string; status?: string; children: React.ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 py-1.5">
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1">
       <div className="min-w-[180px] flex-1">
-        <div className="text-[13px] font-medium text-fg">{label}</div>
-        {hint && <div className="text-[11.5px] text-muted">{hint}</div>}
+        <HelpText label={label} full={hint} short={short} line={status} labelClass="text-[13px] font-medium text-fg" />
       </div>
       <div className="flex items-center gap-2">{children}</div>
     </div>
@@ -117,12 +119,13 @@ export function CloudSharingPanel() {
       {error && <div className="rounded-[8px] border border-danger/40 bg-danger/10 px-3 py-2 text-[12.5px] text-danger">{error}</div>}
       {note && <div className="rounded-[8px] border border-hairline bg-field px-3 py-2 text-[12.5px] text-fg">{note}</div>}
 
-      <section className="surface-card rounded-[12px] p-5">
-        <h3 className="flex items-center gap-2 text-[14px] font-semibold text-fg"><Cloud size={15} className="text-accent" />Google Drive sync</h3>
-        <p className="mt-0.5 text-[12px] text-muted">Uploads a book&rsquo;s compiled EPUB or output folder to your own Drive. Only files this app creates are visible to it.</p>
+      <section className="surface-card rounded-[12px] px-5 py-3.5">
+        <HelpText name="Google Drive sync" short={SHORT_HINTS.drive_sync}
+          label={<h3 className="flex items-center gap-2 text-[14px] font-semibold text-fg"><Cloud size={15} className="text-accent" />Google Drive sync</h3>}
+          full="Uploads a book’s compiled EPUB or output folder to your own Drive. Only files this app creates are visible to it." />
         {drive && (
-          <div className="mt-3">
-            <Row label="Account" hint={drive.signin.phase === "waiting" ? "Finish signing in in your browser..." : drive.signin.message || undefined}>
+          <div className="mt-2">
+            <Row label="Account" status={drive.signin.phase === "waiting" ? "Finish signing in in your browser..." : drive.signin.message || undefined}>
               {drive.signed_in ? (
                 <button className={btnCls} disabled={!!busy} onClick={() => void run("signout", async () => setDrive(await api!.driveSignOut()))}>Sign out</button>
               ) : (
@@ -137,7 +140,7 @@ export function CloudSharingPanel() {
                 options={drive.modes.map(([value, label]) => ({ value, label }))}
                 onChange={(v) => void run("drive-mode", async () => setDrive(await api!.driveSettings({ mode: v })))} />
             </Row>
-            <Row label="Drive folder" hint={drive.folder.note}>
+            <Row label="Drive folder" short={SHORT_HINTS.drive_folder} hint={drive.folder.note}>
               <input className={`${inputCls} w-[240px]`} defaultValue={drive.folder.value} placeholder={drive.folder.default} aria-label="Drive folder"
                 onBlur={(e) => void run("drive-folder", async () => setDrive(await api!.driveSettings({ folder: e.target.value })))} />
             </Row>
@@ -154,7 +157,7 @@ export function CloudSharingPanel() {
               </div>
             )}
             <div className={inputBlock}>
-              <Row label="Sync a book now" hint={drive.last_sync ? `Last: ${drive.last_sync.summary}` : "Nothing synced yet."}>
+              <Row label="Sync a book now" status={drive.last_sync ? `Last: ${drive.last_sync.summary}` : "Nothing synced yet."}>
                 <SelectDropdown label="Book to sync" className="w-[240px]" value={book?.id ?? ""}
                   options={books.map((b) => ({ value: b.id, label: b.title }))} onChange={pickBook} />
                 <button className={btnCls} disabled={!!busy || !drive.signed_in || !book}
@@ -167,14 +170,15 @@ export function CloudSharingPanel() {
         )}
       </section>
 
-      <section className="surface-card rounded-[12px] p-5">
-        <h3 className="flex items-center gap-2 text-[14px] font-semibold text-fg"><Link2 size={15} className="text-accent" />Share file via link</h3>
-        <p className="mt-0.5 text-[12px] text-muted">Upload a book file to a hosting service and get a link. Each service must be turned on once after reading its notice.</p>
+      <section className="surface-card rounded-[12px] px-5 py-3.5">
+        <HelpText name="Share file via link" short={SHORT_HINTS.share_link}
+          label={<h3 className="flex items-center gap-2 text-[14px] font-semibold text-fg"><Link2 size={15} className="text-accent" />Share file via link</h3>}
+          full="Upload a book file to a hosting service and get a link. Each service must be turned on once after reading its notice." />
         {share && (
-          <div className="mt-3">
-            <div className="grid gap-1.5">
+          <div className="mt-2">
+            <div className="grid">
               {share.providers.map((p) => (
-                <Row key={p.id} label={p.label} hint={`${p.operator} (${p.country})${p.e2ee ? ", end-to-end encrypted" : ""}. ${p.retention}`}>
+                <Row key={p.id} label={p.label} short={SHORT_SHARE[p.id]} hint={`${p.operator} (${p.country})${p.e2ee ? ", end-to-end encrypted" : ""}. ${p.retention}`}>
                   <Toggle label={`Use ${p.label}`} checked={p.enabled && p.consented}
                     onChange={(v) => {
                       if (v && !p.consented) { void run("consent-load", async () => setConsent(await api!.shareConsent(p.id))); return; }
@@ -185,21 +189,21 @@ export function CloudSharingPanel() {
             </div>
             <div className={inputBlock}>
               <Row label="Litterbox keeps files for">
-                <SelectDropdown label="Litterbox time" className="w-[160px]" value={share.settings.litterbox_time}
+                <SelectDropdown label="Litterbox time" className="w-[180px]" value={share.settings.litterbox_time}
                   options={share.litterbox_times.map(([value, label]) => ({ value, label }))}
                   onChange={(v) => void run("lb", async () => setShare(await api!.shareSettings({ litterbox_time: v })))} />
               </Row>
               <Row label="Send link expires after">
-                <SelectDropdown label="Send expiry" className="w-[160px]" value={String(share.settings.send_expire)}
+                <SelectDropdown label="Send expiry" className="w-[180px]" value={String(share.settings.send_expire)}
                   options={share.send_expiry_choices.map((s) => ({ value: String(s), label: formatExpiry(s) }))}
                   onChange={(v) => void run("send-e", async () => setShare(await api!.shareSettings({ send_expire: Number(v) })))} />
               </Row>
               <Row label="Send link downloads">
-                <SelectDropdown label="Send downloads" className="w-[160px]" value={String(share.settings.send_downloads)}
+                <SelectDropdown label="Send downloads" className="w-[180px]" value={String(share.settings.send_downloads)}
                   options={share.send_download_choices.map((n) => ({ value: String(n), label: String(n) }))}
                   onChange={(v) => void run("send-d", async () => setShare(await api!.shareSettings({ send_downloads: Number(v) })))} />
               </Row>
-              <Row label="pixeldrain API key" hint={share.settings.pixeldrain_key_set ? "A key is saved." : "Required for pixeldrain uploads."}>
+              <Row label="pixeldrain API key" status={share.settings.pixeldrain_key_set ? "A key is saved." : "Required for pixeldrain uploads."}>
                 <input className={`${inputCls} w-[220px]`} type="password" value={pixelKey} aria-label="pixeldrain API key" placeholder="API key"
                   onChange={(e) => setPixelKey(e.target.value)} />
                 <button className={btnCls} disabled={!!busy || !pixelKey}

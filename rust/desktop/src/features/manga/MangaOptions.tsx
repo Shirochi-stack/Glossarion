@@ -7,6 +7,8 @@ import { FolderOpen, SlidersHorizontal, X } from "lucide-react";
 import type { MangaOptionChoice, MangaOptionsView, SettingMeta } from "../../lib/api";
 import { pickPaths } from "../../lib/platform";
 import { SelectDropdown, SettingControl, Toggle, useDismiss, type SelectOption } from "../../components/controls";
+import { HelpText } from "../../components/HelpTip";
+import { SHORT_HINTS, SHORT_MANGA_CHOICES, shortLine } from "../../lib/shortDescriptions";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { formatMb } from "./format";
@@ -47,11 +49,11 @@ const K = {
 function choiceDetail(c: MangaOptionChoice): string | undefined {
   if (!c.available) return c.reason || "Not available on this system";
   if (c.download_bytes > 0) return `${formatMb(c.download_bytes)} download`;
-  return c.description || undefined;
+  return shortLine(c.description ?? "", SHORT_MANGA_CHOICES[c.value]) || undefined;
 }
 
 const toSelectOptions = (choices: MangaOptionChoice[]): SelectOption[] =>
-  choices.map((c) => ({ value: c.value, label: c.label, disabled: !c.available, detail: choiceDetail(c) }));
+  choices.map((c) => ({ value: c.value, label: c.label, disabled: !c.available, detail: choiceDetail(c), title: c.available ? c.description : undefined }));
 
 function textMeta(key: string, label: string, opts: { secret?: boolean; type?: string; min?: number; max?: number } = {}): SettingMeta {
   return {
@@ -98,25 +100,25 @@ function ChoiceList({ label, choices, value, onChange }: {
   );
 }
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+/** `inline`: a small control (number, dropdown) at the right edge of the label's line when it fits there. */
+function Row({ label, hint, short, status, inline = false, children }: {
+  label: string; hint?: string; short?: string; status?: string; inline?: boolean; children: ReactNode;
+}) {
   return (
-    <div className="space-y-1.5">
-      <div className="text-[12px] font-medium text-fg">{label}</div>
-      {children}
-      {hint && <div className="text-[11px] leading-snug text-muted">{hint}</div>}
+    <div className={inline ? "flex flex-wrap items-center gap-x-3 gap-y-1" : "space-y-1"}>
+      <div className="min-w-0 grow basis-36">
+        <HelpText label={label} full={hint} short={short} line={status} labelClass="text-[12px] font-medium text-fg" />
+      </div>
+      <div className={inline ? "flex max-w-full" : ""}>{children}</div>
     </div>
   );
 }
 
-function ToggleRow({ label, checked, onChange, hint }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string }) {
+function ToggleRow({ label, checked, onChange, hint, short }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string; short?: string }) {
   return (
-    <div>
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-[12px] font-medium text-fg">{label}</span>
-        <Toggle label={label} checked={checked} onChange={onChange} />
-      </div>
-      {hint && <div className="mt-1 text-[11px] leading-snug text-muted">{hint}</div>}
-    </div>
+    <Row label={label} hint={hint} short={short} inline>
+      <Toggle label={label} checked={checked} onChange={onChange} />
+    </Row>
   );
 }
 
@@ -196,7 +198,7 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
   const replicateFields = (
     <>
       {text(K.replicateKey, "Replicate API key", { secret: true })}
-      <Row label="Cloud model">
+      <Row label="Cloud model" inline>
         <SelectDropdown
           label="Cloud inpainting model"
           options={toSelectOptions(view.cloud_inpaint_models)}
@@ -206,12 +208,12 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
       </Row>
       {cloudModel === "custom" && <Row label="Custom model version">{text(K.cloudVersion, "Custom model version")}</Row>}
       <Row label="Cloud prompt">{text(K.cloudPrompt, "Cloud inpainting prompt")}</Row>
-      <Row label="Timeout (seconds)">{text(K.cloudTimeout, "Cloud timeout", { type: "int", min: 1 })}</Row>
+      <Row label="Timeout (seconds)" inline>{text(K.cloudTimeout, "Cloud timeout", { type: "int", min: 1 })}</Row>
     </>
   );
 
   return (
-    <div className="space-y-4 p-4">
+    <div className="space-y-3 p-4 [--field-h:28px]">
       {error && <div className="rounded-[7px] bg-danger/10 px-3 py-1.5 text-[12px] text-danger">{error}</div>}
 
       <Section title="Bubble detection">
@@ -323,7 +325,7 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
               <ChoiceList label="Cleaning method" choices={view.inpaint_methods} value={method} onChange={(v) => void set(K.inpaintMethod, v)} />
             </Row>
             {(method === "local" || method === "hybrid") && (
-              <Row label="Local inpainting model">
+              <Row label="Local inpainting model" inline>
                 <SelectDropdown
                   label="Local inpainting model"
                   options={toSelectOptions(view.local_inpaint_models)}
@@ -335,7 +337,7 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
             {(method === "local" || method === "hybrid") && view.local_model_file && (
               <Row
                 label="Model file"
-                hint={str(view.local_model_file.key) ? "Runs as a LaMa-style ONNX inpainter (image 0-1, mask 0/1)." : view.local_model_file.note}
+                status={str(view.local_model_file.key) ? "Runs as a LaMa-style ONNX inpainter (image 0-1, mask 0/1)." : view.local_model_file.note}
               >
                 <div className="flex items-center gap-2">
                   {text(view.local_model_file.key, "Inpainting model file")}
@@ -356,6 +358,7 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
                   label="Use a custom image edit endpoint"
                   checked={bool(K.useCustomEdit)}
                   onChange={(v) => void set(K.useCustomEdit, v)}
+                  short={SHORT_HINTS.manga_custom_edit_endpoint}
                   hint="Off or blank: the Image Gen / Edit key pool is used, or the main model when that pool is off."
                 />
                 {bool(K.useCustomEdit) && (
