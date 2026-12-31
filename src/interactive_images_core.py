@@ -6241,6 +6241,20 @@ def characters_matching(entries, names, query):
     return out
 
 
+def character_to_add(entries, names, typed):
+    """**+ Add character…** with the name ``typed``: ``(name, its card)``. ``names`` are the cards; a shown name comes
+    first, then an original (raw) name or alias of a glossary character stands for that character, in any case. The
+    card is None when there is none yet: ``name`` is then the one to add."""
+    names = names or ()
+    there = lookup_name(names, typed)
+    if there is None:
+        spellings = glossary_name_map(entries)
+        spelling = lookup_name(spellings, typed)
+        typed = spellings[spelling] if spelling is not None else typed
+        there = lookup_name(names, typed)
+    return there or typed, there
+
+
 def no_character_match_text(query):
     return f'No character matches "{query}"'
 

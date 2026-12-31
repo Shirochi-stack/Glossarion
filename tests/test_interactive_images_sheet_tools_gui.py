@@ -3,6 +3,7 @@ the picture viewer (fit, zoom, pan, ← / → / ↑ / ↓, the sheet actions), R
 gallery's Reference sheets and the wrapped tooltips of the Interactive Images windows."""
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -504,3 +505,28 @@ def test_a_menu_entry_that_cannot_be_used_is_grey_and_not_highlighted(book):
     for style in (ixg.CARD_MENU_STYLE, CONTEXT_MENU_STYLE):
         (off, off_active), (on, on_active) = looks(style)
         assert off == off_active and on != on_active == '#17a2b8', style
+
+
+def test_a_stopped_reference_sheet_leaves_no_working_card(book, questions):
+    _owner_, editor, _plan, rels, _tomas = _editor(book)
+    painter = _painted(editor, release=threading.Event())
+    assert editor.create_picture_sheets('Mira', [rels[0]])
+    from PySide6.QtTest import QTest
+    for _ in range(300):
+        QTest.qWait(10)
+        if painter.sent and editor._cards['Mira'].status.text():
+            break
+    assert editor._cards['Mira'].status.text() == 'working…'
+    editor.generate_split.main.click()
+    _wait(editor)
+    assert _order(book) == rels and editor.status.text() == 'Stopped; the picture is unchanged.'
+    assert editor._cards['Mira'].status.text() == '' and editor._cards['Mira'].status.isHidden()
+
+
+def test_a_picture_that_is_gone_asks_and_sends_nothing(book, questions):
+    _owner_, editor, _plan, rels, _tomas = _editor(book)
+    painter = _painted(editor)
+    os.remove(os.path.join(core.interactive_dir(str(book)), rels[0]))
+    assert not editor.create_picture_sheets('Mira', [rels[0]])
+    assert not questions and not questions.cropped and not painter.sent
+    assert 'missing or not an image' in editor.status.text()
