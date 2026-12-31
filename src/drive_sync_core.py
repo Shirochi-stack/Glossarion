@@ -8,14 +8,17 @@ Three modes (one dropdown on both platforms; :data:`MODES`, :data:`MODE_LABELS`)
   in the chosen folder; otherwise a file with the same name in that folder that the app made is
   reused, unless another book remembers it, which gets "Name (2).epub"): never a second copy.
 * ``full`` - "Full output folder": the book's whole output folder as
-  ``<chosen folder>/<output folder name>/...``, file by file (no zip), keeping the folder structure.
+  ``<chosen folder>/<book>/<book>/...`` (each book has one folder of its own), file by file (no zip), keeping the folder structure.
   Incremental: a file whose md5 equals Drive's ``md5Checksum`` is not sent again; a changed file
   is updated in place. Temp / lock files are skipped and links out of the folder are not followed.
   Nothing is ever deleted on Drive (a one-way upload). The book's own glossary folder (``Glossary/<book>``
   beside the output folder: glossary, trackers, progress, backups) goes into
-  ``<chosen folder>/Glossary/<book>/...``, the same structure as on the computer.
+  ``<chosen folder>/<book>/Glossary/<book>/...``.
 * ``full_raw`` - "Full output folder + raw source": as ``full``, plus the raw source file in
-  ``<chosen folder>/RAW/<source file name>``.
+  ``<chosen folder>/<book>/RAW/<source file name>``.
+
+"Upload as one .zip file" (``one_zip``, off by default) packs what a full mode uploads into
+``<chosen folder>/<output folder name>.zip``, with the same folders inside, and updates that one file in place.
 
 The chosen folder is a NAME or a path such as ``Books/Glossarion`` (the ``drive.file`` scope cannot
 browse the user's folders); it is created when missing and its id remembered.
@@ -35,9 +38,11 @@ import logging
 import mimetypes
 import os
 import queue
+import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -63,6 +68,8 @@ __all__ = [
     "SyncPlan",
     "SyncResult",
     "SyncSettings",
+    "ZIP_LABEL",
+    "ZIP_NOTE",
     "add_compile_listener",
     "book_glossary_folder",
     "compile_finished",
@@ -91,11 +98,17 @@ RAW_FOLDER = "RAW"
 GLOSSARY_FOLDER = "Glossary"
 #: The one-line limitation the settings show under the folder field (decision B).
 FOLDER_NOTE = "Glossarion can only see folders it made in your Drive, so type a folder name; it is created if missing."
+#: The one-zip toggle, on both platforms (Rust: the same words).
+ZIP_LABEL = "Upload as one .zip file"
+ZIP_NOTE = ("Packs the full output folder into one .zip with the same folders inside, and replaces that zip each time. "
+            "Much faster than sending every small file on its own.")
 #: What "compiled output" means for the compiled mode.
 COMPILED_EXTENSIONS = (".epub", ".pdf")
 
 _SKIP_NAMES = {"thumbs.db", "desktop.ini", ".ds_store", "__pycache__", ".cache", ".git", ".svn"}
 _SKIP_SUFFIXES = (".tmp", ".temp", ".part", ".partial", ".crdownload", ".lock", ".lck", ".swp", ".swx", ".bak~")
+#: Already compressed: stored in the one zip as they are.
+_ZIP_STORED = (".epub", ".zip", ".cbz", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp3", ".ogg", ".mp4", ".pdf")
 _SKIP_PREFIXES = ("~$", ".~lock.", ".#")
 
 
@@ -162,6 +175,7 @@ class SyncPlan:
     items: list = field(default_factory=list)
     folders: list = field(default_factory=list)  # remote folder paths (tuples) to ensure, parents first
     skipped: list = field(default_factory=list)  # local paths left out (temp / lock files, links)
+    zip_name: str = ""  # set: the items go into one zip of this name, which stands for the book's own folder
 
     @property
     def empty(self) -> bool:
@@ -183,7 +197,7 @@ def _is_link(path: str) -> bool:
 
 
 def plan_sync(mode: str, *, output_folder: str = "", compiled_files: Sequence[str] = (),
-              source_file: str = "", glossary_folder: str = "") -> SyncPlan:
+              source_file: str = "", glossary_folder: str = "", one_zip: bool = False) -> SyncPlan:
     """What one book's sync uploads, and where (local only; nothing touches the network)."""
     mode = normalize_mode(mode)
     plan = SyncPlan(mode)
@@ -198,18 +212,42 @@ def plan_sync(mode: str, *, output_folder: str = "", compiled_files: Sequence[st
         return plan
     root = os.path.abspath(output_folder)
     top = os.path.basename(os.path.normpath(root)) or "Book"
-    _add_tree(plan, root, (top,), "output")
+    plan.folders.append((top,))   # the book's own folder: its output folder, Glossary and RAW are in it
+    _add_tree(plan, root, (top, top), "output")
     if glossary_folder and os.path.isdir(glossary_folder) and not _inside(os.path.abspath(glossary_folder), root):
         own = os.path.abspath(glossary_folder)
-        _add_tree(plan, own, (GLOSSARY_FOLDER, os.path.basename(own)), "glossary")
+        _add_tree(plan, own, (top, GLOSSARY_FOLDER, os.path.basename(own)), "glossary")
     # a compiled file kept outside the output folder (e.g. organized into the Library) joins the book folder
     for path in compiled:
         if not _inside(path, root):
-            plan.items.append(PlanItem(path, (top, os.path.basename(path)), "compiled"))
+            plan.items.append(PlanItem(path, (top, top, os.path.basename(path)), "compiled"))
     if mode == MODE_FULL_RAW and source_file and os.path.isfile(source_file) and not _is_link(source_file):
-        plan.folders.append((RAW_FOLDER,))
-        plan.items.append(PlanItem(os.path.abspath(source_file), (RAW_FOLDER, os.path.basename(source_file)), "raw"))
+        plan.folders.append((top, RAW_FOLDER))
+        plan.items.append(PlanItem(os.path.abspath(source_file), (top, RAW_FOLDER, os.path.basename(source_file)),
+                                   "raw"))
+    if one_zip and plan.items:
+        plan.zip_name = f"{top}.zip"
     return plan
+
+
+def write_zip(plan: SyncPlan, path: str, cancel: CancelToken) -> list:
+    """Packs ``plan``'s items into ``path``; the short "name: reason" lines of files that could not be read. The
+    same files give the same zip, so an unchanged book is not sent again."""
+    errors = []
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as packed:
+        for item in plan.items:
+            cancel.check()
+            stored = item.local.lower().endswith(_ZIP_STORED)
+            try:
+                with open(item.local, "rb"):
+                    pass   # one that cannot be read leaves no half entry
+                packed.write(item.local, "/".join(item.parts[1:]),
+                             zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+            except PermissionError as exc:
+                errors.append(f"{item.parts[-1]}: could not be read ({type(exc).__name__})")
+            except FileNotFoundError:
+                continue   # removed since the plan was made
+    return errors
 
 
 def _add_tree(plan: SyncPlan, root: str, base: tuple, role: str) -> None:
@@ -433,7 +471,9 @@ class DriveSyncRunner:
                 return result
             root = self._root(folder, cancel, result)
             entry = self._book(book_key)
-            if plan.mode == MODE_COMPILED:
+            if plan.zip_name:
+                self._run_zip(plan, root, entry, cancel, result, progress, book_key=book_key)
+            elif plan.mode == MODE_COMPILED:
                 self._run_compiled(plan, root, entry, cancel, result, progress, book_key=book_key)
             else:
                 self._run_full(plan, root, entry, cancel, result, progress)
@@ -509,6 +549,16 @@ class DriveSyncRunner:
                 continue
             files[name] = file_id
             result.files[name] = file_id
+
+    def _run_zip(self, plan, root, entry, cancel, result, progress, book_key: str = "") -> None:
+        """One zip in the chosen folder, found and replaced as a compiled file is."""
+        with tempfile.TemporaryDirectory(prefix="glossarion_drive_") as folder:
+            path = os.path.join(folder, plan.zip_name)
+            errors = write_zip(plan, path, cancel)
+            result.failed += len(errors)
+            result.errors += errors
+            packed = SyncPlan(plan.mode, items=[PlanItem(path, (plan.zip_name,), "compiled")])
+            self._run_compiled(packed, root, entry, cancel, result, progress, book_key=book_key)
 
     def _run_full(self, plan, root, entry, cancel, result, progress) -> None:
         folder_ids: dict = {(): root}
@@ -688,6 +738,7 @@ class SyncSettings:
     mode: str = DEFAULT_MODE
     folder: str = DEFAULT_FOLDER
     signed_in: bool = False
+    one_zip: bool = False
 
     @property
     def active(self) -> bool:
@@ -823,7 +874,10 @@ class DriveSyncService:
                     except Exception:
                         source = ""
             plan = plan_sync(mode, output_folder=job.output_folder, compiled_files=compiled, source_file=source,
-                             glossary_folder="" if mode == MODE_COMPILED else book_glossary_folder(job.output_folder))
+                             glossary_folder="" if mode == MODE_COMPILED else book_glossary_folder(job.output_folder),
+                             one_zip=settings.one_zip)
+            if plan.zip_name:
+                self._log(f"📦 Packing {len(plan.items)} files into {plan.zip_name}…")
             try:
                 state = copy.deepcopy(self.load_state() or {})
             except Exception:

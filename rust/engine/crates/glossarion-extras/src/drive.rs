@@ -7,7 +7,7 @@
 //!
 //! Sync modes: `compiled` (the compiled EPUB/PDF into the chosen folder, updating in place),
 //! `full` (the whole output folder, incremental by md5) and `full_raw` (as `full` plus the raw source
-//! file in `RAW/`, beside the book's folder). Both full modes add the book's own glossary folder as `Glossary/<book>/` in the chosen folder. Nothing is ever deleted on Drive.
+//! file in `RAW/`, in the book's own folder). Both full modes give each book `<book>/<book>/` (its output) and `<book>/Glossary/<book>/`. Nothing is ever deleted on Drive.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -123,6 +123,13 @@ pub struct PlanItem {
     pub role: &'static str,
 }
 
+impl SyncPlan {
+    /// The one zip of a full mode's upload: it stands for the book's own folder (and has that folder's name).
+    pub fn zip_name(&self) -> String {
+        format!("{}.zip", self.folders.first().and_then(|f| f.first()).map_or("Book", String::as_str))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     pub mode: String,
@@ -196,11 +203,13 @@ pub fn plan_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Book".into());
     plan.folders.push(vec![top.clone()]);
-    walk(&root, &real_root, &[top.clone()], "output", &mut plan);
+    // the book's own folder holds its output folder, Glossary and RAW
+    let output = vec![top.clone(), top.clone()];
+    plan.folders.push(output.clone());
+    walk(&root, &real_root, &output, "output", &mut plan);
     if let Some(folder) = glossary_folder.filter(|f| f.is_dir() && !inside(f, &root)) {
-        // the same structure as on the computer: Glossary/<book> beside the book's output folder
         let book = folder.file_name().map_or_else(|| top.clone(), |n| n.to_string_lossy().into_owned());
-        let base = vec![GLOSSARY_FOLDER.to_string(), book];
+        let base = vec![top.clone(), GLOSSARY_FOLDER.to_string(), book];
         let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
         plan.folders.push(base.clone());
         walk(folder, &real, &base, "glossary", &mut plan);
@@ -208,17 +217,17 @@ pub fn plan_sync(
     for p in &comp {
         if !inside(p, &root) {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            plan.items.push(PlanItem { local: p.clone(), parts: vec![top.clone(), name], role: "compiled" });
+            plan.items.push(PlanItem { local: p.clone(), parts: vec![top.clone(), top.clone(), name], role: "compiled" });
         }
     }
     if mode == MODE_FULL_RAW {
         if let Some(src) = source_file {
             if src.is_file() && !is_link(src) {
-                plan.folders.push(vec![RAW_FOLDER.into()]);
+                plan.folders.push(vec![top.clone(), RAW_FOLDER.into()]);
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 plan.items.push(PlanItem {
                     local: src.to_path_buf(),
-                    parts: vec![RAW_FOLDER.into(), name],
+                    parts: vec![top.clone(), RAW_FOLDER.into(), name],
                     role: "raw",
                 });
             }
@@ -1006,15 +1015,15 @@ mod tests {
         let plan = plan_sync("full_raw", &out, &[], Some(&src), Some(&own));
         let glossary: Vec<String> = plan.items.iter().filter(|i| i.role == "glossary").map(|i| i.parts.join("/")).collect();
         assert_eq!(glossary.len(), 2);
-        assert!(glossary.contains(&"Glossary/MyBook/MyBook_glossary.csv".to_string()));
-        assert!(glossary.contains(&"Glossary/MyBook/Backups/old.json".to_string()));
+        assert!(glossary.contains(&"MyBook/Glossary/MyBook/MyBook_glossary.csv".to_string()));
+        assert!(glossary.contains(&"MyBook/Glossary/MyBook/Backups/old.json".to_string()));
         assert_eq!(plan.folders[0], vec!["MyBook"]);
         assert!(plan_sync("compiled", &out, &[], None, Some(&own)).items.is_empty());
         let remote: Vec<String> = plan.items.iter().map(|i| i.parts.join("/")).collect();
-        assert!(remote.contains(&"MyBook/a.html".to_string()));
-        assert!(remote.contains(&"MyBook/images/c.png".to_string()));
-        assert!(remote.contains(&"RAW/MyBook.epub".to_string()));
+        assert!(remote.contains(&"MyBook/MyBook/a.html".to_string()));
+        assert!(remote.contains(&"MyBook/MyBook/images/c.png".to_string()));
+        assert!(remote.contains(&"MyBook/RAW/MyBook.epub".to_string()));
         assert!(!remote.iter().any(|r| r.ends_with("x.tmp")));
-        assert!(plan.folders.contains(&vec!["MyBook".to_string(), "images".to_string()]));
+        assert!(plan.folders.contains(&vec!["MyBook".to_string(), "MyBook".to_string(), "images".to_string()]));
     }
 }

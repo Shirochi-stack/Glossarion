@@ -2458,7 +2458,7 @@ export class Api {
 
   driveState = () => this.request<DriveState>("/api/extras/drive");
   driveSettings = (body: Partial<{
-    enabled: boolean; mode: string; folder: string; use_own_client: boolean;
+    enabled: boolean; mode: string; folder: string; one_zip: boolean; use_own_client: boolean;
     own_client_id: string; own_client_secret: string;
   }>) => this.request<DriveState>("/api/extras/drive/settings", { method: "POST", body: JSON.stringify(body) });
   driveSignIn = () => this.request<DriveState>("/api/extras/drive/signin", { method: "POST", body: "{}" });
@@ -2701,6 +2701,7 @@ export interface DriveState {
   mode: string;
   modes: Array<[string, string]>;
   folder: { value: string; default: string; note: string };
+  one_zip: boolean;
   use_own_client: boolean;
   own_client_id: string;
   own_client_secret_set: boolean;

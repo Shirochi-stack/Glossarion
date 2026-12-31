@@ -140,6 +140,11 @@ export function CloudSharingPanel() {
                 options={drive.modes.map(([value, label]) => ({ value, label }))}
                 onChange={(v) => void run("drive-mode", async () => setDrive(await api!.driveSettings({ mode: v })))} />
             </Row>
+            <Row label="Upload as one .zip file" short="One zip instead of many small files."
+              hint="Packs the full output folder into one .zip with the same folders inside, and replaces that zip each time. Much faster than sending every small file on its own.">
+              <Toggle label="Upload as one .zip file" checked={drive.one_zip} disabled={drive.mode === "compiled"}
+                onChange={(v) => void run("drive-zip", async () => setDrive(await api!.driveSettings({ one_zip: v })))} />
+            </Row>
             <Row label="Drive folder" short={SHORT_HINTS.drive_folder} hint={drive.folder.note}>
               <input className={`${inputCls} w-[240px]`} defaultValue={drive.folder.value} placeholder={drive.folder.default} aria-label="Drive folder"
                 onBlur={(e) => void run("drive-folder", async () => setDrive(await api!.driveSettings({ folder: e.target.value })))} />
