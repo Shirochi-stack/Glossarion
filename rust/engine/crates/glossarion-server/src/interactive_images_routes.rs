@@ -826,11 +826,12 @@ fn references_json(
                 "version_count": refs.art_version_position(&name).1,
                 "previous_version_tip": refs.art_version_tooltip(&name, -1, None),
                 "next_version_tip": refs.art_version_tooltip(&name, 1, None),
-                // Add additional art: shown with drawn art; the sheets it would draw for each
-                // Reference sheets per character value (index 0 = 1 sheet), so the card follows
-                // the setting as it is changed
-                "has_drawn_art": refs.has_drawn_art(&name),
-                "additional_sheets": (1..=ii::MAX_REFERENCE_SHEETS as usize).map(|cap| refs.additional_sheets(&name, cap).len()).collect::<Vec<_>>(),
+                // Regenerate art (else Generate art): a drawn picture or a created sheet to replace
+                "has_drawn_art": refs.has_sheets(&name),
+                // Add additional art: the planned sheets not drawn yet for each Reference sheets per
+                // character value (index 0 = 1 sheet; 0 = it draws one more), so the card follows the
+                // setting as it is changed
+                "additional_sheets": (1..=ii::MAX_REFERENCE_SHEETS as usize).map(|cap| refs.planned_additions(&name, cap).len()).collect::<Vec<_>>(),
                 // the card's Priority slider (0 = none, 5 = most important)
                 "priority": refs.character_priority(&name),
                 "narrator": refs.is_narrator(&name),
@@ -864,12 +865,23 @@ fn references_json(
     // profile and art now (the pick, or the filter and Max characters)
     // and the glossary gender of each (PySide6 entry_genders: '' = unknown)
     let ticked: HashSet<String> = ii::selected_glossary_reference_characters(entries, &s, refs).into_iter().collect();
+    let links = ii::pick_links(entries);
     let pool: Vec<Value> = ii::pick_pool(entries)
         .into_iter()
-        .map(|(name, kind)| {
+        .flat_map(|(name, kind)| {
             let checked = ticked.contains(&name);
             let gender = index.gender(&name);
-            json!({"name": name, "kind": kind, "ticked": checked, "gender": gender})
+            let row = json!({"name": name, "kind": kind, "ticked": checked, "gender": gender});
+            // the other names of a character (Relations Tracker links): under the main one, one tick for all
+            let others: Vec<Value> = links
+                .get(&name)
+                .into_iter()
+                .flatten()
+                .map(|(other, kind)| {
+                    json!({"name": other, "kind": kind, "ticked": checked, "gender": gender, "main": name})
+                })
+                .collect();
+            std::iter::once(row).chain(others)
         })
         .collect();
     json!({
@@ -1416,14 +1428,15 @@ async fn card_sheet_route(State(st): State<AppState>, headers: HeaderMap, Json(b
     }
 }
 
-/// **✨ Expand Art style reference** (`folder`): starts the job that draws one new picture in the selected art style;
-/// done, that picture is one of the Expanded references, which are the art style then; its path is the job's output.
+/// **✨ Expand Art style reference** (`folder`, `count`): starts the job that draws `count` (1) new pictures in the selected
+/// art style; each is one of the Expanded references, which are the art style then; their paths are the job's outputs.
 async fn expand_style_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
-    match st.jobs.submit_expand_style_job(folder) {
+    let count = body.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+    match st.jobs.submit_expand_style_job(folder, count) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_resp(StatusCode::CONFLICT, e.to_string()),
     }
@@ -1911,7 +1924,7 @@ mod tests {
         cfg.insert(ii::REFERENCE_LINE_KEY.into(), json!("Ref {n} = {name}"));
         let v = placeholders_json(&cfg);
         let items = v["items"].as_array().unwrap();
-        assert_eq!(items.len(), 17);
+        assert_eq!(items.len(), 18);
         assert!(items.iter().all(|i| i["name"] != "bogus"));
         let item = |n: &str| items.iter().find(|i| i["name"] == n).unwrap().clone();
         assert_eq!(item("narrator_line")["text"], "{name} is I.");
@@ -2258,7 +2271,7 @@ mod tests {
         assert_eq!((v["items"].as_array().unwrap().len(), &v["refused"]), (2, &json!([gone])));
         assert_eq!(v["items"][1]["label"], "Your picture");
         let v = change_expanded_references(&cfg, &json!({"action": "set_on", "paths": [a], "on": false})).unwrap();
-        assert_eq!(v["settings"]["interactive_images_style_reference_expanded_path"], json!(b), "the first in the rotation");
+        assert_eq!(v["settings"]["interactive_images_style_reference_expanded_path"], json!(b), "the newest in the rotation");
         assert_eq!(cfg.get_all().unwrap()["interactive_images_style_reference_expanded"], v["settings"]["interactive_images_style_reference_expanded"]);
         // a listed picture added again is ticked again, and stays what and where it is
         let v = change_expanded_references(&cfg, &json!({"action": "add", "paths": [a]})).unwrap();

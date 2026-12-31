@@ -43,6 +43,7 @@ log = logging.getLogger("glossarion.reader")
 _HEADING_SCALE = {1: 1.6, 2: 1.4, 3: 1.25, 4: 1.12, 5: 1.05, 6: 1.0}
 _PINCH_STEP = 0.15
 #: ``page_by`` results: the list is at the end / start (turn the chapter), or it scrolled a screen.
+REDACTED = "redacted"  # the "colour" of a redacted word's range
 PAGE_EDGE = "edge"
 PAGE_SCROLLED = "scrolled"
 PAGE_SCROLL_MS = 180  # the edge-tap scroll animation
@@ -87,6 +88,7 @@ class FallbackPage:
         self.block_spans: list = []  # (start, end) of each block in ``canon``
         self.highlight_keys: dict = {}  # highlight id -> the key of the first paragraph it marks
         self.highlight_blocks: dict = {}  # highlight id -> the index of that paragraph
+        self.redacted_words: list = []  # what Auto Redaction hides from the AI: marked (the Reader sets it)
         self.block_marks: dict = {}  # block index -> its highlight ranges (``_highlight_ranges``)
         self.block_boxes: dict = {}  # block index -> the Container drawing it (the read-aloud mark)
         self.tts_index: Optional[int] = None  # the block being read aloud (set_tts_paragraph)
@@ -214,15 +216,36 @@ class FallbackPage:
         self.mark_selected(index)
         call_handler(self.on_paragraph, text)
 
+    def _with_redactions(self, block: Block, ranges: Sequence[tuple]) -> list:
+        """A block's highlight ``ranges`` with its redacted words, which cover a highlight under them."""
+        if not self.redacted_words:
+            return list(ranges)
+        import auto_redaction
+
+        text = self._block_text(block)
+        marked = [(len(squeeze(text[:s])), len(squeeze(text[:e])), REDACTED, "")
+                 for s, e in auto_redaction.mark_ranges(text, self.redacted_words)]
+        for bs, be, _c, _h in marked:
+            ranges = [part for s, e, c, h in ranges
+                      for part in (((s, e, c, h),) if e <= bs or s >= be else ((s, bs, c, h), (be, e, c, h)))
+                      if part[1] > part[0]]
+        return list(ranges) + marked
+
     def _spans(self, text: str, spans: Sequence[tuple], ranges: Sequence[tuple], prefix: str,
                tappable: bool) -> list:
         """A block's ``TextSpan`` list: its styled spans cut at its highlight ``ranges`` (none: as they are)."""
+        from auto_redaction import mark_colours
+
+        mark_back, mark_text = mark_colours((getattr(self, "_drawn", None) or ({},))[0].get("bg"))
+
         pieces = split_spans(list(spans) or [(text, ())], ranges or ())
         return [ft.TextSpan(
             prefix + t if i == 0 else t,
             style=ft.TextStyle(weight=ft.FontWeight.W_600 if "bold" in s else None,
                                italic=True if "italic" in s else None,
-                               bgcolor=ft.Colors.with_opacity(0.4, colour_hex(c)) if hid else None),
+                               color=mark_text if c == REDACTED else None,
+                               bgcolor=mark_back if c == REDACTED else (
+                                   ft.Colors.with_opacity(0.4, colour_hex(c)) if hid else None)),
             on_click=(lambda e, h=hid: call_handler(self.on_highlight, h)) if hid and tappable else None)
             for i, (t, s, c, hid) in enumerate(pieces)]
 
@@ -257,7 +280,7 @@ class FallbackPage:
         self.tts_index = None
         for index, block in enumerate(self.blocks):
             if block.kind == "heading":
-                ranges = marks.get(index)
+                ranges = self._with_redactions(block, marks.get(index) or ())
                 controls.append(self.block_boxes.setdefault(index, ft.Container(
                     padding=ft.Padding.only(top=14, bottom=6),
                     content=ft.Text(value="" if ranges else block.text,
@@ -283,7 +306,7 @@ class FallbackPage:
                     controls.append(ft.Text(f"🖼 {block.alt}", color=fg, italic=True, size=px - 2))
             else:
                 prefix = "• " if block.kind == "item" else ""
-                ranges = marks.get(index)
+                ranges = self._with_redactions(block, marks.get(index) or ())
                 spans = self._spans(block.text, block.spans, ranges, prefix, tappable) \
                     if ranges or block.spans else None
                 text = ft.Text(
@@ -330,6 +353,11 @@ class FallbackPage:
         theme, settings, images, _ = drawn
         self.render(self.blocks, theme=theme, settings=settings, images=images, keep_offset=True,
                     highlights=highlights)
+
+    def redraw(self) -> None:
+        """Draw the chapter on screen again (the redacted words changed)."""
+        if getattr(self, "_drawn", None) is not None:
+            self.set_highlights(self._drawn[3])
 
     def tts_block_for(self, text: str, after: int = -1) -> Optional[int]:
         """The block whose text starts like ``text`` (the paragraph being read), searched from ``after`` on first."""

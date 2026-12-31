@@ -3,6 +3,7 @@ share_hosting*) against local fake HTTP servers. Nothing here talks to Google or
 
 import ast
 import hashlib
+import io
 import json
 import os
 import re
@@ -58,6 +59,7 @@ class FakeGoogle:
         self.revoked = []
         self.requests = []  # (method, path, query)
         self.token_calls = []
+        self.drop_before = self.drop_after = 0
         self.hold = None  # threading.Event: PUT waits for it
         self.held = threading.Event()
         self._n = 0
@@ -263,13 +265,26 @@ class FakeGoogle:
                                             "mime": self.headers.get("X-Upload-Content-Type") or ""}
                 return self._send(200, b"", {"Location": f"{fake.base}/upload/drive/v3/files?upload_id={upload_id}"})
 
+            def _drop(self):
+                import socket
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+
             def _put(self, upload_id, body):
+                if fake.drop_before:
+                    fake.drop_before -= 1        # the connection breaks and Drive has nothing of it
+                    return self._drop()
                 if fake.hold is not None:
                     fake.held.set()
                     fake.hold.wait(10)
                 session = fake.sessions.get(upload_id)
                 if session is None:
                     return self._send(404, {"error": {"code": 404}})
+                asked = self.headers.get("Content-Range", "").startswith("bytes */") and session["size"]
+                if asked and "done" in session:
+                    return self._send(200, fake.meta(session["done"]))
+                if asked and not session["data"]:
+                    return self._send(308, b"")
                 session["data"] += body
                 if len(session["data"]) < session["size"]:
                     return self._send(308, b"", {"Range": f"bytes=0-{len(session['data']) - 1}"})
@@ -282,7 +297,10 @@ class FakeGoogle:
                     fake.files[fid] = {"name": session["meta"]["name"], "mime": session["mime"],
                                        "parents": session["meta"].get("parents") or ["root"],
                                        "content": session["data"], "trashed": False}
-                del fake.sessions[upload_id]
+                session["done"] = fid
+                if fake.drop_after:
+                    fake.drop_after -= 1         # the file arrived, its answer did not
+                    return self._drop()
                 return self._send(200, fake.meta(fid))
 
         return Handler
@@ -400,15 +418,16 @@ def test_full_mode_mirrors_the_folder_tree_file_by_file_and_is_incremental(googl
     first = _run(google, plan, state)
     assert first.ok, first
     tree = google.tree()
-    expected_files = {"Glossarion/My Novel/Book.epub": b"compiled",
-                      "Glossarion/My Novel/response_001.html": b"<p>one</p>",
-                      "Glossarion/My Novel/images/cover.jpg": b"\xff\xd8jpeg",
-                      "Glossarion/My Novel/images/deep/x.png": b"png",
-                      "Glossarion/My Novel/translation_progress.json": b"{}",
-                      "Glossarion/My Novel/empty.txt": b""}
+    expected_files = {"Glossarion/My Novel/My Novel/Book.epub": b"compiled",
+                      "Glossarion/My Novel/My Novel/response_001.html": b"<p>one</p>",
+                      "Glossarion/My Novel/My Novel/images/cover.jpg": b"\xff\xd8jpeg",
+                      "Glossarion/My Novel/My Novel/images/deep/x.png": b"png",
+                      "Glossarion/My Novel/My Novel/translation_progress.json": b"{}",
+                      "Glossarion/My Novel/My Novel/empty.txt": b""}
     assert {k: v for k, v in tree.items() if not k.endswith("/")} == expected_files
-    assert {k for k in tree if k.endswith("/")} == {"Glossarion/", "Glossarion/My Novel/", "Glossarion/My Novel/images/",
-                                                   "Glossarion/My Novel/images/deep/", "Glossarion/My Novel/empty_dir/"}
+    assert {k for k in tree if k.endswith("/")} == {"Glossarion/", "Glossarion/My Novel/", "Glossarion/My Novel/My Novel/",
+                                                   "Glossarion/My Novel/My Novel/images/",
+                                                   "Glossarion/My Novel/My Novel/images/deep/", "Glossarion/My Novel/My Novel/empty_dir/"}
     assert first.uploaded == 6 and not any(name.endswith(".zip") for name in tree)
 
     _write(root / "response_001.html", b"<p>one, fixed</p>")
@@ -417,11 +436,11 @@ def test_full_mode_mirrors_the_folder_tree_file_by_file_and_is_incremental(googl
     second = _run(google, dsc.plan_sync("full", output_folder=str(root)), state)
     assert (second.uploaded, second.updated, second.unchanged, second.folders_created) == (1, 1, 5, 0), second
     assert len(google.uploads()) - before == 2
-    assert google.tree()["Glossarion/My Novel/response_001.html"] == b"<p>one, fixed</p>"
+    assert google.tree()["Glossarion/My Novel/My Novel/response_001.html"] == b"<p>one, fixed</p>"
     assert len([f for f in google.files.values() if f["name"] == "response_001.html"]) == 1
 
 
-def test_full_raw_mode_sends_the_raw_source_to_a_RAW_subfolder(google, tmp_path):
+def test_full_raw_mode_sends_the_raw_source_to_RAW_in_the_books_folder(google, tmp_path):
     root = _output_folder(tmp_path)
     source = _write(tmp_path / "Raw" / "My Novel.epub", b"raw source")
     result = _run(google, dsc.plan_sync("full_raw", output_folder=str(root), source_file=source), {})
@@ -429,6 +448,84 @@ def test_full_raw_mode_sends_the_raw_source_to_a_RAW_subfolder(google, tmp_path)
     assert google.tree()["Glossarion/My Novel/RAW/My Novel.epub"] == b"raw source"
     full_only = dsc.plan_sync("full", output_folder=str(root), source_file=source)
     assert not [i for i in full_only.items if i.role == "raw"]
+
+
+def test_full_modes_send_the_books_own_glossary_folder(google, tmp_path, monkeypatch):
+    """Owner 2026-12-31: "does this include the glossary subfolder of said book as well? make it include that"."""
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    root = _output_folder(tmp_path)
+    own = tmp_path / "Glossary" / "My Novel"
+    _write(own / "My Novel_glossary.csv", b"type,raw_name\n")
+    _write(own / "My Novel_relations_tracker.json", b"{}")
+    _write(own / "My Novel_glossary_progress.json.lock", b"")
+    _write(own / "Backups" / "old.json", b"[]")
+    _write(own / ".cache" / "epub_text.json", b"{}")
+    _write(tmp_path / "Glossary" / "Other" / "Other_glossary.csv", b"another book")
+    assert dsc.book_glossary_folder(str(root)) == str(own)
+    for mode in ("full", "full_raw"):
+        plan = dsc.plan_sync(mode, output_folder=str(root), glossary_folder=dsc.book_glossary_folder(str(root)))
+        sent = {"/".join(i.parts) for i in plan.items if i.role == "glossary"}
+        assert sent == {"My Novel/Glossary/My Novel/My Novel_glossary.csv",
+                        "My Novel/Glossary/My Novel/My Novel_relations_tracker.json",
+                        "My Novel/Glossary/My Novel/Backups/old.json"}
+        assert plan.folders[0] == ("My Novel",)
+    state = {}
+    assert _run(google, plan, state).ok
+    assert google.tree()["Glossarion/My Novel/Glossary/My Novel/My Novel_glossary.csv"] == b"type,raw_name\n"
+    again = _run(google, plan, state)
+    assert (again.uploaded, again.updated, again.folders_created) == (0, 0, 0)
+    assert dsc.book_glossary_folder(str(tmp_path / "No such book")) == ""
+
+
+def test_one_zip_holds_the_same_folders_and_is_replaced_in_place(google, tmp_path, monkeypatch):
+    """Owner 2026-12-31: "add a toggle to upload it as one .zip file"."""
+    import zipfile
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    root = _output_folder(tmp_path)
+    _write(tmp_path / "Glossary" / "My Novel" / "My Novel_glossary.csv", b"x")
+    source = _write(tmp_path / "Raw" / "My Novel.epub", b"raw source")
+    logs, state = [], {}
+    settings = dsc.SyncSettings(enabled=True, signed_in=True, mode="full_raw", one_zip=True)
+    service = dsc.DriveSyncService(settings=lambda: settings, access=lambda: (lambda _r: "t"), load_state=lambda: state,
+                                   save_state=state.update, log_line=logs.append)
+    monkeypatch.setattr(service, "client", lambda: _client(google)[0])
+    job = dsc.SyncJob("book-1", output_folder=str(root), source_file=str(source))
+    first = service.run_blocking(job)
+    assert first.ok and (first.uploaded, first.updated) == (1, 0), first
+    assert sorted(google.tree()) == ["Glossarion/", "Glossarion/My Novel.zip"]
+    with zipfile.ZipFile(io.BytesIO(google.tree()["Glossarion/My Novel.zip"])) as packed:
+        names = packed.namelist()
+        assert packed.read("RAW/My Novel.epub") == b"raw source"
+    assert {"My Novel/response_001.html", "My Novel/images/deep/x.png", "Glossary/My Novel/My Novel_glossary.csv",
+            "RAW/My Novel.epub"} <= set(names) and not [n for n in names if n.endswith((".tmp", ".part"))]
+    assert any("Packing 8 files into My Novel.zip" in line for line in logs), logs
+    assert service.run_blocking(job).unchanged == 1                          # nothing changed: not sent again
+    _write(root / "response_001.html", b"<p>one, fixed</p>")
+    assert service.run_blocking(job).updated == 1
+    assert sorted(google.tree()) == ["Glossarion/", "Glossarion/My Novel.zip"]
+    # the compiled mode has no zip
+    assert dsc.plan_sync("compiled", compiled_files=[source], one_zip=True).zip_name == ""
+
+
+def test_a_sync_job_finds_the_glossary_folder_itself(tmp_path, monkeypatch):
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    root = _output_folder(tmp_path)
+    _write(tmp_path / "Glossary" / "My Novel" / "My Novel_glossary.csv", b"x")
+    plans = []
+
+    class Runner:
+        def __init__(self, *_a):
+            pass
+
+        def run(self, plan, **_k):
+            plans.append(plan)
+            return dsc.SyncResult(plan.mode)
+    monkeypatch.setattr(dsc, "DriveSyncRunner", Runner)
+    for mode in dsc.MODES:
+        service = dsc.DriveSyncService(settings=lambda: dsc.SyncSettings(enabled=True, signed_in=True, mode=mode),
+                                       access=lambda: (lambda _r: "t"), load_state=dict, save_state=lambda _s: None)
+        service.run_blocking(dsc.SyncJob("b", output_folder=str(root)))
+    assert [sum(i.role == "glossary" for i in plan.items) for plan in plans] == [0, 1, 1]
 
 
 def test_folder_parts_and_skip_rules():
@@ -480,7 +577,36 @@ def test_a_revoked_grant_stops_the_sync_and_asks_to_sign_in_again(google, tmp_pa
     assert not google.drive_requests()
 
 
-def test_a_network_failure_ends_in_the_result_not_an_exception(tmp_path):
+def test_a_dropped_connection_does_not_stop_the_sync_or_make_a_second_copy(google, tmp_path, monkeypatch):
+    """Owner 2026-12-31: chapter 228's connection broke after it was sent, and every chapter after it was left out."""
+    monkeypatch.setattr(gdc, "RETRY_WAITS", (0.01, 0.01, 0.01))
+    root = tmp_path / "Novel"
+    for n in range(5):
+        _write(root / f"ch{n}.html", b"chapter %d" % n)
+    google.drop_after = 1
+    result = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert result.ok and result.uploaded == 5, result
+    google.drop_before = 2
+    _write(root / "ch1.html", b"fixed")
+    again = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert again.ok and (again.updated, again.unchanged) == (1, 4), again
+    names = [f["name"] for f in google.files.values() if f["name"].endswith(".html")]
+    assert sorted(names) == [f"ch{n}.html" for n in range(5)]
+    # a big file goes on where it stopped
+    data = os.urandom(1000)
+    client, _ = _client(google, chunk_size=300)
+    google.drop_before = 1
+    sent = client.upload(_write(tmp_path / "big.bin", data), name="big.bin")
+    assert google.files[sent.id]["content"] == data
+    # one that keeps breaking ends the sync with a plain reason
+    google.drop_before = 99
+    _write(root / "ch2.html", b"fixed too")
+    lost = _run(google, dsc.plan_sync("full", output_folder=str(root)), {})
+    assert not lost.ok and "Sync again to send the rest" in lost.error, lost
+
+
+def test_a_network_failure_ends_in_the_result_not_an_exception(tmp_path, monkeypatch):
+    monkeypatch.setattr(gdc, "RETRY_WAITS", (0.01,))
     epub = _write(tmp_path / "Book.epub", b"x")
     import socket
 
@@ -707,7 +833,7 @@ def test_a_compile_uploads_in_the_background_when_sync_is_on(google, tmp_path, b
     assert cloud.sync_folder(str(tmp_path / "out"), source_file=raw)
     assert cloud.sync.worker.wait_idle(15)
     assert google.tree()["Library Sync/out/RAW/out.txt"] == b"raw"
-    assert google.tree()["Library Sync/out/Book.epub"] == b"v2"
+    assert google.tree()["Library Sync/out/out/Book.epub"] == b"v2"
     cloud.shutdown()
 
 

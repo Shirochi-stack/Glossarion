@@ -414,10 +414,11 @@ def test_done_hook_full_modes_mirror_the_folder_and_send_the_raw_source_to_RAW(t
             service.on_job_transition(snap("t1", "translate", str(ws)), "RUNNING")
             wait_idle(service)
             assert tree(world) == {
-                "Glossarion/": b"", "Glossarion/My Novel/": b"", "Glossarion/My Novel/images/": b"",
-                "Glossarion/My Novel/images/deep/": b"", "Glossarion/My Novel/Book.epub": b"compiled",
-                "Glossarion/My Novel/response_001.html": b"<p>one</p>",
-                "Glossarion/My Novel/images/deep/x.png": b"png"}
+                "Glossarion/": b"", "Glossarion/My Novel/": b"", "Glossarion/My Novel/My Novel/": b"",
+                "Glossarion/My Novel/My Novel/images/": b"",
+                "Glossarion/My Novel/My Novel/images/deep/": b"", "Glossarion/My Novel/My Novel/Book.epub": b"compiled",
+                "Glossarion/My Novel/My Novel/response_001.html": b"<p>one</p>",
+                "Glossarion/My Novel/My Novel/images/deep/x.png": b"png"}
             # incremental: only the changed file goes again (updated in place)
             write(ws / "response_001.html", b"<p>one, edited</p>")
             service.on_job_transition(snap("t2", "translate", str(ws)), "RUNNING")
@@ -581,6 +582,11 @@ def test_cloud_tab_and_the_settings_page_show_the_same_drive_sync_state(tmp_path
             await tab.section.set_mode("full_raw")
             await settle()
             assert screen.drive_section.mode_dropdown.value == "full_raw"
+            # one .zip instead of every file: off by default, needs a full mode, one setting for both views
+            assert not tab.section.zip_switch.disabled and tab.section.zip_switch.value is False
+            tab.section._on_zip(types.SimpleNamespace(control=types.SimpleNamespace(value=True)))
+            await until(lambda: screen.drive_section.zip_switch.value is True)
+            assert service.sync_settings().one_zip
             screen.drive_section.folder_field.value = "Books/Novels"
             screen.drive_section._on_folder_typed()
             await screen.drive_section.save_folder()
@@ -596,6 +602,7 @@ def test_cloud_tab_and_the_settings_page_show_the_same_drive_sync_state(tmp_path
             await screen.drive_section.set_mode("compiled")
             await settle()
             assert tab.section.folder_field.value == "Typing" and tab.section.mode_dropdown.value == "compiled"
+            assert tab.section.zip_switch.disabled
             # disconnect from the page: asks first; both views follow
             dialog = await screen.drive_section.account()
             assert dialog.title == "Disconnect Google Drive?"

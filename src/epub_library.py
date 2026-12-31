@@ -15495,7 +15495,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             # the loadFinished hook below after the replacement page is ready.
             self._apply_pending_scroll_hint()
         if not _HAS_WEBENGINE:
-            # no loadFinished without WebEngine: read-aloud learns of the new page here
+            # no loadFinished without WebEngine: the marks and read-aloud learn of the new page here
+            self._mark_redacted_words()
             try:
                 self._tts_on_page_loaded()
             except Exception:
@@ -15584,14 +15585,13 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                 lambda: self._open_web_define(selected))
 
         import auto_redaction
-        raw_btn = getattr(self, "_raw_btn", None)
-        translated_view = (raw_btn is not None and not raw_btn.isHidden()
-                           and not getattr(self, "_show_raw", False))
-        redact_action = menu.addAction("\U0001f58d\ufe0f  " + (
-            auto_redaction.MENU_TEXT_RAW_ONLY if translated_view else auto_redaction.MENU_TEXT))
-        redact_action.setEnabled(not translated_view)
+        redact_action = menu.addAction("\U0001f58d\ufe0f  " + auto_redaction.MENU_TEXT)
         redact_action.triggered.connect(
             lambda: self._redact_line_at(browser, pos))
+        owner = self._redaction_config()[0]
+        list_action = menu.addAction("\U0001f4cb  " + auto_redaction.OPEN_TEXT)
+        list_action.setEnabled(owner is not None)
+        list_action.triggered.connect(lambda: self._open_redaction_list(owner))
 
         menu.exec(browser.mapToGlobal(pos))
 
@@ -15621,16 +15621,80 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             block = block.next()
         self._add_redaction_lines(lines)
 
-    def _add_redaction_lines(self, lines) -> None:
-        """Save *lines* in the Auto Redaction list and say so next to the mouse."""
-        import auto_redaction
-        from PySide6.QtWidgets import QToolTip
+    def _redaction_config(self):
+        """``(owner window, config)`` that hold the Auto Redaction settings."""
         owner = self.parent()
         while owner is not None and not callable(getattr(owner, "save_config", None)):
             owner = owner.parent()
         config = getattr(owner, "config", None)
-        if not isinstance(config, dict):
-            config = self._config
+        return owner, config if isinstance(config, dict) else self._config
+
+    def _open_redaction_list(self, owner) -> None:
+        """The Auto Redaction management window of Other Settings; its Save repaints the page's marks."""
+        from multi_api_key_manager import open_auto_redaction
+        open_auto_redaction(owner)
+
+    def _mark_redacted_words(self) -> None:
+        """Mark the words Auto Redaction hides from the AI on the page, in the inverse of its colour."""
+        import auto_redaction
+        words = auto_redaction.marked_words(self._redaction_config()[1])
+        before, self._marked_words = getattr(self, "_marked_words", []), words
+        browser = self._reader
+        if _HAS_WEBENGINE and hasattr(browser, "page"):
+            if words or before:
+                browser.page().runJavaScript(auto_redaction.marks_script(words))
+            return
+        from PySide6.QtGui import QTextCharFormat, QTextCursor
+        from PySide6.QtWidgets import QTextEdit
+        look = QTextCharFormat()
+        back, fore = auto_redaction.mark_colours((self._chrome_palette() or self._get_theme())['bg'])
+        look.setBackground(QColor(back))
+        look.setForeground(QColor(fore))
+        marks, block = [], browser.document().begin()
+        while words and block.isValid():
+            for start, end in auto_redaction.mark_ranges(block.text(), words):
+                mark = QTextEdit.ExtraSelection()
+                mark.format = look
+                mark.cursor = QTextCursor(block)
+                mark.cursor.setPosition(block.position() + start)
+                mark.cursor.setPosition(block.position() + end, QTextCursor.KeepAnchor)
+                marks.append(mark)
+            block = block.next()
+        browser.setExtraSelections(marks)
+
+    def _show_reader_note(self, text: str) -> None:
+        """A short message at the bottom of the page, for a few seconds (a tooltip closes when the mouse moves)."""
+        note = getattr(self, "_reader_note", None)
+        if note is None:
+            note = self._reader_note = QLabel(self)
+            note.setObjectName("readerNote")
+            note.setWordWrap(True)
+            note.setAlignment(Qt.AlignCenter)
+            note.setTextFormat(Qt.PlainText)
+            note.setAttribute(Qt.WA_TransparentForMouseEvents)
+            note.setStyleSheet(
+                "QLabel#readerNote { background: #1e1e2e; color: #f2f2f2; border: 1px solid #5a9fd4;"
+                " border-radius: 6px; padding: 9px 16px; font-size: 10pt; }")
+            self._reader_note_timer = QTimer(self)
+            self._reader_note_timer.setSingleShot(True)
+            self._reader_note_timer.timeout.connect(note.hide)
+        note.setText(text)
+        note.ensurePolished()  # the sheet's font, for the width
+        note.setFixedWidth(min(note.fontMetrics().horizontalAdvance(text) + 48,
+                               max(240, int(self.width() * 0.7))))
+        note.adjustSize()
+        page = self._reader_stack
+        corner = page.mapTo(self, page.rect().topLeft())
+        note.move(corner.x() + (page.width() - note.width()) // 2,
+                  corner.y() + page.height() - note.height() - 24)
+        note.show()
+        note.raise_()
+        self._reader_note_timer.start(4000)
+
+    def _add_redaction_lines(self, lines) -> None:
+        """Save *lines* in the Auto Redaction list, mark them on the page and say so."""
+        import auto_redaction
+        owner, config = self._redaction_config()
         added, _skipped = auto_redaction.add_lines(config, lines)
         message = auto_redaction.added_message(lines, added, auto_redaction.load_enabled(config))
         if added:
@@ -15646,7 +15710,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                 pass  # its window was deleted
             if not _persist_config_via_parent(self):
                 message = "The redaction list could not be saved"
-        QToolTip.showText(QCursor.pos(), message, self, QRect(), 4000)
+        self._mark_redacted_words()
+        self._show_reader_note(message)
 
     def _open_google_translate(self, text: str, target_code: str) -> None:
         """Hand off *text* to translate.google.com via the default browser."""
@@ -15697,6 +15762,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         if not self._chapters:
             self._finish_raw_toggle()
             return
+        if self.sender() is self._reader:
+            self._mark_redacted_words()
         try:
             self._tts_on_page_loaded()
         except Exception:

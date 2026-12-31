@@ -447,6 +447,45 @@ describe("InteractiveImagesPanel", () => {
     await waitFor(() => expect(screen.queryByLabelText("Profile of Mira")).toBeNull());
   });
 
+  it("lists the names of one character together in blue, ticked as one", async () => {
+    const api = makeApi();
+    api.interactiveReferences.mockImplementation(async () => ({
+      ...refs,
+      pick: {
+        ...refs.pick,
+        pool: [
+          { name: "Tomas", kind: "character", ticked: false, gender: "" },
+          { name: "Dr. Geum", kind: "character", ticked: false, gender: "" },
+          { name: "Blue Rose-13", kind: "term", ticked: false, gender: "", main: "Dr. Geum" },
+        ],
+      },
+    }));
+    const frequency = vi.fn(async () => ({ counts: { "Dr. Geum": 9, Tomas: 1 }, order: ["Dr. Geum", "Tomas"], kind: "source" }));
+    Object.assign(api, { interactivePickFrequency: frequency });
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/linked.epub" });
+    render(<InteractiveImagesPanel />);
+    await screen.findByTestId("characters-cards-column");
+    fireEvent.click(screen.getByRole("button", { name: "☑ Pick characters…" }));
+    const list = await screen.findByTestId("pick-list");
+    const labels = () => [...list.querySelectorAll("label")].map((l) => l.textContent);
+    await waitFor(() => expect(labels()).toEqual(["Dr. Geum · 9", "↳ Blue Rose-13term", "Tomas · 1"]));
+    const blue = [...list.querySelectorAll("label")].map((l) => l.querySelector("span")!.className.includes("#5aa9ff"));
+    expect(blue).toEqual([true, true, false]);
+    expect([...list.querySelectorAll("label")].map((l) => l.className.includes("pl-7"))).toEqual([false, true, false]);   // indented
+    expect(list.querySelectorAll("label")[1].title)
+      .toBe("The same character as Dr. Geum (linked in the relations diagram): ticked together, one reference sheet.");
+    // one tick for all, and a search for either name shows both
+    const boxes = () => [...list.querySelectorAll("input")].map((b) => (b as HTMLInputElement).checked);
+    fireEvent.click(list.querySelectorAll("input")[1]);
+    expect(boxes()).toEqual([true, true, false]);
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "blue rose" } });
+    expect(labels()).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() => expect(api.editInteractiveReferences).toHaveBeenCalled());
+    expect(JSON.stringify(api.editInteractiveReferences.mock.calls.at(-1))).toContain('"names":["Dr. Geum"]');
+  });
+
   it("shows the glossary gender in Pick characters and filters by it", async () => {
     const api = makeApi();
     api.interactiveReferences.mockImplementation(async () => ({
@@ -765,20 +804,22 @@ describe("Add additional art", () => {
   }
   const button = (name: string) => screen.queryByTestId(`additional-art-${name}`) as HTMLButtonElement | null;
 
-  it("shows with drawn art, follows Reference sheets per character and needs a profile", async () => {
+  it("shows with a picture, follows Reference sheets per character and draws one more once they are all there", async () => {
     setup();
     const mira = (await screen.findByTestId("additional-art-Mira")) as HTMLButtonElement;
     expect(mira.textContent).toBe("Add additional art");
     expect(mira.disabled).toBe(false);
     expect(mira.title).toBe("Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet.");
-    expect(button("Kael")).toBeNull();
-    expect(button("Tomas")!.disabled).toBe(true);
-    expect(button("Tomas")!.title).toBe("Generate a profile first: the sheets come from its outfits and accessories.");
+    // your own picture only: one more sheet, drawn from it
+    expect(button("Kael")!.disabled).toBe(false);
+    expect(button("Kael")!.title).toBe("Draw one more reference sheet of this character and add it; the pictures on the card stay.");
+    expect(button("Tomas")!.disabled).toBe(false);
+    expect(button("Tomas")!.title).toBe("Draw one more reference sheet of this character and add it; the pictures on the card stay.");
     act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 2 } }));
     expect(button("Mira")!.title).toBe("Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet.");
     act(() => useSettings.setState({ config: { interactive_images_reference_sheets: 1 } }));
-    expect(button("Mira")!.disabled).toBe(true);
-    expect(button("Mira")!.title).toBe("Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.");
+    expect(button("Mira")!.disabled).toBe(false);
+    expect(button("Mira")!.title).toBe("Draw one more reference sheet of this character and add it; the pictures on the card stay.");
     // another job (a translation) keeps it off
     act(() => useSettings.setState({ config: {} }));
     expect(button("Mira")!.disabled).toBe(false);
@@ -2071,10 +2112,13 @@ describe("Expand Art style reference", () => {
     const button = (await screen.findByTestId("style-expand")) as HTMLButtonElement;
     await waitFor(() => expect(button.disabled).toBe(false));
     fireEvent.click(button);
-    expect(screen.getByRole("dialog", { name: "Expand Art style reference" }).textContent).toContain("This sends 1 image request to your image model. The new picture is added to your expanded references, which take turns as the art style.");
+    expect(screen.getByRole("dialog", { name: "Expand Art style reference" }).textContent).toContain("Each picture is 1 image request to your image model. The new pictures are added to your expanded references, which take turns as the art style.");
     expect(api.interactiveExpandStyle).not.toHaveBeenCalled();
+    const count = screen.getByLabelText("Pictures to draw:") as HTMLInputElement;
+    expect(count.value).toBe("1");
+    fireEvent.change(count, { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "Yes" }));
-    await waitFor(() => expect(api.interactiveExpandStyle).toHaveBeenCalledWith("/books/a.epub"));
+    await waitFor(() => expect(api.interactiveExpandStyle).toHaveBeenCalledWith("/books/a.epub", 3));
     expect((await screen.findByTestId("style-expand-note")).textContent).toContain("Drawing the expanded art style reference");
     api.stored = [{ path: "/out/art_style_expanded_1.png", on: true, kind: "expanded" }];
     api.jobs.mockResolvedValue({ current: null, queue: [], history: [job("done", { outputs: ["/out/art_style_expanded_1.png"] })] });

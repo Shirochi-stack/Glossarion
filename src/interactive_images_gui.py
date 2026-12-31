@@ -2454,6 +2454,21 @@ def _ask(parent, title, text):
         return QMessageBox.question(parent, title, text) == QMessageBox.Yes
 
 
+def _ask_count(parent, title, text, label, most):
+    """:func:`_ask` with a number field (1 to ``most``) under the text: the number, 0 for No."""
+    from review_dialog import confirm_prompt_profile_action
+    row = QWidget()
+    line = QHBoxLayout(row)
+    line.setContentsMargins(0, 8, 0, 8)
+    spin = QSpinBox()   # native
+    spin.setRange(1, most)
+    line.addStretch()
+    line.addWidget(QLabel(label))
+    line.addWidget(spin)
+    line.addStretch()
+    return spin.value() if confirm_prompt_profile_action(parent, title, text, extra=row) else 0
+
+
 # ---------------------------------------------------------------------------------------------
 # A book's character pictures: rename, reorder, delete, regenerate one sheet, art undo / redo
 # (the cards, the picture viewer and the gallery share these; every change is one art undo step)
@@ -3224,25 +3239,24 @@ class CharacterCard(QFrame):
                                   anchor=self.editor)
 
     def update_more_art(self, refs=None):
-        """**Add additional art**: shown when the character has drawn art, enabled when its profile plans sheets
-        (up to Reference sheets per character) it has not got yet. ``refs``: the book's references (None = the
-        last shown ones)."""
+        """**Add additional art**: shown when the character has a picture; it draws the planned sheets (up to
+        Reference sheets per character) not drawn yet, else one more. ``refs``: the book's references (None = the last
+        shown ones)."""
         if refs is None:
             refs = self._shown[0] if self._shown is not None else core.empty_references()
-        shown = core.has_drawn_art(refs, self.name)
-        has_profile = bool(core.profile_text(refs, self.name))
-        count = len(core.additional_sheets(refs, self.name, self.editor.reference_sheets_cap())) if shown else 0
-        self._more_art = (shown, has_profile, count)
+        shown = bool(core.character_pictures(refs, self.name))
+        count = len(core.planned_additions(refs, self.name, self.editor.reference_sheets_cap())) if shown else 0
+        self._more_art = (shown, count)
         self._show_more_art()
 
     def _show_more_art(self):
-        shown, has_profile, count = self._more_art
-        enabled = shown and has_profile and count > 0 and not self._busy
+        shown, count = self._more_art
+        enabled = shown and not self._busy
         if not enabled:
             self.editor.park_focus(self.more_art_btn)
         self.more_art_btn.setVisible(shown)
         self.more_art_btn.setEnabled(enabled)
-        self.more_art_btn.setToolTip(core.additional_art_tooltip(has_profile, count))
+        self.more_art_btn.setToolTip(core.additional_art_tooltip(count))
 
     def set_status(self, text):
         self.status.setText(text)
@@ -3299,11 +3313,12 @@ class CharacterCard(QFrame):
         self.not_visible_comment.setVisible(bool(comment))
         self.not_visible.setToolTip(core.NOT_VISIBLE_TOOLTIP + ("\n\n" + comment if comment else ""))
         self.ask_again_btn.setVisible(unseen)
+        redraws = core.has_sheets(refs, self.name)
         self._button_labels = ("Regenerate profile" if profile else "Generate profile",
-                               "Regenerate art" if drawn else "Generate art")
+                               "Regenerate art" if redraws else "Generate art")
         self._art_tip = ("Draw the reference sheets again (one per outfit and accessory variant, up to "
                          "Reference sheets per character); the pictures Glossarion drew before are replaced, "
-                         "yours stay" if drawn else "Draw the reference sheets from the profile (one per "
+                         "yours stay" if redraws else "Draw the reference sheets from the profile (one per "
                          "outfit and accessory variant, up to Reference sheets per character)")
         self._show_button_labels()
         self.update_more_art(refs)
@@ -4357,15 +4372,20 @@ class ReferencesEditor(QWidget):
         if refused or not self._style_ref_source:
             self._expand_note(refused)
             return False
-        if not _ask(self, core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION):
+        count = _ask_count(self, core.EXPAND_STYLE_TITLE, core.EXPAND_STYLE_QUESTION, core.EXPAND_STYLE_COUNT_LABEL,
+                           core.EXPAND_STYLE_MAX)
+        if not count:
             return False
         from interactive_images_runner import expand_style_reference
 
         # Your own image not saved yet: stored too, so it can be picked again
         own = self.style_ref_path if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM else ''
         drawn = run_bridge(self.owner).style_expanded
-        return self._draw_style_picture('expand', "✨ Drawing the expanded art style reference…",
-                                        expand_style_reference, lambda path: drawn.emit(path, own))
+
+        def draw(config, output_dir, **kwargs):   # each picture joins the gallery as soon as it is there
+            return expand_style_reference(config, output_dir, count=count, on_path=lambda path: drawn.emit(path, own),
+                                          **kwargs)
+        return self._draw_style_picture('expand', core.expand_style_working(count), draw)
 
     def create_reference_sheet(self):
         """Pick a picture and ask, then draw a reference sheet of the character in it
@@ -4385,15 +4405,15 @@ class ReferencesEditor(QWidget):
         return self._draw_style_picture('sheet', core.CREATE_SHEET_DRAWING, draw,
                                         run_bridge(self.owner).sheet_created.emit)
 
-    def _draw_style_picture(self, kind, drawing, draw, drawn):
-        """Run ``draw`` (a runner function that makes one picture) as this page's job; ``drawn(path)`` tells the app,
-        not this page, about the picture: its window may be closed by then."""
+    def _draw_style_picture(self, kind, drawing, draw, drawn=None):
+        """Run ``draw`` (a runner function that makes pictures) as this page's job; ``drawn(path)`` tells the app,
+        not this page, about the one picture: its window may be closed by then."""
         factory = self.client_factory
 
         def prepare(config, output_dir, stop, log, batch):
             def work():
                 result = draw(config, output_dir, stop_event=stop, log=log, client_factory=factory, batch=batch)
-                if result.ok:
+                if result.ok and drawn is not None:
                     drawn(result.path)
                 return result
             return work
@@ -4486,9 +4506,9 @@ class ReferencesEditor(QWidget):
         def look():
             others = (len(self.book_images()) > 1 if value == core.STYLE_REFERENCE_BOOK else
                       bool(self.generated_images()) if value == core.STYLE_REFERENCE_GENERATED else None)
-            # the expanded references: the first one in rotation (they take turns)
+            # the expanded references: the newest one in rotation (they take turns)
             path = core.style_reference_choice_path(value, own, output_dir, refs,
-                                                    next(iter(core.expanded_rotation(listed)), ''))
+                                                    core.newest_expanded_reference(listed))
             if not (path and os.path.isfile(path)):
                 return value, path, None, None, others
             shown = core.cropped_style_reference(path, core.style_reference_crop(crops, path))
@@ -5317,15 +5337,21 @@ class ReferencesEditor(QWidget):
             for name in names:
                 line = core.character_entry_text(entries, name, settings)
                 items.append((name, name, line if line != name else ''))
-            return (items, core.selected_reference_characters(entries, settings, refs, hand_added=False), dict(pool),
-                    core.entry_genders(entries, names), core.pick_spellings(entries, names))
+            # the other names of a character: blue, under the main one, one tick for all (one reference sheet)
+            kinds, genders, links = dict(pool), core.entry_genders(entries, names), {}
+            for main, others in core.pick_links(entries).items():
+                for name, kind in others:
+                    items.append((name, name, core.pick_link_tooltip(main)))
+                    links[name], kinds[name], genders[name] = main, kind, genders.get(main, '')
+            return (items, core.selected_reference_characters(entries, settings, refs, hand_added=False), kinds,
+                    genders, core.pick_spellings(entries, names), links)
 
         def fill(found):
             if isinstance(found, Exception):
                 dialog.loading.set_text(f"The glossary could not be read: {found}")
                 return
-            items, current, kinds, genders, spellings = found
-            dialog.set_items(items, current, kinds, genders, f"{what} ({len(items)} entries of every type).")
+            items, current, kinds, genders, spellings, links = found
+            dialog.set_items(items, current, kinds, genders, f"{what} ({len(items)} entries of every type).", links)
             count_pick_mentions(dialog, output_dir, spellings)
 
         if self._background:
@@ -5863,10 +5889,9 @@ class ReferencesEditor(QWidget):
             self._set_busy(False)
             self.status.setText("")
             self._expand_note(
-                f"The art style reference was not expanded: {result}" if isinstance(result, Exception) else
-                "Stopped; the art style reference is unchanged." if result.stopped else
-                f"The art style reference was not expanded: {result.error}" if result.error else
-                "✅ The new picture is in your expanded references, in rotation.")
+                core.expand_style_note(0, error=result) if isinstance(result, Exception) else
+                ("✅ " if result.ok else "")
+                + core.expand_style_note(len(result.paths), result.wanted, result.stopped, result.error))
             return
         if kind == 'sheet':   # the new sheet is in the gallery already (_sheet_created)
             self._set_busy(False)

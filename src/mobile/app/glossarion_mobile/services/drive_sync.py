@@ -181,7 +181,8 @@ class MobileDriveSync:
     def sync_settings(self) -> dsc.SyncSettings:
         entry = self._entry()
         return dsc.SyncSettings(enabled=bool(entry.get("enabled")), mode=dsc.normalize_mode(entry.get("mode")),
-                                folder="/".join(dsc.folder_parts(entry.get("folder"))), signed_in=self.signed_in())
+                                folder="/".join(dsc.folder_parts(entry.get("folder"))), signed_in=self.signed_in(),
+                                one_zip=bool(entry.get("one_zip")))
 
     def active(self) -> bool:
         """Sync is on and an account is connected (the card's "Sync to Drive now" shows then)."""
@@ -195,6 +196,7 @@ class MobileDriveSync:
         current = self.core.worker.current
         return {"available": True, "supported": self.supported, "signed_in": settings.signed_in,
                 "enabled": settings.enabled, "mode": settings.mode, "folder": settings.folder,
+                "one_zip": settings.one_zip,
                 "last_sync": dict(last) if isinstance(last, Mapping) else None,
                 "busy": bool(self.core.worker.busy), "current": str(getattr(current, "label", "") or "")}
 
@@ -214,6 +216,11 @@ class MobileDriveSync:
 
     async def set_mode(self, mode: str) -> dict:
         await self.run_io(self._mutate, lambda entry: entry.update(mode=dsc.normalize_mode(mode)))
+        self._emit()
+        return self.ui_state()
+
+    async def set_one_zip(self, value: bool) -> dict:
+        await self.run_io(self._mutate, lambda entry: entry.update(one_zip=bool(value)))
         self._emit()
         return self.ui_state()
 

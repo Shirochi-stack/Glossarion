@@ -2106,6 +2106,10 @@ class AutoRedactionDialog(RefusalPatternsDialog):
     def _store_settings(self):
         self.translator_gui.config[auto_redaction.WORDS_KEY] = list(self.patterns)
         self.translator_gui.config[auto_redaction.ENABLED_KEY] = bool(self.enable_cb.isChecked())
+        for window in QApplication.topLevelWidgets():  # the open EPUB readers mark the words on their page
+            mark = getattr(window, '_mark_redacted_words', None)
+            if callable(mark):
+                mark()
 
     def _update_buttons(self):
         btn = getattr(self.translator_gui, '_auto_redaction_btn', None)
@@ -2114,6 +2118,22 @@ class AutoRedactionDialog(RefusalPatternsDialog):
                 btn.setText(auto_redaction.button_text(self.enable_cb.isChecked()))
             except RuntimeError:
                 pass  # Other Settings was closed and its button deleted
+
+
+def open_auto_redaction(gui):
+    """Show the Auto Redaction management window of *gui* (Other Settings and the EPUB reader's menu)."""
+    try:
+        dialog = getattr(gui, '_auto_redaction_dialog', None)
+        if dialog is None:
+            dialog = gui._auto_redaction_dialog = AutoRedactionDialog(None, gui)
+            dialog.setWindowModality(Qt.NonModal)
+        elif not dialog.isVisible():
+            dialog._reload_from_config()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+    except Exception as e:
+        QMessageBox.critical(None, "Error", f"Failed to open Auto Redaction management: {e}")
 
 
 def _halgakos_icon_path(base_dir=''):

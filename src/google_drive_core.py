@@ -452,6 +452,11 @@ FATAL_CODES = frozenset({"sign_in", "auth", "cancelled", "limits", "network", "r
                          "protocol", "maybe_uploaded"})
 
 
+#: A dropped connection, a busy server or a rate limit: the same step is tried again after these waits (seconds).
+RETRY_WAITS = (1.0, 2.0, 4.0, 8.0, 15.0)
+_RETRY_CODES = frozenset({"network", "maybe_uploaded", "server", "rate_limited"})
+
+
 class DriveClient:
     """Drive v3 calls for one account. ``access(rejected)`` returns a valid access token (a new one
     when ``rejected`` was refused with HTTP 401); every request is retried once after a 401.
@@ -471,8 +476,48 @@ class DriveClient:
 
     # ---- plumbing -----------------------------------------------------------------------------------
 
-    def _request(self, method: str, url: str, cancel: Optional[CancelToken] = None, *,
-                 headers: Optional[Mapping[str, str]] = None, body: Any = None, upload: bool = False) -> HttpResponse:
+    def _request(self, method: str, url: str, cancel: Optional[CancelToken] = None, *, again: bool = False,
+                 **options: Any) -> HttpResponse:
+        """One request; a lookup (or ``again``: another one that is safe to repeat) is retried after a dropped
+        connection or a busy server."""
+        cancel = cancel or CancelToken()
+        waits = iter(RETRY_WAITS if again or method == "GET" else ())
+        while True:
+            response = None
+            try:
+                response = self._request_once(method, url, cancel, **options)
+                if response.status not in (403, 429) and response.status < 500:
+                    return response
+                self.require(response)
+            except ShareError as exc:
+                wait = next(waits, None) if exc.code in _RETRY_CODES else None
+                if wait is None or cancel.wait(wait):
+                    if response is not None:
+                        return response   # the caller reports it
+                    raise
+
+    def _put(self, session: str, body: bytes, content_range: str, size: int, mime: str, waits: Any,
+             cancel: CancelToken) -> tuple:
+        """``(answer, asked)`` for one chunk. After a dropped connection Drive is asked how much of the file it has
+        (``asked``), so a file that did arrive is not sent again and no second copy is made."""
+        asked = False
+        while True:
+            try:
+                response = self._request_once("PUT", session, cancel, body=body, upload=True,
+                                              headers={"Content-Type": mime, "Content-Range": content_range})
+                if asked and response.status in (404, 410):
+                    raise ShareError("protocol", "Google Drive ended the upload early. Sync again to send this file.")
+                self.require(response, expected=(200, 201, 308))
+                return response, asked
+            except ShareError as exc:
+                wait = next(waits, None) if exc.code in _RETRY_CODES else None
+                if wait is None or cancel.wait(wait):
+                    raise
+                body, content_range, asked = b"", f"bytes */{size}", True
+
+    def _request_once(self, method: str, url: str, cancel: Optional[CancelToken] = None, *,
+                      headers: Optional[Mapping[str, str]] = None, body: Any = None,
+                      upload: bool = False) -> HttpResponse:
         cancel = cancel or CancelToken()
         cancel.check()
         token = self.access("")
@@ -635,7 +680,7 @@ class DriveClient:
             method = "POST"
             if parent:
                 metadata["parents"] = [_check_id(parent)]
-        response = self._request(method, url, cancel, body=self._json(metadata),
+        response = self._request(method, url, cancel, again=True, body=self._json(metadata),
                                  headers={"Content-Type": "application/json", "X-Upload-Content-Type": mime,
                                           "X-Upload-Content-Length": str(size)})
         if file_id and response.status == 404:
@@ -643,14 +688,14 @@ class DriveClient:
         self.require(response)
         session = self._check_session(response.headers.get("location", ""))
         if size == 0:
-            response = self._request("PUT", session, cancel, body=b"", upload=True,
-                                     headers={"Content-Type": mime, "Content-Range": "bytes */0"})
+            response, _asked = self._put(session, b"", "bytes */0", 0, mime, iter(RETRY_WAITS), cancel)
             self.require(response, expected=(200, 201))
             if progress is not None:
                 progress(0, 0)
             return DriveFile.from_json(response.json())
         chunk_size = int(self.chunk_size or CHUNK_SIZE)
         offset = 0
+        waits = iter(RETRY_WAITS)
         with open(path, "rb") as handle:
             while offset < size:
                 cancel.check()
@@ -658,15 +703,15 @@ class DriveClient:
                 if not chunk:
                     raise ShareError("missing_file", "The upload copy ended early.")
                 end = offset + len(chunk)
-                response = self._request("PUT", session, cancel, body=chunk, upload=True,
-                                         headers={"Content-Type": mime,
-                                                  "Content-Range": f"bytes {offset}-{end - 1}/{size}"})
-                self.require(response, expected=(200, 201, 308))
+                response, asked = self._put(session, chunk, f"bytes {offset}-{end - 1}/{size}", size, mime, waits,
+                                            cancel)
                 if response.status == 308:
                     stored = re.fullmatch(r"bytes=0-(\d+)", response.headers.get("range", ""))
                     acknowledged = int(stored[1]) + 1 if stored else 0
-                    if not offset < acknowledged <= end or acknowledged >= size:
+                    if not (0 if asked else offset + 1) <= acknowledged <= end or acknowledged >= size:
                         raise ShareError("protocol", "Google Drive did not acknowledge the upload chunk.")
+                    if acknowledged > offset:
+                        waits = iter(RETRY_WAITS)   # it moves on: a later break gets every retry again
                     offset = acknowledged
                     handle.seek(offset)
                 else:

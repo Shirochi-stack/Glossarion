@@ -114,6 +114,7 @@ def _defaults() -> dict:
             "enabled": False,
             "mode": dsc.DEFAULT_MODE,
             "folder": dsc.DEFAULT_FOLDER,
+            "one_zip": False,
             "use_own_client": False,
             "client_id": "",
             "client_secret": "",  # ENC:
@@ -199,10 +200,10 @@ class LibraryCloudStore:
         drive = self.read()["drive"]
         return dsc.SyncSettings(enabled=bool(drive.get("enabled")), mode=dsc.normalize_mode(drive.get("mode")),
                                 folder="/".join(dsc.folder_parts(drive.get("folder"))),
-                                signed_in=bool(drive.get("refresh_token")))
+                                signed_in=bool(drive.get("refresh_token")), one_zip=bool(drive.get("one_zip")))
 
     def set_drive_options(self, *, enabled: Optional[bool] = None, mode: Optional[str] = None,
-                          folder: Optional[str] = None) -> dsc.SyncSettings:
+                          folder: Optional[str] = None, one_zip: Optional[bool] = None) -> dsc.SyncSettings:
         def change(data: dict) -> None:
             drive = data["drive"]
             if enabled is not None:
@@ -211,6 +212,8 @@ class LibraryCloudStore:
                 drive["mode"] = dsc.normalize_mode(mode)
             if folder is not None:
                 drive["folder"] = "/".join(dsc.folder_parts(folder))
+            if one_zip is not None:
+                drive["one_zip"] = bool(one_zip)
 
         self.mutate(change)
         return self.drive_settings()

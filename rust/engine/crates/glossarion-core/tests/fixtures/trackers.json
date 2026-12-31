@@ -3674,7 +3674,8 @@
            {"label": "Customer", "chapter_index": 3, "chapter_num": 4, "chapter_file": "ch004.xhtml"},
            {"label": "Best friend", "chapter_index": 4, "chapter_num": 5, "chapter_file": "ch005.xhtml"}
           ],
-          "changes": [{"from": "Customer", "to": "Best friend", "chapter_index": 4, "chapter_num": 5, "chapter_file": "ch005.xhtml"}]
+          "changes": [{"from": "Customer", "to": "Best friend", "chapter_index": 4, "chapter_num": 5, "chapter_file": "ch005.xhtml"}],
+          "same_character": false
          }
         },
         "descriptions": [

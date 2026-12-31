@@ -1038,7 +1038,11 @@ class ChaptersTab:
         if row.kind in ("chapter", "chunk") and (row.filename or (parent and parent.filename)):
             target = parent or row
             chapter = target.opf_position
-            mode = "translated" if target.status in ("completed", "merged") else "original"
+            # without its translated file (deleted since the list was read) the raw chapter is shown
+            translated = target.status in ("completed", "merged") and (
+                not target.info or not self.page.workspace
+                or pm.exact_output_path(self.page.workspace, target.info) is not None)
+            mode = "translated" if translated else "original"
             self.page.open_reader(chapter=chapter, chapter_filename=target.filename or None, mode=mode)
             return
         self.open_row_sheet(row)

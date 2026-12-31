@@ -9,6 +9,7 @@ description = "Glossarion Rust (experimental): share hosting, Google Drive sync 
 aes-gcm = "0.10"
 anyhow.workspace = true
 base64.workspace = true
+bytes = "1"
 futures.workspace = true
 glossarion-providers = { path = "../glossarion-providers" }
 hkdf = "0.12"

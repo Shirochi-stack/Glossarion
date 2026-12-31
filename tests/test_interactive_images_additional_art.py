@@ -3,7 +3,7 @@
 The automatic paths (Auto at run start, Generate all missing, a run) never add reference sheets to a character
 that already has drawn art (a sheet, or a picture drawn before there were sheets): a character without art gets
 its whole sheet plan. The card's **Add additional art** draws only the planned sheets not drawn yet, each from its
-parent sheet; sheet 1 is never redrawn.
+parent sheet; sheet 1 is never redrawn. Once they are all there (or the picture is your own) it draws one more sheet.
 """
 import os
 import sys
@@ -66,29 +66,33 @@ def test_additional_sheets_are_the_missing_planned_ones_of_a_character_with_draw
     assert [s['id'] for s in core.additional_sheets(refs, 'Mira', 4)] == [s['id'] for s in plan[1:]]
     settings = core.settings_from_config(dict(CONFIG, interactive_images_reference_sheets=2))
     assert [s['id'] for s in core.additional_sheets(refs, 'Mira', settings)] == [plan[1]['id']]
-    assert core.additional_sheets(refs, 'Mira', 1) == []
+    # every planned sheet is there: one more, from the first one, with no outfit
+    assert core.planned_additions(refs, 'Mira', 1) == []
+    (extra,) = core.additional_sheets(refs, 'Mira', 1)
+    assert extra['id'] == 'extra#1' and extra['outfit_text'] == '' and extra['order'] >= len(plan)
+    assert extra['parent'] == (core.sheet_info(refs, core.character_images(refs, 'Mira')[1][0]) or plan[0])['id']
 
 
-def test_no_drawn_art_means_no_additional_sheets_but_the_whole_plan_is_missing(book):
+def test_your_own_picture_gets_one_more_sheet_and_no_picture_gets_none(book):
     _mira(book, None)
     refs = core.load_references(str(book))
+    assert core.additional_sheets(refs, 'Mira', 4) == []               # nothing to draw it from: Generate art
     own = book / 'mine.png'
     own.write_bytes(_png())
-    core.add_reference_image(str(book), refs, str(own), 'Mira')        # your own image is not drawn art
-    assert not core.has_drawn_art(refs, 'Mira') and core.additional_sheets(refs, 'Mira', 4) == []
+    rel = core.add_reference_image(str(book), refs, str(own), 'Mira')  # your own image is not drawn art
+    assert not core.has_drawn_art(refs, 'Mira') and core.planned_additions(refs, 'Mira', 4) == []
+    assert [s['parent'] for s in core.additional_sheets(refs, 'Mira', 4)] == [core.PICTURE_PARENT + rel]
     assert len(core.missing_sheets(refs, 'Mira', 4)) == 4
 
 
 def test_the_tooltips():
     assert core.ADDITIONAL_ART_LABEL == "Add additional art"
-    assert core.additional_art_tooltip(True, 3) == (
+    assert core.additional_art_tooltip(3) == (
         "Draw the 3 more reference sheets this profile plans (outfits and accessories), from the first sheet.")
-    assert core.additional_art_tooltip(True, 1) == (
+    assert core.additional_art_tooltip(1) == (
         "Draw the 1 more reference sheet this profile plans (outfits and accessories), from the first sheet.")
-    assert core.additional_art_tooltip(True, 0) == (
-        "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more.")
-    assert core.additional_art_tooltip(False, 0) == (
-        "Generate a profile first: the sheets come from its outfits and accessories.")
+    assert core.additional_art_tooltip(0) == (
+        "Draw one more reference sheet of this character and add it; the pictures on the card stay.")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -161,11 +165,32 @@ def test_add_additional_art_draws_exactly_the_missing_sheets_from_their_parents(
         assert [_colour_of(part) for part in content[1:]] == [_file_colour(book, files[parent['id']])]
     assert sorted(parents) == sorted(by_id[sheet['parent']]['id'] for sheet in plan[1:])
     assert any(parent != plan[0]['id'] for parent in parents)              # a deeper sheet from its own parent
-    # nothing is missing now: a second click sends nothing
+    # nothing planned is missing now: each further click adds one more, drawn from the first sheet
     fleet.sent.clear()
     again = runner.build_additional_art(dict(CONFIG, interactive_images_reference_sheets=cap), str(book), ['Mira'],
                                         client_factory=fleet.factory, **QUIET)
-    assert again.images == 0 and not fleet.of('image')
+    assert again.images == 1
+    (request,) = fleet.of('image')
+    assert [_colour_of(part) for part in request['messages'][-1]['content'][1:]] == [_file_colour(book, rel)]
+    after = core.character_images(core.load_references(str(book)), 'Mira')[1]
+    assert after[:cap] == drawn and len(after) == cap + 1
+
+
+def test_add_additional_art_draws_one_from_your_own_picture_and_keeps_it(book):
+    refs = core.load_references(str(book))
+    own = book / 'mine.png'
+    own.write_bytes(_png((50, 0, 0)))
+    rel = core.add_reference_image(str(book), refs, str(own), 'Mira')   # no profile either
+    core.save_references(str(book), refs)
+    fleet = SheetFleet()
+    for count in (1, 2):
+        result = runner.build_additional_art(dict(CONFIG), str(book), ['Mira'], client_factory=fleet.factory, **QUIET)
+        assert (result.images, result.failed) == (1, 0)
+        mine, drawn = core.character_images(core.load_references(str(book)), 'Mira')
+        assert mine == [rel] and len(drawn) == count
+    refs = core.load_references(str(book))
+    assert [core.sheet_info(refs, r)['id'] for r in drawn] == ['extra#1', 'extra#2']
+    assert _colour_of(fleet.of('image')[0]['messages'][-1]['content'][1]) == _file_colour(book, rel)
 
 
 def test_add_additional_art_runs_a_level_in_parallel_with_batch_mode(book):
@@ -176,7 +201,7 @@ def test_add_additional_art_runs_a_level_in_parallel_with_batch_mode(book):
     assert len(fleet.of('image')) == 3 and fleet.most == 3
 
 
-def test_add_additional_art_does_nothing_without_drawn_art(book):
+def test_add_additional_art_does_nothing_without_a_picture(book):
     _mira(book, None)
     fleet = SheetFleet()
     result = runner.build_additional_art(dict(CONFIG), str(book), ['Mira'], client_factory=fleet.factory, **QUIET)
@@ -245,8 +270,8 @@ def test_the_card_button_shows_enables_and_explains(book, qt_cleanup):
     editor.refs = core.load_references(str(book))
     editor._render()
     mira = editor._cards['Mira']
-    assert not mira.more_art_btn.isHidden() and not mira.more_art_btn.isEnabled()
-    assert mira.more_art_btn.toolTip() == core.additional_art_tooltip(False, 0)
+    assert not mira.more_art_btn.isHidden() and mira.more_art_btn.isEnabled()
+    assert mira.more_art_btn.toolTip() == core.additional_art_tooltip(0)
     core.set_profile(editor.refs, 'Mira', OUTFITS_PROFILE, 'edited')
     editor.save()
     editor._render()
@@ -254,7 +279,7 @@ def test_the_card_button_shows_enables_and_explains(book, qt_cleanup):
     editor.sheets_spin.setValue(2)                                        # the setting caps the count at once
     assert mira.more_art_btn.toolTip().startswith("Draw the 1 more reference sheet this")
     editor.sheets_spin.setValue(1)
-    assert not mira.more_art_btn.isEnabled() and mira.more_art_btn.toolTip() == core.additional_art_tooltip(True, 0)
+    assert mira.more_art_btn.isEnabled() and mira.more_art_btn.toolTip() == core.additional_art_tooltip(0)
     editor.hide()
     editor.deleteLater()
 
@@ -273,7 +298,7 @@ def test_the_card_button_draws_the_missing_sheets_through_the_card_job(book, qt_
     _own, drawn = core.character_images(refs, 'Mira')
     assert len(fleet.of('image')) == 3 and drawn[0] == rel and len(drawn) == 4
     mira = editor._cards['Mira']
-    assert not mira.more_art_btn.isEnabled() and mira.more_art_btn.toolTip() == core.additional_art_tooltip(True, 0)
+    assert mira.more_art_btn.isEnabled() and mira.more_art_btn.toolTip() == core.additional_art_tooltip(0)
     assert mira.art_btn.text() == "Regenerate art" and mira.art_btn.isEnabled()
     editor.hide()
     editor.deleteLater()

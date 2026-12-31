@@ -27,13 +27,15 @@ from test_interactive_images_fix import Painter, _picture  # noqa: E402
 
 @pytest.fixture
 def asked(monkeypatch):
-    """The questions asked, as ``(title, text)``; ``asked.answer`` is the click."""
+    """The questions asked, as ``(title, text)``; ``asked.answer`` is the click, ``asked.count`` the number typed."""
     import interactive_images_gui as ixg
 
     class Asked(list):
-        answer = True
+        answer, count = True, 1
     found = Asked()
     monkeypatch.setattr(ixg, '_ask', lambda _parent, title, text: found.append((title, text)) or found.answer)
+    monkeypatch.setattr(ixg, '_ask_count', lambda _parent, title, text, _label, _most: (
+        found.append((title, text)) or (found.count if found.answer else 0)))
     return found
 
 
@@ -76,6 +78,39 @@ def test_expand_asks_sends_what_the_page_shows_and_selects_the_new_picture_at_on
     assert editor.scope_config()[core.STYLE_REFERENCE_EXPANDED_PATH_KEY] == path
     assert editor.expand_btn.text() == core.EXPAND_STYLE_LABEL and editor.expand_btn.isEnabled()
     assert editor.generate_split.isEnabled()
+
+
+def test_expand_draws_as_many_as_you_ask_for_and_the_newest_is_the_choice(book, asked):
+    """Owner 2026-12-31: "expand how many art style references they want", the last one created by default."""
+    owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'halgakos_human'})
+    painter = Painter(reply=_picture())
+    editor.client_factory = painter.factory
+    asked.count = 3
+    editor.expand_btn.click()
+    assert '3' in editor.expand_note.text()
+    _wait(editor)
+    rows = owner.config[core.STYLE_REFERENCE_EXPANDED_KEY]
+    assert len(painter.sent) == len(rows) == 3 and all(row['on'] for row in rows)
+    assert owner.config[core.STYLE_REFERENCE_EXPANDED_PATH_KEY] == rows[-1]['path'] == editor._style_ref_source
+
+
+def test_the_expand_question_has_a_number_field(book, monkeypatch):
+    import interactive_images_gui as ixg
+    import review_dialog
+    from PySide6.QtWidgets import QSpinBox
+
+    seen = []
+
+    def confirm(_parent, _title, _text, extra=None):
+        spin = extra.findChild(QSpinBox)
+        seen.append((spin.minimum(), spin.maximum(), spin.value()))
+        spin.setValue(4)
+        return len(seen) == 1
+    monkeypatch.setattr(review_dialog, 'confirm_prompt_profile_action', confirm)
+    _owner_, editor = _editor(book)
+    ask = lambda: ixg._ask_count(editor, 'Expand', 'How many?', core.EXPAND_STYLE_COUNT_LABEL,  # noqa: E731
+                                 core.EXPAND_STYLE_MAX)
+    assert (ask(), ask()) == (4, 0) and seen[0] == (1, 20, 1)
 
 
 def test_a_failed_expansion_says_why_and_changes_nothing(book, asked):
@@ -126,7 +161,8 @@ def test_the_new_picture_is_kept_when_the_page_closed_meanwhile(book, asked, mon
     path = str(book / 'made.png')
     Path(path).write_bytes(_png((1, 2, 3)))
     monkeypatch.setattr(runner, 'expand_style_reference',
-                        lambda *_a, **_k: gate.wait(10) and runner.FixResult(path=path))
+                        lambda *_a, on_path=None, **_k: gate.wait(10) and (
+                            on_path(path) or runner.FixResult(path=path, paths=[path])))
     owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'lilith'})
     editor.expand_btn.click()
     editor.deleteLater()

@@ -235,18 +235,28 @@ def _run_expand_style(ctx: Any, core: Any, runner: Any, owner: Any, config: Any,
     references here, not in the screen, which may be closed by then."""
     ctx.phase("Creating the reference sheet" if picture else "Expanding the art style reference")
     options = {"stop_event": _CtxStop(ctx), "log": ctx.log, "batch": runner.batch_settings_from_owner(owner)}
-    result = (runner.create_reference_sheet(config, folder, picture, **options) if picture
-              else runner.expand_style_reference(config, folder, **options))
     store = getattr(getattr(ctx, "service", None), "config_store", None)
-    if result.ok and store is not None:
+
+    def drawn(path: str) -> None:
+        if store is None:
+            return
         # the gallery as it is saved now: the settings may have changed while the picture was drawn
         values = {key: store.get(key) for key in (core.STYLE_REFERENCE_EXPANDED_KEY,
                                                   core.STYLE_REFERENCE_EXPANDED_PATH_KEY, core.STYLE_REFERENCE_KEY)}
-        (core.add_reference_sheet if picture else core.set_expanded_style_reference)(values, result.path)
+        (core.add_reference_sheet if picture else core.set_expanded_style_reference)(values, path)
         store.set_many({key: value for key, value in values.items() if value is not None})
         store.flush()
+
+    if picture:
+        result = runner.create_reference_sheet(config, folder, picture, **options)
+        if result.ok:
+            drawn(result.path)
+    else:   # each picture joins as soon as it is drawn
+        result = runner.expand_style_reference(config, folder, count=ctx.params.get("count") or 1, on_path=drawn,
+                                               **options)
     ctx.set_result(**{"create_reference_sheet" if picture else "expand_style_reference": {
-        "path": result.path if result.ok else "", "stopped": result.stopped, "error": result.error}})
+        "path": result.path, "stopped": result.stopped, "error": result.error,
+        "drawn": len(result.paths), "wanted": result.wanted}})
     if result.ok:
         ctx.phase("Reference sheet created" if picture else "Art style reference expanded")
         return {"ok": True, "outputs": []}

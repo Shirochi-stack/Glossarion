@@ -504,8 +504,8 @@ enum CardWork {
     /// `versions` above 1 with Generate art: that many new versions of each card's art (Regenerate art ▾).
     /// `names` None: Generate references, what the characters still lack.
     References { names: Option<Vec<String>>, step: crate::interactive_images::CardStep, versions: usize },
-    /// ✨ Expand Art style reference: one new picture in the selected art style.
-    ExpandStyle,
+    /// ✨ Expand Art style reference: `count` new pictures in the selected art style.
+    ExpandStyle { count: usize },
     /// 📋 Create Reference sheet of the character in your own picture.
     CreateSheet { picture: PathBuf },
     /// 📋 Create reference sheet… of one card's own pictures (each with the part to send): the sheets replace them.
@@ -1777,10 +1777,10 @@ impl JobEngine {
         self.submit_card_art_job(book_id_or_path, CardWork::References { names, step, versions })
     }
 
-    /// **✨ Expand Art style reference** as its own job; the new picture joins the Expanded references, which become the
-    /// art style (the job's output is its path). A failure or a Stop changes nothing.
-    pub fn submit_expand_style_job(&self, book_id_or_path: String) -> Result<JobInfo> {
-        self.submit_card_art_job(book_id_or_path, CardWork::ExpandStyle)
+    /// **✨ Expand Art style reference** as its own job; each of the `count` new pictures joins the Expanded references,
+    /// which become the art style, once it is drawn (the job's outputs are their paths).
+    pub fn submit_expand_style_job(&self, book_id_or_path: String, count: usize) -> Result<JobInfo> {
+        self.submit_card_art_job(book_id_or_path, CardWork::ExpandStyle { count })
     }
 
     /// **📋 Create Reference sheet** of the character in `picture` as its own job; the sheet joins the Expanded
@@ -1846,7 +1846,7 @@ impl JobEngine {
                 CardWork::Sheets { sheet: Some(_), .. } => "interactive_images_regenerate_sheet",
                 CardWork::Sheets { sheet: None, .. } => "interactive_images_additional_art",
                 CardWork::References { .. } => "interactive_images_references",
-                CardWork::ExpandStyle => "interactive_images_expand_style",
+                CardWork::ExpandStyle { .. } => "interactive_images_expand_style",
                 CardWork::CreateSheet { .. } => "interactive_images_create_sheet",
                 CardWork::CardSheets { .. } => "interactive_images_card_sheet",
                 CardWork::Picture { .. } => "interactive_images_regenerate_image",
@@ -1866,7 +1866,7 @@ impl JobEngine {
                 CardWork::References { names: None, .. } => "Generate references".into(),
                 CardWork::References { names: Some(names), step, .. } if names.len() == 1 => format!("{}: {}", step.label(), names[0]),
                 CardWork::References { names: Some(names), step, .. } => format!("{}: {} entries", step.label(), names.len()),
-                CardWork::ExpandStyle => "Expand Art style reference".into(),
+                CardWork::ExpandStyle { .. } => "Expand Art style reference".into(),
                 CardWork::CreateSheet { .. } => "Create Reference sheet".into(),
                 CardWork::CardSheets { name, .. } => format!("{}: {name}", crate::interactive_images_art::ART_STEP_CREATE_SHEET),
                 CardWork::Picture { file } => format!("{}: {file}", crate::interactive_images_art::REGENERATE_IMAGE_TITLE),
@@ -1912,21 +1912,26 @@ impl JobEngine {
                 CardWork::References { names, step, versions } => {
                     crate::interactive_images::build_card_references(&env, names.as_deref(), step, versions, progress).await
                 }
-                CardWork::ExpandStyle => crate::interactive_images::expand_style_reference(&env, progress).await.and_then(|r| {
-                    if !r.expanded.is_empty() {
-                        crate::interactive_images::add_expanded_picture(&engine.config, &r.expanded)?;
-                        engine.push_job_output(&jid, r.expanded.clone());
-                    }
-                    Ok(r)
-                }),
-                CardWork::CreateSheet { picture } => {
-                    crate::interactive_images::create_reference_sheet(&env, &picture, progress).await.and_then(|r| {
-                        if !r.expanded.is_empty() {
-                            crate::interactive_images::add_reference_sheet(&engine.config, &r.expanded)?;
-                            engine.push_job_output(&jid, r.expanded.clone());
+                CardWork::ExpandStyle { count } => {
+                    let drawn = |path: &str| {
+                        crate::interactive_images::add_expanded_picture(&engine.config, path)?;
+                        engine.push_job_output(&jid, path.to_string());
+                        Ok(())
+                    };
+                    // several pictures: the ended job's phase says how it went
+                    crate::interactive_images::expand_style_reference(&env, count, drawn, progress).await.inspect(|r| {
+                        if !r.note.is_empty() {
+                            engine.update_job_phase(&jid, &r.note);
                         }
-                        Ok(r)
                     })
+                }
+                CardWork::CreateSheet { picture } => {
+                    let drawn = |path: &str| {
+                        crate::interactive_images::add_reference_sheet(&engine.config, path)?;
+                        engine.push_job_output(&jid, path.to_string());
+                        Ok(())
+                    };
+                    crate::interactive_images::create_reference_sheet(&env, &picture, drawn, progress).await
                 }
                 CardWork::CardSheets { name, pictures } => {
                     // the ended job's phase is the card's status line

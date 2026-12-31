@@ -169,7 +169,10 @@ def test_settings_start_signed_out_with_sign_in_ready_and_save_the_drive_options
         assert "Halgakos.ico" in dialog.mode.styleSheet()
         dialog.drive_enabled.setChecked(True)
         dialog.folder.setText(" Books / Glossarion ")
+        assert not dialog.one_zip.isEnabled() and not dialog.one_zip.isChecked()   # the compiled file is one file
         dialog.mode.setCurrentIndex(dialog.mode.findData("full_raw"))
+        assert dialog.one_zip.isEnabled()
+        dialog.one_zip.setChecked(True)
         assert dialog.save()
         settings = store.drive_settings()
         assert (settings.enabled, settings.mode, settings.folder, settings.signed_in) == (
@@ -629,8 +632,8 @@ def test_card_menu_offers_share_and_sync_to_drive_only_when_sync_is_on(qapp, goo
         action.trigger()
         assert cloud.sync.worker.wait_idle(15)
         tree = google.tree()
-        assert tree.get("Glossarion/The Book/The Book.epub") == b"compiled epub bytes"
-        assert tree.get("Glossarion/The Book/translation_progress.json") == b"{}"
+        assert tree.get("Glossarion/The Book/The Book/The Book.epub") == b"compiled epub bytes"
+        assert tree.get("Glossarion/The Book/The Book/translation_progress.json") == b"{}"
     finally:
         library.close()
 

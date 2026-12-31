@@ -2617,6 +2617,7 @@ async fn epub_preview(
             };
             chapters_json.push(json!({
                 "index": idx,
+                "key": ch.key,
                 "spine_index": ch.spine_index,
                 "name": if ch.subtitle.is_empty() { &ch.output_file } else { &ch.subtitle },
                 "title": display_title,

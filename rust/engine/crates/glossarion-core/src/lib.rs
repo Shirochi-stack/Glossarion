@@ -49,6 +49,7 @@ pub mod tracker_files;
 pub mod txt;
 pub mod unified_glossary;
 pub mod vision_models;
+pub mod zip_files;
 
 use std::path::{Path, PathBuf};
 

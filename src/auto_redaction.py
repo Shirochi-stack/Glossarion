@@ -25,7 +25,7 @@ __all__ = [
     "ENABLED_KEY", "WORDS_KEY", "load_enabled", "load_words", "clean_word", "add_word", "edit_word",
     "merge_word_lines", "read_word_file", "register_glossary_text", "Redaction", "redact_messages",
     "redact_with", "restore_text", "restore_saved", "button_text", "add_lines", "added_message", "LINES_JS",
-    "MENU_TEXT", "MENU_TEXT_RAW_ONLY",
+    "MENU_TEXT", "OPEN_TEXT", "marked_words", "mark_ranges", "mark_colours", "MARKS_JS", "marks_script",
 ]
 
 ENABLED_KEY = "auto_redaction_enabled"
@@ -104,8 +104,7 @@ def read_word_file(path):
 # ---- "Add to auto redaction" in the EPUB readers ---------------------------------------------------
 
 MENU_TEXT = "Add to auto redaction"
-#: In the translated view of a book that has its raw text too: the AI is sent the raw text, so that is what to list
-MENU_TEXT_RAW_ONLY = "Add to auto redaction (raw view only)"
+OPEN_TEXT = "Open auto redaction menu"
 
 
 def add_lines(config, lines):
@@ -206,6 +205,113 @@ function glLinesAt(x, y) {
   return glLines(range);
 }
 """
+
+
+# ---- the marks of the EPUB readers --------------------------------------------------------------------
+
+def mark_colours(page):
+    """``(background, text)`` of a mark on a page of the colour *page* (``#rrggbb``): the inverse of the page's colour
+    under text in the page's colour. A middle grey's inverse is itself: black or white there."""
+    match = re.match(r"#?([0-9a-fA-F]{6})", str(page or ""))
+    rgb = [int((match.group(1) if match else "1e1e1e")[i:i + 2], 16) for i in (0, 2, 4)]
+    back = [255 - part for part in rgb]
+    light = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+    if abs(255 - 2 * light) < 90:
+        back = [0 if light > 127 else 255] * 3
+    return tuple("#%02x%02x%02x" % tuple(colour) for colour in (back, rgb))
+
+
+def marked_words(config):
+    """The words a reader marks: the listed ones, none while Auto Redaction is off (they are sent then)."""
+    return load_words(config) if load_enabled(config) else []
+
+
+def mark_ranges(text, words):
+    """``[(start, end)]`` of the listed words in one paragraph of plain text."""
+    pattern = compile_words(words)
+    return [match.span() for match in pattern.finditer(text or "")] if pattern else []
+
+
+#: ``glMarkRedacted(words)``: mark the listed words of the page in the inverse of its colour (:func:`mark_colours`),
+#: by the matching rules of :func:`compile_words`. The page itself is not changed (CSS Custom Highlight), so positions stay as they are.
+MARKS_JS = r"""
+function glMarkRedacted(words) {
+  if (!window.CSS || !CSS.highlights || !window.Highlight || !document.body) { return 0; }
+  CSS.highlights.delete('gl-redacted');
+  var SPACED = '0-9A-Za-z\\u00c0-\\u024f\\u0370-\\u052f\\u1e00-\\u1eff', spaced = new RegExp('[' + SPACED + ']');
+  var parts = (words || []).slice().sort(function (a, b) { return b.length - a.length; }).map(function (w) {
+    var body = w.split(/\s+/).map(function (p) { return p.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&'); }).join('\\s+');
+    return (spaced.test(w.charAt(0)) ? '(?<![' + SPACED + '])' : '') + body
+      + (spaced.test(w.charAt(w.length - 1)) ? '(?![' + SPACED + '])' : '');
+  });
+  if (!parts.length) { return 0; }
+  var find;
+  try { find = new RegExp(parts.join('|'), 'gi'); } catch (e) { return 0; }
+  var page = null;   // the colour the page shows
+  [document.body, document.documentElement].forEach(function (el) {
+    var c = window.getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+    if (!page && c && c.length >= 3 && (c.length < 4 || +c[3] > 0)) { page = c.slice(0, 3).map(Number); }
+  });
+  page = page || [255, 255, 255];
+  var light = 0.299 * page[0] + 0.587 * page[1] + 0.114 * page[2];
+  var back = page.map(function (part) {
+    return Math.abs(255 - 2 * light) < 90 ? (light > 127 ? 0 : 255) : 255 - part;
+  });
+  var style = document.getElementById('gl-redacted-style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'gl-redacted-style';
+    (document.head || document.documentElement).appendChild(style);
+  }
+  style.textContent = '::highlight(gl-redacted){background-color:rgb(' + back + ');color:rgb(' + page + ');}';
+  var SKIP = {RT: 1, RP: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1};
+  var ranges = [], text = '', nodes = [];
+  function inline(el) {
+    var d = '';
+    try { d = String(window.getComputedStyle(el).display || ''); } catch (e) {}
+    return d === '' || d === 'contents' || d.indexOf('inline') === 0 || d.indexOf('ruby') === 0;
+  }
+  function place(at, last) {
+    for (var i = nodes.length - 1; i > 0 && (nodes[i][1] > at || (last && nodes[i][1] === at)); i--) {}
+    return [nodes[i][0], at - nodes[i][1]];
+  }
+  function end() {
+    var m;
+    find.lastIndex = 0;
+    while (nodes.length && (m = find.exec(text))) {
+      if (!m[0]) { find.lastIndex++; continue; }
+      var a = place(m.index, false), b = place(m.index + m[0].length, true), r = document.createRange();
+      r.setStart(a[0], a[1]); r.setEnd(b[0], b[1]);
+      ranges.push(r);
+    }
+    text = ''; nodes = [];
+  }
+  (function walk(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3) {
+        if (n.nodeValue) { nodes.push([n, text.length]); text += n.nodeValue; }
+      } else if (n.nodeType === 1) {
+        var t = String(n.nodeName || '').toUpperCase();
+        if (SKIP[t]) { continue; }
+        if (t === 'BR') { end(); }
+        else if (inline(n)) { walk(n); }
+        else { end(); walk(n); end(); }
+      }
+    }
+  })(document.body);
+  end();
+  if (!ranges.length) { return 0; }
+  var marks = new Highlight();
+  marks.priority = -1;   // a search hit stays visible on top
+  ranges.forEach(function (r) { marks.add(r); });
+  CSS.highlights.set('gl-redacted', marks);
+  return ranges.length;
+}
+"""
+
+
+def marks_script(words):
+    return f"(function(){{{MARKS_JS}\nreturn glMarkRedacted({json.dumps(list(words))});}})()"
 
 
 def button_text(enabled):

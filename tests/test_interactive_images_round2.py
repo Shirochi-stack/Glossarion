@@ -198,7 +198,8 @@ def test_placeholder_text_store_round_trip():
     assert core.stored_placeholder_texts({core.PLACEHOLDER_TEXTS_KEY: {'bogus': 'x', 'gender_male': 3}}) == {}
     assert [item['name'] for item in core.placeholder_text_defs()] == [
         'character_gender', 'gender_male', 'gender_female', 'image_subjects_characters', 'image_subjects_backgrounds',
-        'image_subjects_both', 'style_reference', 'expand_style_reference', 'create_reference_sheet', 'reference_line',
+        'image_subjects_both', 'style_reference', 'expand_style_reference', 'create_reference_sheet',
+        'create_character_sheet', 'reference_line',
         'glossary_entry_line', 'gender_line',
         'character_profile_line', 'narrator_line', 'priority_characters', 'sheet_outfit_bare', 'sheet_outfit_with']
 

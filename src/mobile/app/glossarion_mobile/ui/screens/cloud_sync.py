@@ -2009,7 +2009,7 @@ class DriveSyncFacade:
     """The one place that names the Drive sync service's members (``services.drive_sync.MobileDriveSync``,
     ``app.drive_sync``); a missing service (desktop ``flet run``, no share links) answers safely."""
 
-    OPS = ("set_enabled", "set_mode", "set_folder", "connect", "disconnect")
+    OPS = ("set_enabled", "set_mode", "set_folder", "set_one_zip", "connect", "disconnect")
 
     def __init__(self, service: Any = None) -> None:
         self._source = service
@@ -2027,7 +2027,7 @@ class DriveSyncFacade:
         core = _drive_core()
         return {"available": False, "supported": False, "signed_in": False, "enabled": False,
                 "mode": getattr(core, "DEFAULT_MODE", "compiled"), "folder": getattr(core, "DEFAULT_FOLDER", "Glossarion"),
-                "last_sync": None, "busy": False, "current": ""}
+                "one_zip": False, "last_sync": None, "busy": False, "current": ""}
 
     def snapshot(self) -> dict:
         """Blocking-safe (a store read): ``available``, ``supported``, ``signed_in``, ``enabled``, ``mode``,
@@ -2125,6 +2125,8 @@ class DriveSyncSection:
             label=DRIVE_MODE_LABEL, value=self.state["mode"], dense=True, expand=True, key=f"{key}-mode",
             options=[ft.DropdownOption(key=mode, text=label) for mode, label in drive_mode_labels().items()],
             on_select=self._on_mode)
+        self.zip_switch = toggle(value=False, on_change=self._on_zip, key=f"{key}-zip",
+                                 tooltip=getattr(core, "ZIP_NOTE", None))
         self.last_sync = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                  key=f"{key}-last")
 
@@ -2176,6 +2178,7 @@ class DriveSyncSection:
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             self.folder_note,
             ft.Row([self.mode_dropdown]),
+            switch_row(self.zip_switch, getattr(_drive_core(), "ZIP_LABEL", "Upload as one .zip file")),
             self.last_sync,
         ]
         self.render()
@@ -2249,9 +2252,11 @@ class DriveSyncSection:
         self.folder_field.disabled = self.folder_save.disabled = bool(unavailable)
         self.mode_dropdown.value = str(state.get("mode") or "compiled")
         self.mode_dropdown.disabled = bool(unavailable)
+        self.zip_switch.value = bool(state.get("one_zip"))
+        self.zip_switch.disabled = bool(unavailable) or self.mode_dropdown.value == "compiled"
         self.last_sync.value = drive_last_sync_text(state.get("last_sync"), self.clock())
         self.push(self.status, self.account_button, self.reason_row, self.switch, self.folder_field,
-                  self.folder_save, self.mode_dropdown, self.last_sync)
+                  self.folder_save, self.mode_dropdown, self.zip_switch, self.last_sync)
 
     # ---- handlers ----
 
@@ -2275,6 +2280,10 @@ class DriveSyncSection:
             self.say(REASON_DETAILS.get(reason, reason))
             return {"ok": False, "message": reason}
         return await self._apply("set_enabled", bool(value))
+
+    def _on_zip(self, e: Any = None) -> None:
+        value = bool(getattr(getattr(e, "control", None), "value", self.zip_switch.value))
+        self.spawn(self._apply("set_one_zip", value))
 
     def _on_mode(self, e: Any = None) -> None:
         value = str(getattr(getattr(e, "control", None), "value", None) or self.mode_dropdown.value or "")

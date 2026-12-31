@@ -1078,6 +1078,42 @@ def _touch(path):
     return path
 
 
+def test_pick_characters_lists_the_names_of_one_character_together_in_blue(tmp_path):
+    """Owner 2026-12-31: "sort self links, and mark them as blue, so enabling one enables all"."""
+    from glossarion_mobile.ui.settings.editors import LINKED_COLOR
+
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            screen.glossary_entries = [
+                {"type": "character", "translated_name": "Mira"},
+                {"type": "character", "translated_name": "Dr. Geum", "aliases": ["Blue Rose-13"],
+                 core.SAME_CHARACTER_ENTRIES: [{"type": "term", "translated_name": "Blue Rose-13"}]},
+                {"type": "character", "translated_name": "Tomas"}]
+            editor = screen.open_pick()
+            await screen.pick_task
+            assert editor.shown_options() == ["Mira", "Dr. Geum", "Blue Rose-13", "Tomas"]
+            row = editor.boxes["Blue Rose-13"]
+            assert row.label == "↳ Blue Rose-13" and row.tooltip == core.pick_link_tooltip("Dr. Geum")
+            assert [bool(r.linked) for r in map(editor.boxes.get, editor.shown_options())] == [False, True, True, False]
+            assert row.build().label_style.color == LINKED_COLOR
+            assert row.box.margin.left == 24 and editor.boxes["Dr. Geum"].build().margin is None   # indented
+            editor.set_all(False)
+            box = editor.boxes["Dr. Geum"].build()
+            row._ticked(types.SimpleNamespace(control=types.SimpleNamespace(value=True)))
+            assert box.value and editor.boxes["Dr. Geum"].value and editor.collect() == ["Dr. Geum"]
+            editor.search_field.value = "blue rose"
+            editor.apply_filter()
+            assert editor.shown_options() == ["Dr. Geum", "Blue Rose-13"]
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_pick_characters_ticks_exactly_which_glossary_characters_get_a_card(tmp_path):
     """☑ Pick characters…: the shared checklist sheet (the entry-type picker's), Select all / Select none; the pick
     lives in the book's references.json; ↺ Use Max characters again forgets it."""

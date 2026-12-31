@@ -416,15 +416,20 @@ class LibrarySettingsDialog(QDialog):
             self.mode.addItem(dsc.MODE_LABELS[mode], mode)
         self.mode.setItemData(0, "The compiled EPUB / PDF; compiling again replaces the same Drive file.",
                               Qt.ToolTipRole)
-        self.mode.setItemData(1, "Every file of the book's output folder, keeping its folders (no zip).",
+        self.mode.setItemData(1, "One folder per book, with its output folder and its Glossary folder in it.",
                               Qt.ToolTipRole)
-        self.mode.setItemData(2, "As the full output folder, plus the raw source file in a RAW subfolder.",
+        self.mode.setItemData(2, "As the full output folder, plus the raw source file in a RAW folder.",
                               Qt.ToolTipRole)
         form.addWidget(_label("Drive folder"), 0, 0)
         form.addWidget(self.folder, 0, 1)
         form.addWidget(_label(dsc.FOLDER_NOTE, "note", wrap=True), 1, 1)
         form.addWidget(_label("What to upload"), 2, 0)
         form.addWidget(self.mode, 2, 1)
+        self.one_zip = _create_styled_checkbox(dsc.ZIP_LABEL)
+        self.one_zip.setToolTip(dsc.ZIP_NOTE)
+        self.mode.currentIndexChanged.connect(
+            lambda _i: self.one_zip.setEnabled(self.mode.currentData() != dsc.MODE_COMPILED))
+        form.addWidget(self.one_zip, 3, 1)
         form.setColumnStretch(1, 1)
         layout.addLayout(form)
         self.last_sync = _label("", "note", wrap=True)
@@ -515,6 +520,8 @@ class LibrarySettingsDialog(QDialog):
         self.folder.setText(settings.folder)
         index = self.mode.findData(settings.mode)
         self.mode.setCurrentIndex(max(0, index))
+        self.one_zip.setChecked(settings.one_zip)
+        self.one_zip.setEnabled(self.mode.currentData() != dsc.MODE_COMPILED)
         send = store.send_options()
         self._select_nearest(self.send_expire, send["expire"])
         self._select_nearest(self.send_downloads, send["downloads"])
@@ -580,7 +587,8 @@ class LibrarySettingsDialog(QDialog):
         store = self.cloud.store
         try:
             store.set_drive_options(enabled=self.drive_enabled.isChecked(),
-                                    mode=self.mode.currentData(), folder=self.folder.text())
+                                    mode=self.mode.currentData(), folder=self.folder.text(),
+                                    one_zip=self.one_zip.isChecked())
             store.set_send_options(expire=int(self.send_expire.currentData()),
                                    downloads=int(self.send_downloads.currentData()))
             store.set_litterbox_options(time=str(self.litterbox_time.currentData()))

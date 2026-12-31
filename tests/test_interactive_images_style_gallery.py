@@ -89,22 +89,22 @@ def test_a_stored_list_is_read_defensively(pictures):
     assert core.DEFAULTS[LIST] == [] == core.settings_values({})[LIST]
 
 
-def test_changes_append_and_keep_the_old_key_on_the_first_in_rotation(pictures):
+def test_changes_append_and_keep_the_old_key_on_the_newest_in_rotation(pictures):
     a, b, c = pictures
     config = {OLD: a, CHOICE: 'lilith'}
     core.set_expanded_style_reference(config, b)                       # Expand: added to the earlier version's picture
     assert [(r['path'], r['on'], r['kind']) for r in config[LIST]] == [(a, True, 'expanded'), (b, True, 'expanded')]
-    assert config[CHOICE] == 'expanded' and config[OLD] == a
+    assert config[CHOICE] == 'expanded' and config[OLD] == b
     assert core.add_expanded_references(config, [b, c]) == 1           # listed once
     assert config[LIST][-1] == {'path': c, 'on': True, 'kind': 'own'}
     core.set_expanded_reference_on(config, a, False)
-    assert config[OLD] == b and core.expanded_references_count(config) == '3 pictures, 2 in rotation'
+    assert config[OLD] == c and core.expanded_references_count(config) == '3 pictures, 2 in rotation'
     core.set_expanded_reference_on(config, None, False)
-    assert config[OLD] == a and core.expanded_references_count(config) == '3 pictures, 0 in rotation'
+    assert config[OLD] == c and core.expanded_references_count(config) == '3 pictures, 0 in rotation'
     core.set_expanded_reference_on(config, None, True)
     assert core.remove_expanded_reference(config, a) and not core.remove_expanded_reference(config, a)
-    assert os.path.isfile(a) and config[OLD] == b
-    assert core.expanded_reference_values(config) == {LIST: config[LIST], OLD: b, CHOICE: 'expanded'}
+    assert os.path.isfile(a) and config[OLD] == c
+    assert core.expanded_reference_values(config) == {LIST: config[LIST], OLD: c, CHOICE: 'expanded'}
     assert 'expanded' in dict(core.style_reference_options(config))
     core.remove_expanded_reference(config, b)
     core.remove_expanded_reference(config, c)
@@ -126,10 +126,10 @@ def test_a_reference_sheet_is_not_ticked_unless_it_is_the_only_picture(pictures)
     assert 'Tick it' in core.reference_sheet_added_note(config, b)
 
 
-def test_one_picture_is_the_first_ticked_one_that_can_be_used(pictures, tmp_path):
+def test_one_picture_is_the_newest_ticked_one_that_can_be_used(pictures, tmp_path):
     a, b, c = pictures
     config = _gallery([a, b, c], off=[a])
-    assert core.expanded_rotation(config) == [b, c] and core.style_reference_file(config) == b
+    assert core.expanded_rotation(config) == [b, c] and core.style_reference_file(config) == c
     os.remove(b)
     Path(c).write_text('no picture', encoding='utf-8')
     assert core.expanded_rotation(config) == [a]                       # no ticked one is left: the first that is there

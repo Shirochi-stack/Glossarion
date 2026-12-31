@@ -294,6 +294,9 @@ class RelationsDiagram:
 
     @classmethod
     async def open(cls, ctx: Any, path: Optional[str]) -> "RelationsDiagram":
+        core = _core(ctx)
+        if core is not None and path:   # an output folder's copy has no tracker beside it
+            path = await ctx.io(core.tracked_glossary_path, path)
         state = await ctx.io(cls.read_state, ctx, path, None)
         diagram = cls(ctx, path, tracker=state.get("tracker"), entries=state.get("entries"),
                       gender=state.get("gender"), stamps=state.get("stamps"))

@@ -1803,14 +1803,54 @@ def missing_sheets(refs, name, settings):
     return [sheet for sheet in plan if sheet['id'] not in have]
 
 
-def additional_sheets(refs, name, settings):
-    """What **Add additional art** draws for ``name``: the planned sheets not drawn yet (:func:`missing_sheets`)
-    when it has drawn art (:func:`has_drawn_art`); empty otherwise (Generate art draws the whole plan then). The
-    automatic paths (Auto at run start, Generate all missing, a run) never add sheets to a character with drawn
-    art."""
-    if not has_drawn_art(refs, name):
+#: the ids of the sheets **Add additional art** draws once every planned sheet is there (``extra#1``, ``extra#2``, ...)
+EXTRA_SHEET = 'extra#'
+#: the parent id of such a sheet drawn from a picture that is not a drawn sheet (your own image): this + its path
+PICTURE_PARENT = 'picture:'
+
+
+def planned_additions(refs, name, settings):
+    """The planned sheets of ``name`` not drawn yet (:func:`missing_sheets`) when it has a drawn sheet of the plan;
+    empty otherwise (Generate art draws the whole plan then)."""
+    drawn = character_images(refs, name)[1]
+    if all(((sheet_info(refs, rel) or {}).get('id') or '').startswith(EXTRA_SHEET) for rel in drawn):
         return []
     return missing_sheets(refs, name, settings)
+
+
+def additional_sheets(refs, name, settings):
+    """What **Add additional art** draws for ``name``: the planned sheets not drawn yet (:func:`planned_additions`),
+    else one more (:func:`extra_sheet`). Empty for a character without any picture (Generate art). The automatic paths
+    (Auto at run start, Generate all missing, a run) never add sheets to a character with art."""
+    return planned_additions(refs, name, settings) or extra_sheet(refs, name)
+
+
+def extra_sheet(refs, name):
+    """``[one more reference sheet of name]`` (no outfit text; ``'order'``: its place), drawn from the character's
+    first drawn sheet, else its first picture; [] without a picture."""
+    pictures = character_pictures(refs, name)
+    if not pictures:
+        return []
+    drawn = [rel for rel, by_glossarion in pictures if by_glossarion]
+    infos = [sheet_info(refs, rel) or {} for rel in drawn]
+    ids = {info.get('id') for info in infos}
+    number = next(n for n in range(1, len(ids) + 2) if f'{EXTRA_SHEET}{n}' not in ids)
+    plan = sheet_plan(profile_text(refs, name))
+    order = max([len(plan) - 1] + [int(info.get('order') or 0) for info in infos]) + 1
+    parent = (infos[0].get('id') or plan[0]['id']) if drawn else PICTURE_PARENT + pictures[0][0]
+    return [{'id': f'{EXTRA_SHEET}{number}', 'outfit': {}, 'outfit_text': '', 'accessories': [], 'parent': parent,
+             'label': '', 'any_accessories': False, 'order': order}]
+
+
+def created_sheets(refs, name):
+    """The reference sheets **Create reference sheet…** made of ``name``'s own pictures (:data:`PICTURE_SHEET_NAME`):
+    Regenerate art replaces them like the sheets Glossarion drew from the profile."""
+    return [rel for rel in character_images(refs, name)[0] if picture_name(refs, rel) == PICTURE_SHEET_NAME]
+
+
+def has_sheets(refs, name):
+    """Whether **Regenerate art** has something to replace: a drawn picture or a created sheet."""
+    return has_drawn_art(refs, name) or bool(created_sheets(refs, name))
 
 
 #: the card button that draws :func:`additional_sheets`, and its ``build_character_references`` step
@@ -1818,15 +1858,14 @@ ADDITIONAL_ART_LABEL = "Add additional art"
 ADDITIONAL_ART_STEP = 'additional_art'
 
 
-def additional_art_tooltip(has_profile, count):
-    """The **Add additional art** tooltip: no profile, ``count`` sheets to draw, or none left."""
-    if not has_profile:
-        return "Generate a profile first: the sheets come from its outfits and accessories."
+def additional_art_tooltip(count):
+    """The **Add additional art** tooltip: ``count`` planned sheets to draw (:func:`planned_additions`), else one
+    more."""
     if count > 0:
         noun = "sheet" if count == 1 else "sheets"
         return (f"Draw the {count} more reference {noun} this profile plans (outfits and accessories), from the "
                 f"first sheet.")
-    return "Every reference sheet this profile plans is drawn. Raise Reference sheets per character for more."
+    return "Draw one more reference sheet of this character and add it; the pictures on the card stay."
 
 
 def profile_state_text(profile):
@@ -1882,9 +1921,11 @@ def character_images(refs, name):
 
 
 def remove_generated_images(output_dir, refs, name):
-    """Take away the images Glossarion drew for ``name`` (the user's own stay; the files go to the art history
-    folder, :func:`retire_picture`); returns how many."""
+    """Take away the images Glossarion drew for ``name``, the sheets Create reference sheet made included
+    (:func:`created_sheets`; the user's own stay; the files go to the art history folder, :func:`retire_picture`);
+    returns how many."""
     _user, drawn = character_images(refs, name)
+    drawn = drawn + created_sheets(refs, name)
     for rel in drawn:
         retire_picture(output_dir, refs, rel)
     return len(drawn)
@@ -2171,7 +2212,7 @@ def replace_picture(refs, name, old, new):
 def place_picture_sheets(output_dir, refs, name, sheets, now=None):
     """**Create reference sheet** on pictures of ``name``: each drawn sheet (``sheets``: ``[(picture, data, ext)]``)
     takes its picture's place on the card, all of them as one art version (◀ Previous brings the pictures back). A
-    sheet is the character's own picture, not one Glossarion redraws, and is named :data:`PICTURE_SHEET_NAME`. A
+    sheet is the character's own picture, named :data:`PICTURE_SHEET_NAME`; only Regenerate art replaces it. A
     picture that is no longer on the card (removed, or another version was picked): its sheet is filed as a version at
     the end, not the current one. Returns ``[(sheet's relative path, took the picture's place)]`` in order (``refs``
     mutated; the caller saves)."""
@@ -3054,12 +3095,15 @@ def style_reference_options(config):
 
 #: the Yes / No questions of the buttons that send requests (all three apps)
 EXPAND_STYLE_LABEL = "✨ Expand Art style reference"
-EXPAND_STYLE_TIP = ("Draw one picture with over 8 new characters in the art style of the selected picture and add it "
-                    "to your expanded references")
+EXPAND_STYLE_TIP = ("Draw new pictures, each with over 8 new characters, in the art style of the selected picture and "
+                    "add them to your expanded references")
 EXPAND_STYLE_TITLE = "Expand Art style reference"
-EXPAND_STYLE_QUESTION = ("Draw 1 new picture with over 8 new characters in the art style of the selected reference?\n\n"
-                         "This sends 1 image request to your image model. The new picture is added to your "
-                         "expanded references, which take turns as the art style.")
+EXPAND_STYLE_QUESTION = ("Draw new pictures, each with over 8 new characters, in the art style of the selected "
+                         "reference?\n\nEach picture is 1 image request to your image model. The new pictures are added "
+                         "to your expanded references, which take turns as the art style.")
+#: the question's number field: how many pictures (each its own request)
+EXPAND_STYLE_COUNT_LABEL = "Pictures to draw:"
+EXPAND_STYLE_MAX = 20
 CREATE_SHEET_LABEL = "📋 Create Reference sheet"
 CREATE_SHEET_TIP = "Pick a picture of a character and draw a reference sheet of it for your expanded references"
 CREATE_SHEET_TITLE = "Create Reference sheet"
@@ -3083,6 +3127,29 @@ _GENERATE_REFERENCES_ONE_STEP = {
             "own art is kept."),
 }
 BUILD_PENDING_TITLE = "Build pending"
+
+
+def expand_style_count(value):
+    """The number of pictures of one **Expand Art style reference** job: 1 to :data:`EXPAND_STYLE_MAX`."""
+    return max(1, min(EXPAND_STYLE_MAX, _int(value) or 1))
+
+
+def expand_style_working(count=1):
+    """The note while the pictures are drawn."""
+    return ("✨ Drawing the expanded art style reference…" if count <= 1 else
+            f"✨ Drawing {count} expanded art style references…")
+
+
+def expand_style_note(drawn, count=1, stopped=False, error=''):
+    """The note after the job: ``drawn`` of ``count`` pictures are in the gallery (each joins it once it is drawn)."""
+    if not drawn:
+        return ("Stopped; the art style reference is unchanged." if stopped else
+                f"The art style reference was not expanded: {error or 'no picture was made'}")
+    note = ("The new picture is in your expanded references, in rotation." if drawn == 1 else
+            f"{drawn} new pictures are in your expanded references, in rotation.")
+    if stopped:
+        return note + " Stopped before the rest." if drawn < count else note
+    return note + (f" {count - drawn} failed: {error}" if drawn < count else "")
 
 
 def create_reference_sheet_question(path):
@@ -3182,12 +3249,12 @@ def expanded_references(source):
 
 
 def store_expanded_references(config, rows):
-    """Put the gallery's ``rows`` in ``config``, with the old one-picture key as its first picture in rotation (else
-    its first). An empty gallery cannot stay the art style: the choice goes back to the default."""
+    """Put the gallery's ``rows`` in ``config``, with the old one-picture key as its newest picture in rotation (else
+    its newest). An empty gallery cannot stay the art style: the choice goes back to the default."""
     rows = coerce_expanded_references(rows)
     config[STYLE_REFERENCE_EXPANDED_KEY] = rows
-    config[STYLE_REFERENCE_EXPANDED_PATH_KEY] = next((row['path'] for row in rows if row['on']),
-                                                     rows[0]['path'] if rows else '')
+    config[STYLE_REFERENCE_EXPANDED_PATH_KEY] = next((row['path'] for row in reversed(rows) if row['on']),
+                                                     rows[-1]['path'] if rows else '')
     if not rows and coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)) == STYLE_REFERENCE_EXPANDED:
         config[STYLE_REFERENCE_KEY] = STYLE_REFERENCE_DEFAULT
     return rows
@@ -3258,13 +3325,19 @@ def add_reference_sheet(config, path):
 
 def expanded_rotation(source):
     """The gallery pictures that take turns, in order: the ticked ones whose file is there and is an image; when there
-    is none, the first picture that is; [] when no picture can be used."""
+    is none, the newest picture that is; [] when no picture can be used."""
     rows = expanded_references(source)
 
     def usable(path):
         return os.path.isfile(path) and is_reference_image(path)
     ticked = [row['path'] for row in rows if row['on'] and usable(row['path'])]
-    return ticked or [row['path'] for row in rows if usable(row['path'])][:1]
+    return ticked or [row['path'] for row in rows if usable(row['path'])][-1:]
+
+
+def newest_expanded_reference(source):
+    """The picture **Expanded reference** shows, and sends where one picture is needed (Expand Art style reference):
+    the last one that joined the rotation ('' = none can be used)."""
+    return next(reversed(expanded_rotation(source)), '')
 
 
 def style_reference_choice_path(value, own_path='', output_dir=None, refs=None, expanded_path=''):
@@ -3378,8 +3451,8 @@ def style_reference_file(source, output_dir=None, refs=None):
     else:
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
-    if coerce_style_reference(value) == STYLE_REFERENCE_EXPANDED:   # where one is needed: the first in rotation
-        return _style_file(source, next(iter(expanded_rotation(source)), None))
+    if coerce_style_reference(value) == STYLE_REFERENCE_EXPANDED:   # where one is needed: the newest in rotation
+        return _style_file(source, newest_expanded_reference(source))
     return _style_file(source, style_reference_choice_path(value, own, output_dir, refs))
 
 
@@ -4551,6 +4624,10 @@ _EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same 
 OLD_EXPAND_STYLE_TEXT = ("Create 1 image with over 8 unique characters in the same art style as the attached art style "
                          "reference, excluding the characters seen in the reference.")
 _CREATE_SHEET_TEXT = 'Create a character reference sheet of the character in the attached image, in the same art style.'
+# owner-approved wording (2026-12-31): without the name the image model made one up for the sheet's title
+_CREATE_CHARACTER_SHEET_TEXT = ('Create a character reference sheet of {character_name}, the character in the attached '
+                                'image, in the same art style. If the sheet shows a name, write it exactly as '
+                                '{character_name}.')
 #: the ``style_reference`` default before 2026-12-20 (:data:`STYLE_REFERENCE_ART_ONLY_MIGRATION` replaces a stored copy)
 OLD_STYLE_REFERENCE_TEXT = ("art style reference: draw in exactly this picture's art style, with the same line "
                             "weight, eye style, shading and colours")
@@ -4589,6 +4666,9 @@ def placeholder_text_defs():
          'note': "The whole request of Expand Art style reference, sent with the selected art style picture."},
         {'name': 'create_reference_sheet', 'default': _CREATE_SHEET_TEXT,
          'note': "The whole request of Create Reference sheet, sent with your picture."},
+        {'name': 'create_character_sheet', 'default': _CREATE_CHARACTER_SHEET_TEXT,
+         'note': ("The whole request of Create reference sheet… on a character's picture, sent with that picture. "
+                  "Tokens: {character_name}.")},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
                   "Tokens: {n} (1, 2, ...), {name}.")},
@@ -5295,6 +5375,28 @@ def pick_pool_names(entries):
     return [name for name, _kind in pick_pool(entries)]
 
 
+def pick_links(entries):
+    """``{main display name: [(display name, entry type)]}`` of the glossary entries the Relations Tracker links as
+    the same character (:func:`merge_same_character_entries`): Pick characters lists them under the main name, in
+    blue, and one tick is for all of them (one profile, one reference sheet)."""
+    taken = {name.casefold() for name in pick_pool_names(entries)}
+    out = {}
+    for entry in entries or ():
+        main = _norm_space(entry.get('translated_name') or entry.get('raw_name'))
+        for other in entry.get(SAME_CHARACTER_ENTRIES) or ():
+            name = _norm_space(other.get('translated_name') or other.get('raw_name'))
+            if main and name and name.casefold() not in taken:
+                taken.add(name.casefold())
+                out.setdefault(main, []).append(
+                    (name, str(other.get('type', '') or '').strip().lower() or 'character'))
+    return out
+
+
+def pick_link_tooltip(main):
+    """The tooltip of a blue Pick characters row."""
+    return f"The same character as {main} (linked in the relations diagram): ticked together, one reference sheet."
+
+
 #: Glossary gender cells that say nothing (shown as no gender; the Pick characters filter calls them Unknown).
 _NO_GENDER = frozenset(('', 'unknown', 'n/a', 'na', 'none', 'null', '-', '?'))
 
@@ -5378,10 +5480,12 @@ def _name_spellings(entries, name):
 def reference_card_rows(entries, source, refs, selected):
     """``[(name, note)]`` of the Characters cards (desktop and mobile): the ``selected`` glossary characters
     (:func:`selected_reference_characters` without the hand-added ones), then the names the book keeps images or a
-    profile for that are not selected, noted "(not picked)", "(outside the filter)" or "(not in glossary)"."""
+    profile for that are not selected, noted "(not picked)", "(outside the filter)", "(same character as …)" (another name
+    of a linked character) or "(not in glossary)"."""
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
     refs = refs or {}
-    known = set(glossary_name_map(entries).values())
+    names = glossary_name_map(entries)
+    known = set(names.values())
     pool = ({name.casefold() for name in pick_pool_names(entries)}
             if picked_characters(refs) is not None else set())
     rows = [(name, '') for name in selected]
@@ -5392,7 +5496,8 @@ def reference_card_rows(entries, source, refs, selected):
              if name.casefold() not in chosen}
     for name in sorted(extra, key=str.casefold):
         note = ("(not picked)" if name.casefold() in pool else
-                "(outside the filter)" if name in known else "(not in glossary)")
+                "(outside the filter)" if name in known else
+                f"(same character as {names[name]})" if name in names else "(not in glossary)")
         rows.append((name, note))
     return rows
 
@@ -6317,7 +6422,8 @@ SAME_CHARACTER_ENTRIES = '_same_character_entries'
 
 
 def same_character_tracker(glossary_path, config=None):
-    """The relations tracker beside ``glossary_path`` when the Relations Tracker is on (``config``: an owner config
+    """The relations tracker of ``glossary_path`` (beside it, else beside the book's own glossary in the Glossary
+    folder when this is the output folder's copy) when the Relations Tracker is on (``config``: an owner config
     or settings snapshot; None reads the environment) and the tracker links names of one character; None
     otherwise (the glossary is then used as it is)."""
     if not glossary_path:
@@ -6328,7 +6434,8 @@ def same_character_tracker(glossary_path, config=None):
         return None
     if not rt.tracking_enabled(dict(config) if hasattr(config, 'keys') else None):
         return None
-    path = rt.tracker_path_for_glossary(str(glossary_path))
+    from glossary_paths import glossary_with_sidecar
+    path = rt.tracker_path_for_glossary(glossary_with_sidecar(glossary_path, rt.tracker_path_for_glossary))
     if not path or not os.path.isfile(path):
         return None
     tracker = rt.read_tracker(path)
@@ -7026,7 +7133,9 @@ def attach_previous_descriptions(entries, glossary_path, config=None):
     limit = dt.max_previous(settings)
     if not dt.tracking_enabled(settings) or limit == 0:
         return 0
-    tracker = dt.load_tracker(dt.tracker_path_for_glossary(str(glossary_path)))
+    from glossary_paths import glossary_with_sidecar
+    tracker = dt.load_tracker(dt.tracker_path_for_glossary(
+        glossary_with_sidecar(glossary_path, dt.tracker_path_for_glossary)))
     count = 0
     for entry in entries:
         if not isinstance(entry, dict):

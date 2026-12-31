@@ -14651,16 +14651,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 self._show_message('error', "Open Failed", str(e), parent=data.get('dialog', self))
 
         def _open_epub_reader_for_item(display_info):
-            """Open an HTML progress entry as an overlay in the EPUB reader."""
+            """Open an HTML progress entry as an overlay in the EPUB reader. Without its translated file the
+            chapter's raw page is shown."""
             output_path, missing_path = _exact_output_path_for_item(display_info)
-            if not output_path:
+
+            def _say_file_missing():
                 self._show_message(
                     'error',
                     "File Missing",
                     f"File not found:\n{missing_path}",
                     parent=data.get('dialog', self),
                 )
-                return
+
             if not _progress_item_is_html(display_info):
                 return
 
@@ -14685,6 +14687,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     workspace_source = candidate
             if (workspace_source.lower().endswith(".pdf")
                     and os.path.isfile(workspace_source)):
+                if not output_path:
+                    _say_file_missing()
+                    return
                 parent_dialog = data.get('dialog') or self
                 try:
                     from epub_library import EpubReaderDialog
@@ -14738,6 +14743,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             source_epubs = _source_epub_candidates()
             if not source_epubs:
+                if not output_path:
+                    _say_file_missing()
+                    return
                 self._show_message(
                     'error',
                     "Source EPUB Missing",
@@ -14801,7 +14809,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     overlay[source_filename.lower()] = {
                         "path": translated_path,
                     }
-            overlay[initial_filename.lower()] = {"path": output_path}
+            if output_path:
+                overlay[initial_filename.lower()] = {"path": output_path}
 
             extra_image_dirs = [
                 path for path in (
@@ -14843,13 +14852,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     config=getattr(self, 'config', {}) or {},
                     parent=parent_dialog,
                     initial_chapter_filename=initial_filename,
+                    initial_show_raw=None if output_path else True,
                     translated_overlay=overlay,
                     overlay_provider=overlay_provider,
                     extra_image_dirs=extra_image_dirs or None,
                     translated_css_dirs=translated_css_dirs or None,
                     window_title=(
                         f"{os.path.splitext(os.path.basename(epub_path))[0]} "
-                        "(Translated)"
+                        + ("(Translated)" if output_path else "(Raw)")
                     ),
                 )
                 reader.setModal(False)

@@ -778,7 +778,7 @@ async fn drive_access(st: &AppState) -> anyhow::Result<drive::DriveClient> {
     let client = drive_oauth_client(st).ok_or_else(|| anyhow::anyhow!("Enter your own OAuth client ID first."))?;
     let http = http_client();
     match drive::refresh_access_token(&http, &client, &refresh).await {
-        Ok(token) => Ok(drive::DriveClient::new(http, token)),
+        Ok(token) => Ok(drive::DriveClient::new(http, token).renewing(client, refresh)),
         Err(e) => {
             if drive::is_sign_in_required(&e) {
                 cfg_set(st, vec![("gdrive_refresh_token", json!(""))]);
@@ -798,6 +798,7 @@ fn drive_payload(st: &AppState) -> Value {
         "mode": drive::normalize_mode(&cfg_s(st, "drive_sync_mode")),
         "modes": drive::MODES.iter().map(|(v, l)| json!([v, l])).collect::<Vec<_>>(),
         "folder": { "value": cfg_s(st, "drive_sync_folder"), "default": drive::DEFAULT_FOLDER, "note": drive::FOLDER_NOTE },
+        "one_zip": cfg_b(st, "drive_sync_one_zip", false),
         "use_own_client": cfg_b(st, "drive_use_own_client", false),
         "own_client_id": cfg_s(st, "drive_own_client_id"),
         "own_client_secret_set": !cfg_s(st, "drive_own_client_secret").is_empty(),
@@ -822,6 +823,8 @@ struct DriveSettingsBody {
     #[serde(default)]
     folder: Option<String>,
     #[serde(default)]
+    one_zip: Option<bool>,
+    #[serde(default)]
     use_own_client: Option<bool>,
     #[serde(default)]
     own_client_id: Option<String>,
@@ -842,6 +845,9 @@ async fn drive_settings(State(st): State<AppState>, headers: HeaderMap, Json(bod
     if let Some(f) = body.folder {
         let parts = if f.trim().is_empty() { String::new() } else { drive::folder_parts(&f).join("/") };
         cfg_set(&st, vec![("drive_sync_folder", json!(parts))]);
+    }
+    if let Some(z) = body.one_zip {
+        cfg_set(&st, vec![("drive_sync_one_zip", json!(z))]);
     }
     let mut client_changed = false;
     if let Some(u) = body.use_own_client {
@@ -947,6 +953,15 @@ async fn drive_signout(State(st): State<AppState>, headers: HeaderMap) -> Respon
     Json(drive_payload(&st)).into_response()
 }
 
+/// A temporary folder that goes when it is dropped.
+struct TempFolder(PathBuf);
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) async fn do_drive_sync(
     st: &AppState,
     book_ref: &str,
@@ -962,7 +977,8 @@ pub(crate) async fn do_drive_sync(
     let out = PathBuf::from(&book.output_folder);
     let source = PathBuf::from(&book.source_path);
     let compiled = drive::compiled_files_in(&out);
-    let plan = drive::plan_sync(mode, &out, &compiled, Some(&source));
+    let glossary = glossarion_core::glossary_files::book_glossary_folder(&out);
+    let mut plan = drive::plan_sync(mode, &out, &compiled, Some(&source), glossary.as_deref());
     if plan.items.is_empty() {
         anyhow::bail!(
             "Nothing to upload yet: {}",
@@ -981,10 +997,31 @@ pub(crate) async fn do_drive_sync(
         .cloned()
         .unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
-    let res = drive::run_plan(&client, &plan, &base, &mut state, &book.title, &mut |l| lines.push(l)).await;
+    // one zip instead of every file on its own (the folder goes with `_packed`)
+    let mut unread = Vec::new();
+    let mut _packed = None;
+    if cfg_b(st, "drive_sync_one_zip", false) && mode != drive::MODE_COMPILED {
+        let name = plan.zip_name();
+        let dir = TempFolder(std::env::temp_dir().join(format!("glossarion_drive_{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0)?;
+        log_line(st, "drive", "info", format!("📦 Packing {} files into {name}…", plan.items.len()));
+        let path = dir.0.join(&name);
+        let files: Vec<(PathBuf, String)> = plan.items.iter().map(|i| (i.local.clone(), i.parts[1..].join("/"))).collect();
+        let target = path.clone();
+        unread = tokio::task::spawn_blocking(move || glossarion_core::zip_files::write_zip(&files, &target)).await??;
+        plan = drive::SyncPlan {
+            mode: plan.mode.clone(),
+            items: vec![drive::PlanItem { local: path, parts: vec![name], role: "compiled" }],
+            ..Default::default()
+        };
+        _packed = Some(dir);
+    }
+    let mut res = drive::run_plan(&client, &plan, &base, &mut state, &book.title, &mut |l| lines.push(l)).await;
     for l in lines {
         log_line(st, "drive", "info", l);
     }
+    res.failed += unread.len();
+    res.errors.extend(unread);
     let record = json!({
         "time": res.finished,
         "ok": res.ok(),

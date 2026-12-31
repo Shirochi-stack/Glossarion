@@ -392,6 +392,7 @@ class ReaderFeature:
             width_signal=getattr(state, "width", None),
             ask_in_chat=self._ask_in_chat if chat_view is not None else None,
             add_to_glossary=self._add_to_glossary,
+            open_auto_redaction=lambda: self.app.models_keys.open_auto_redaction(),
             book_details=self.book_details,
             open_book_details=self.open_book_details,
             webview_ok=lambda: webview_supported(page) and self.server is not None,

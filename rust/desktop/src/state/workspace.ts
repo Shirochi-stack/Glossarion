@@ -52,6 +52,8 @@ interface WorkspaceStore {
   books: BookCard[];
   activeBookPath: string;
   epubBookPath: string;
+  /** The chapter the EPUB Studio shall open (a progress key); "" once it is shown. */
+  epubChapterKey: string;
   progressBookPath: string;
   models: string[];
   modelItems: ModelItem[];
@@ -94,6 +96,7 @@ interface WorkspaceStore {
   setLogsExpanded: (expanded: boolean) => void;
   selectBook: (book: BookCard) => void;
   openBookInEpubStudio: (book: BookCard) => void;
+  openChapterInEpubStudio: (folder: string, key: string) => void;
   openBookInProgress: (book: BookCard) => void;
   syncGlossaryForActiveBook: () => Promise<void>;
   attachManualGlossary: (path: string) => Promise<void>;
@@ -259,6 +262,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   books: [],
   activeBookPath: saved("gl-active-book", ""),
   epubBookPath: saved("gl-epub-book", ""),
+  epubChapterKey: "",
   progressBookPath: saved("gl-progress-book", ""),
   models: [],
   modelItems: [],
@@ -377,6 +381,11 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
         config: { ...st.config, manual_glossary_path: glossary.path },
       }));
     } catch { /* ignore */ }
+  },
+
+  openChapterInEpubStudio(folder, key) {
+    set({ epubChapterKey: key });
+    get().openBookInEpubStudio({ output_folder: folder } as BookCard);
   },
 
   openBookInEpubStudio(book) {

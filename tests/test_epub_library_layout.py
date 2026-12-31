@@ -1699,6 +1699,8 @@ def scroll_refresh_reader(monkeypatch):
             self.scripts.append(script)
 
     class ReaderStub:
+        _mark_redacted_words = lambda self: None
+
         _chapters = [("One", "<p>One</p>"), ("Two", "<p>Two</p>")]
         _current_row = 1
         _current_page = 0
