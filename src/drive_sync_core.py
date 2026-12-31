@@ -11,9 +11,11 @@ Three modes (one dropdown on both platforms; :data:`MODES`, :data:`MODE_LABELS`)
   ``<chosen folder>/<output folder name>/...``, file by file (no zip), keeping the folder structure.
   Incremental: a file whose md5 equals Drive's ``md5Checksum`` is not sent again; a changed file
   is updated in place. Temp / lock files are skipped and links out of the folder are not followed.
-  Nothing is ever deleted on Drive (a one-way upload).
+  Nothing is ever deleted on Drive (a one-way upload). The book's own glossary folder (``Glossary/<book>``
+  beside the output folder: glossary, trackers, progress, backups) goes into
+  ``<chosen folder>/Glossary/<book>/...``, the same structure as on the computer.
 * ``full_raw`` - "Full output folder + raw source": as ``full``, plus the raw source file in
-  ``<chosen folder>/<output folder name>/RAW/<source file name>``.
+  ``<chosen folder>/RAW/<source file name>``.
 
 The chosen folder is a NAME or a path such as ``Books/Glossarion`` (the ``drive.file`` scope cannot
 browse the user's folders); it is created when missing and its id remembered.
@@ -49,6 +51,7 @@ __all__ = [
     "DriveSyncService",
     "DriveSyncWorker",
     "FOLDER_NOTE",
+    "GLOSSARY_FOLDER",
     "MODES",
     "MODE_COMPILED",
     "MODE_FULL",
@@ -61,6 +64,7 @@ __all__ = [
     "SyncResult",
     "SyncSettings",
     "add_compile_listener",
+    "book_glossary_folder",
     "compile_finished",
     "compiled_files_in",
     "folder_parts",
@@ -84,12 +88,13 @@ MODE_LABELS = {
 DEFAULT_MODE = MODE_COMPILED
 DEFAULT_FOLDER = "Glossarion"
 RAW_FOLDER = "RAW"
+GLOSSARY_FOLDER = "Glossary"
 #: The one-line limitation the settings show under the folder field (decision B).
 FOLDER_NOTE = "Glossarion can only see folders it made in your Drive, so type a folder name; it is created if missing."
 #: What "compiled output" means for the compiled mode.
 COMPILED_EXTENSIONS = (".epub", ".pdf")
 
-_SKIP_NAMES = {"thumbs.db", "desktop.ini", ".ds_store", "__pycache__", ".git", ".svn"}
+_SKIP_NAMES = {"thumbs.db", "desktop.ini", ".ds_store", "__pycache__", ".cache", ".git", ".svn"}
 _SKIP_SUFFIXES = (".tmp", ".temp", ".part", ".partial", ".crdownload", ".lock", ".lck", ".swp", ".swx", ".bak~")
 _SKIP_PREFIXES = ("~$", ".~lock.", ".#")
 
@@ -130,11 +135,25 @@ def compiled_files_in(folder: str) -> list:
     return [p for p in found if p.lower().endswith(COMPILED_EXTENSIONS)]
 
 
+def book_glossary_folder(output_folder: str) -> str:
+    """The folder of the book's own glossary (``Glossary/<book>``), '' when there is none."""
+    if not output_folder:
+        return ""
+    try:
+        from glossary_paths import own_book_glossaries
+
+        folders = [os.path.dirname(path) for path in own_book_glossaries(os.path.join(output_folder, "glossary.csv"))]
+    except Exception:
+        log.debug("finding the book's glossary folder failed", exc_info=True)
+        return ""
+    return next((folder for folder in folders if os.path.isdir(folder)), "")
+
+
 @dataclass(frozen=True)
 class PlanItem:
     local: str
     parts: tuple  # the remote path below the chosen folder, the file name last
-    role: str  # "compiled" | "output" | "raw"
+    role: str  # "compiled" | "output" | "glossary" | "raw"
 
 
 @dataclass
@@ -164,7 +183,7 @@ def _is_link(path: str) -> bool:
 
 
 def plan_sync(mode: str, *, output_folder: str = "", compiled_files: Sequence[str] = (),
-              source_file: str = "") -> SyncPlan:
+              source_file: str = "", glossary_folder: str = "") -> SyncPlan:
     """What one book's sync uploads, and where (local only; nothing touches the network)."""
     mode = normalize_mode(mode)
     plan = SyncPlan(mode)
@@ -178,9 +197,25 @@ def plan_sync(mode: str, *, output_folder: str = "", compiled_files: Sequence[st
     if not output_folder or not os.path.isdir(output_folder):
         return plan
     root = os.path.abspath(output_folder)
-    real_root = os.path.realpath(root)
     top = os.path.basename(os.path.normpath(root)) or "Book"
-    plan.folders.append((top,))
+    _add_tree(plan, root, (top,), "output")
+    if glossary_folder and os.path.isdir(glossary_folder) and not _inside(os.path.abspath(glossary_folder), root):
+        own = os.path.abspath(glossary_folder)
+        _add_tree(plan, own, (GLOSSARY_FOLDER, os.path.basename(own)), "glossary")
+    # a compiled file kept outside the output folder (e.g. organized into the Library) joins the book folder
+    for path in compiled:
+        if not _inside(path, root):
+            plan.items.append(PlanItem(path, (top, os.path.basename(path)), "compiled"))
+    if mode == MODE_FULL_RAW and source_file and os.path.isfile(source_file) and not _is_link(source_file):
+        plan.folders.append((RAW_FOLDER,))
+        plan.items.append(PlanItem(os.path.abspath(source_file), (RAW_FOLDER, os.path.basename(source_file)), "raw"))
+    return plan
+
+
+def _add_tree(plan: SyncPlan, root: str, base: tuple, role: str) -> None:
+    """Every file and folder under ``root`` as ``base/...`` (temp / lock files and links left out)."""
+    real_root = os.path.realpath(root)
+    plan.folders.append(base)
     for current, dirs, files in os.walk(root, followlinks=False):
         rel = os.path.relpath(current, root)
         rel_parts = () if rel in (".", "") else tuple(rel.replace("\\", "/").split("/"))
@@ -191,23 +226,14 @@ def plan_sync(mode: str, *, output_folder: str = "", compiled_files: Sequence[st
                 plan.skipped.append(full)
                 continue
             kept.append(name)
-            plan.folders.append((top,) + rel_parts + (name,))
+            plan.folders.append(base + rel_parts + (name,))
         dirs[:] = kept
         for name in sorted(files):
             full = os.path.join(current, name)
             if is_skipped_name(name) or _is_link(full) or not _inside(os.path.realpath(full), real_root):
                 plan.skipped.append(full)
                 continue
-            plan.items.append(PlanItem(full, (top,) + rel_parts + (name,), "output"))
-    # a compiled file kept outside the output folder (e.g. organized into the Library) joins the book folder
-    for path in compiled:
-        if not _inside(path, root):
-            plan.items.append(PlanItem(path, (top, os.path.basename(path)), "compiled"))
-    if mode == MODE_FULL_RAW and source_file and os.path.isfile(source_file) and not _is_link(source_file):
-        plan.folders.append((top, RAW_FOLDER))
-        plan.items.append(PlanItem(os.path.abspath(source_file), (top, RAW_FOLDER, os.path.basename(source_file)),
-                                   "raw"))
-    return plan
+            plan.items.append(PlanItem(full, base + rel_parts + (name,), role))
 
 
 @dataclass
@@ -796,7 +822,8 @@ class DriveSyncService:
                         source = self.resolve_source(job) or ""
                     except Exception:
                         source = ""
-            plan = plan_sync(mode, output_folder=job.output_folder, compiled_files=compiled, source_file=source)
+            plan = plan_sync(mode, output_folder=job.output_folder, compiled_files=compiled, source_file=source,
+                             glossary_folder="" if mode == MODE_COMPILED else book_glossary_folder(job.output_folder))
             try:
                 state = copy.deepcopy(self.load_state() or {})
             except Exception:

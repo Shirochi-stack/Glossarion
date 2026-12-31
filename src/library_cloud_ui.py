@@ -416,9 +416,9 @@ class LibrarySettingsDialog(QDialog):
             self.mode.addItem(dsc.MODE_LABELS[mode], mode)
         self.mode.setItemData(0, "The compiled EPUB / PDF; compiling again replaces the same Drive file.",
                               Qt.ToolTipRole)
-        self.mode.setItemData(1, "Every file of the book's output folder, keeping its folders (no zip).",
+        self.mode.setItemData(1, "Every file of the book's output folder and its Glossary folder, keeping the folders (no zip).",
                               Qt.ToolTipRole)
-        self.mode.setItemData(2, "As the full output folder, plus the raw source file in a RAW subfolder.",
+        self.mode.setItemData(2, "As the full output folder, plus the raw source file in a RAW folder beside it.",
                               Qt.ToolTipRole)
         form.addWidget(_label("Drive folder"), 0, 0)
         form.addWidget(self.folder, 0, 1)

@@ -124,6 +124,22 @@ pub fn book_glossary_file(shared: &Path, stem: &str) -> PathBuf {
     book_glossary_dir(shared, stem).join(format!("{stem}_glossary.csv"))
 }
 
+/// The glossary files an output folder's book may have of its own (`Glossary/<book>/<book>_glossary.csv`): beside
+/// the output folder, then under the app folder (PySide6 `own_book_glossaries`).
+pub fn own_book_glossaries(output_folder: &Path) -> Vec<PathBuf> {
+    let Some(book) = output_folder.file_name().map(|s| s.to_string_lossy().into_owned()) else { return Vec::new() };
+    [output_folder.parent().map(Path::to_path_buf), app_dir()]
+        .into_iter()
+        .flatten()
+        .map(|root| book_glossary_file(&root.join("Glossary"), &book))
+        .collect()
+}
+
+/// The folder of the book's own glossary, when there is one (PySide6 `drive_sync_core.book_glossary_folder`).
+pub fn book_glossary_folder(output_folder: &Path) -> Option<PathBuf> {
+    own_book_glossaries(output_folder).iter().filter_map(|f| f.parent()).find(|d| d.is_dir()).map(Path::to_path_buf)
+}
+
 /// The JSON data the Glossary Editor keeps for a list glossary (what a backup holds): one object
 /// per entry with the CSV columns.
 pub fn entries_data(terms: &[GlossaryTerm]) -> Value {

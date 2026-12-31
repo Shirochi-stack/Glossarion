@@ -962,7 +962,8 @@ pub(crate) async fn do_drive_sync(
     let out = PathBuf::from(&book.output_folder);
     let source = PathBuf::from(&book.source_path);
     let compiled = drive::compiled_files_in(&out);
-    let plan = drive::plan_sync(mode, &out, &compiled, Some(&source));
+    let glossary = glossarion_core::glossary_files::book_glossary_folder(&out);
+    let plan = drive::plan_sync(mode, &out, &compiled, Some(&source), glossary.as_deref());
     if plan.items.is_empty() {
         anyhow::bail!(
             "Nothing to upload yet: {}",

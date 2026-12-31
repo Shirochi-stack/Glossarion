@@ -142,15 +142,11 @@ pub fn glossary_with_sidecar(glossary_path: &Path, sidecars: &[fn(&Path) -> Path
     if tracked(glossary_path) || !copy {
         return glossary_path.to_path_buf();
     }
-    let folder = glossary_path.parent();
-    let Some(book) = folder.and_then(Path::file_name).map(|s| s.to_string_lossy().to_string()) else {
-        return glossary_path.to_path_buf();
-    };
-    let roots = [folder.and_then(Path::parent).map(Path::to_path_buf), crate::glossary_files::app_dir()];
-    roots
+    glossary_path
+        .parent()
+        .map(crate::glossary_files::own_book_glossaries)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .map(|root| crate::glossary_files::book_glossary_file(&root.join("Glossary"), &book))
         .find(|own| tracked(own))
         .unwrap_or_else(|| glossary_path.to_path_buf())
 }

@@ -421,14 +421,61 @@ def test_full_mode_mirrors_the_folder_tree_file_by_file_and_is_incremental(googl
     assert len([f for f in google.files.values() if f["name"] == "response_001.html"]) == 1
 
 
-def test_full_raw_mode_sends_the_raw_source_to_a_RAW_subfolder(google, tmp_path):
+def test_full_raw_mode_sends_the_raw_source_to_RAW_beside_the_book(google, tmp_path):
     root = _output_folder(tmp_path)
     source = _write(tmp_path / "Raw" / "My Novel.epub", b"raw source")
     result = _run(google, dsc.plan_sync("full_raw", output_folder=str(root), source_file=source), {})
     assert result.ok
-    assert google.tree()["Glossarion/My Novel/RAW/My Novel.epub"] == b"raw source"
+    assert google.tree()["Glossarion/RAW/My Novel.epub"] == b"raw source"
     full_only = dsc.plan_sync("full", output_folder=str(root), source_file=source)
     assert not [i for i in full_only.items if i.role == "raw"]
+
+
+def test_full_modes_send_the_books_own_glossary_folder(google, tmp_path, monkeypatch):
+    """Owner 2026-12-31: "does this include the glossary subfolder of said book as well? make it include that"."""
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    root = _output_folder(tmp_path)
+    own = tmp_path / "Glossary" / "My Novel"
+    _write(own / "My Novel_glossary.csv", b"type,raw_name\n")
+    _write(own / "My Novel_relations_tracker.json", b"{}")
+    _write(own / "My Novel_glossary_progress.json.lock", b"")
+    _write(own / "Backups" / "old.json", b"[]")
+    _write(own / ".cache" / "epub_text.json", b"{}")
+    _write(tmp_path / "Glossary" / "Other" / "Other_glossary.csv", b"another book")
+    assert dsc.book_glossary_folder(str(root)) == str(own)
+    for mode in ("full", "full_raw"):
+        plan = dsc.plan_sync(mode, output_folder=str(root), glossary_folder=dsc.book_glossary_folder(str(root)))
+        sent = {"/".join(i.parts) for i in plan.items if i.role == "glossary"}
+        assert sent == {"Glossary/My Novel/My Novel_glossary.csv", "Glossary/My Novel/My Novel_relations_tracker.json",
+                        "Glossary/My Novel/Backups/old.json"}   # the same structure as on the computer
+        assert plan.folders[0] == ("My Novel",)
+    state = {}
+    assert _run(google, plan, state).ok
+    assert google.tree()["Glossarion/Glossary/My Novel/My Novel_glossary.csv"] == b"type,raw_name\n"
+    again = _run(google, plan, state)
+    assert (again.uploaded, again.updated, again.folders_created) == (0, 0, 0)
+    assert dsc.book_glossary_folder(str(tmp_path / "No such book")) == ""
+
+
+def test_a_sync_job_finds_the_glossary_folder_itself(tmp_path, monkeypatch):
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    root = _output_folder(tmp_path)
+    _write(tmp_path / "Glossary" / "My Novel" / "My Novel_glossary.csv", b"x")
+    plans = []
+
+    class Runner:
+        def __init__(self, *_a):
+            pass
+
+        def run(self, plan, **_k):
+            plans.append(plan)
+            return dsc.SyncResult(plan.mode)
+    monkeypatch.setattr(dsc, "DriveSyncRunner", Runner)
+    for mode in dsc.MODES:
+        service = dsc.DriveSyncService(settings=lambda: dsc.SyncSettings(enabled=True, signed_in=True, mode=mode),
+                                       access=lambda: (lambda _r: "t"), load_state=dict, save_state=lambda _s: None)
+        service.run_blocking(dsc.SyncJob("b", output_folder=str(root)))
+    assert [sum(i.role == "glossary" for i in plan.items) for plan in plans] == [0, 1, 1]
 
 
 def test_folder_parts_and_skip_rules():
@@ -706,7 +753,7 @@ def test_a_compile_uploads_in_the_background_when_sync_is_on(google, tmp_path, b
     raw = _write(tmp_path / "Raw" / "out.txt", b"raw")
     assert cloud.sync_folder(str(tmp_path / "out"), source_file=raw)
     assert cloud.sync.worker.wait_idle(15)
-    assert google.tree()["Library Sync/out/RAW/out.txt"] == b"raw"
+    assert google.tree()["Library Sync/RAW/out.txt"] == b"raw"
     assert google.tree()["Library Sync/out/Book.epub"] == b"v2"
     cloud.shutdown()
 

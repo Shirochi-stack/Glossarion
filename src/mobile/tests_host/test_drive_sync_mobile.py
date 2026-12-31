@@ -427,7 +427,7 @@ def test_done_hook_full_modes_mirror_the_folder_and_send_the_raw_source_to_RAW(t
             await service.set_mode("full_raw")
             service.on_job_transition(snap("t3", "compile_epub", str(ws)), "RUNNING")
             wait_idle(service)
-            assert tree(world)["Glossarion/My Novel/RAW/Novel.epub"] == b"raw source"
+            assert tree(world)["Glossarion/RAW/Novel.epub"] == b"raw source"
             assert not any(".tmp" in p for p in tree(world))
         finally:
             service.shutdown()
