@@ -10018,6 +10018,19 @@ APPROVED = (
         },
         "values": {},
     },
+    {
+        "date": "2026-12-31",
+        "what": "The relations diagram of an output folder's glossary copy uses the trackers of the book's own glossary. "
+                "Owner: \"no glossary\" relations diagram, linked codenames and clones",
+        "source": {
+            "src/GlossaryManager_GUI.py": [
+                ("getattr(self, 'dialog', None), glossary_path=path, load_async=True)",
+                 "getattr(self, 'dialog', None), glossary_path=relations_tracking.tracked_glossary_path(path), "
+                 "load_async=True)"),
+            ],
+        },
+        "values": {},
+    },
 )
 
 

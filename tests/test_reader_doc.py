@@ -187,7 +187,9 @@ READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style
                        "_store_custom_theme", "_place_settings_panel", "_recolour_tts_status", "_refresh_chrome",
                        "_colour_check_ticks",
                        # "Add to auto redaction" in the page's right-click menu
-                       "_redact_line_at", "_add_redaction_lines"}
+                       "_redact_line_at", "_add_redaction_lines",
+                       # redacted words marked on the page, the note after adding and "Open auto redaction menu"
+                       "_mark_redacted_words", "_show_reader_note", "_open_redaction_list", "_redaction_config"}
 
 
 # =============================================================================================
