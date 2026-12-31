@@ -3536,9 +3536,7 @@ class InteractiveImagesScreen(Screen):
         name = " ".join(str(name or "").split())
         if not name or folder != self.folder or not self._need_idle_book():
             return 0
-        spellings = core.glossary_name_map(self.glossary_entries)   # an original name or alias: its character
-        name = spellings.get(core.lookup_name(spellings, name), name)
-        there = core.lookup_name(dict.fromkeys(self.card_order), name)
+        name, there = core.character_to_add(self.glossary_entries, dict.fromkeys(self.card_order), name)
         if there is not None:
             await self.show_character(there)
             return 0
