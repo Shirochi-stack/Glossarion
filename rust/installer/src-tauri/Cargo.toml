@@ -1,6 +1,6 @@
 [package]
 name = "glossarion-setup-app"
-version = "9.15.36"
+version = "9.15.37"
 description = "Glossarion Setup: the installer (Tauri shell over the glossarion-setup crate)"
 license = "AGPL-3.0-only"
 edition = "2021"
