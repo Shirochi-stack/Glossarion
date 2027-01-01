@@ -3333,7 +3333,13 @@ impl JobEngine {
                         None => combined,
                     };
 
-                    // Images inside the chapter (enable_image_translation)
+                    // Images inside the chapter (enable_image_translation). Each translation goes to its
+                    // <img>, so an image the model dropped is put back at its place first.
+                    let combined = if crate::image_translate::ImageSettings::load(&engine.config).enabled {
+                        crate::postprocess::restore_missing_images(&raw_html, &combined)
+                    } else {
+                        combined
+                    };
                     let combined = engine
                         .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, ch.spine_index.max(0) as usize + 1, &request_chapter, &cancel)
                         .await

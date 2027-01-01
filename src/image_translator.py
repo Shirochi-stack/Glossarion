@@ -25,6 +25,7 @@ import threading
 import uuid
 import sys
 import unicodedata
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 
 #: Vision OCR request budget of the current scheduler worker thread (ImageTranslator.vision_ocr_worker).
@@ -848,6 +849,7 @@ class ImageTranslator(ImageChunkPlanner):
         self.image_translations = {}
         self._image_api_context_tls = threading.local()
         self._image_call_status_tls = threading.local()
+        self._image_reuse_tls = threading.local()
         self._image_stop_log_lock = threading.Lock()
         self._image_stop_log_emitted = False
         
@@ -2757,6 +2759,65 @@ class ImageTranslator(ImageChunkPlanner):
         )
         return ocr_text.strip()
 
+    # ------------------------------------------------------------------
+    # Finished image translations, kept so that translating a chapter's prose again
+    # does not translate its images again (<output>/OCR/translations/reuse)
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def reusing_saved_translations(self, enabled=True):
+        """Within the block, an image request identical to a finished one takes its saved answer."""
+        tls = self.__dict__.setdefault('_image_reuse_tls', threading.local())
+        previous = getattr(tls, 'enabled', False)
+        tls.enabled = bool(enabled)
+        try:
+            yield self
+        finally:
+            tls.enabled = previous
+
+    def _saved_translation_path(self, messages, image_data=None):
+        """The file of this exact request: another model, prompt, glossary entry or picture is another file."""
+        digest = hashlib.sha256()
+        model = os.getenv("MODEL", "").strip() or str(getattr(self.client, "model", "") or "")
+        digest.update(json.dumps([model, messages], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+        if image_data is not None:
+            digest.update(image_data if isinstance(image_data, (bytes, bytearray)) else str(image_data).encode("utf-8"))
+        return os.path.join(self.ocr_dir, "translations", "reuse", digest.hexdigest()[:40] + ".json")
+
+    def _load_saved_translation(self, path):
+        if not getattr(self.__dict__.get('_image_reuse_tls'), 'enabled', False):
+            return None
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                text = json.load(f).get("text")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not isinstance(text, str) or not text.strip():
+            return None
+        print("   ♻️ Image text unchanged since its last translation; using the saved translation")
+        return text
+
+    def _store_saved_translation(self, path, text, finish_reason=None):
+        """Keep a complete answer. Truncated, refused and error answers are never reused."""
+        if not text or not str(text).strip():
+            return
+        if str(finish_reason or "stop").strip().lower() not in ("stop", "end_turn", "stop_sequence", "completed", "none"):
+            return
+        try:
+            from TransateKRtoEN import is_qa_failed_response
+            if is_qa_failed_response(text):
+                return
+        except ImportError:
+            pass
+        temp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(temp_path, 'w', encoding='utf-8') as f:
+                json.dump({"text": str(text)}, f, ensure_ascii=False)
+            os.replace(temp_path, path)
+        except OSError as e:
+            print(f"   ⚠️ Could not save the image translation for reuse: {e}")
+
     def _translate_ocr_text(self, ocr_text, assistant_prompt, check_stop_fn):
         """Translate OCR text as a normal text request."""
         self.last_vision_translation_finish_reason = None
@@ -2791,6 +2852,11 @@ class ImageTranslator(ImageChunkPlanner):
             print(f"   ⚠️ Vision Single Pass Glossary setup skipped: {e}")
 
         messages = _apply_direct_text_message_overrides(messages)
+
+        saved_path = self._saved_translation_path(messages)
+        saved_translation = self._load_saved_translation(saved_path)
+        if saved_translation:
+            return saved_translation
 
         if hasattr(self, 'current_chapter_num'):
             chapter_num = self.current_chapter_num
@@ -2965,6 +3031,7 @@ class ImageTranslator(ImageChunkPlanner):
             translated = self._clean_translation_response(translated)
         translated = self._apply_extraction_output_format(translated)
         translated = self._sanitize_unicode_characters(translated)
+        self._store_saved_translation(saved_path, translated.strip(), finish_reason)
         return translated.strip() or None
 
     def _apply_extraction_output_format(self, translated_text):
@@ -4111,9 +4178,11 @@ class ImageTranslator(ImageChunkPlanner):
                 return None
             stem = self._safe_ocr_stem(image_basename, image_idx=None, chapter_num=None)
             suffix = f"_chunk_{chunk_idx:03d}.txt" if chunk_idx is not None else ".txt"
+            # the whole name, not a part of it: "img_1" must not take the text of "img_10"
+            same_image = re.compile(r"(?:ch[^_]*_)?(?:img[^_]*_)?" + re.escape(stem + suffix))
             matches = []
             for filename in os.listdir(target_dir):
-                if stem in filename and filename.endswith(suffix):
+                if same_image.fullmatch(filename):
                     matches.append(os.path.join(target_dir, filename))
             if not matches:
                 return None
@@ -5118,8 +5187,13 @@ class ImageTranslator(ImageChunkPlanner):
         """Make the actual API call for vision translation with retry support"""
         if self._use_ocr_first_pipeline():
             try:
-                print("   🔎 Step 1/2: OCR image with dedicated Vision OCR prompt...")
-                ocr_text = self._call_vision_ocr_api(image_data, assistant_prompt, check_stop_fn)
+                ocr_text = self._load_saved_ocr_text(kind="single")
+                if ocr_text:
+                    print("   ♻️ Step 1/2: using this image's saved OCR text")
+                    self.mark_vision_ocr_progress_cached_done()
+                else:
+                    print("   🔎 Step 1/2: OCR image with dedicated Vision OCR prompt...")
+                    ocr_text = self._call_vision_ocr_api(image_data, assistant_prompt, check_stop_fn)
                 if not ocr_text:
                     return None
                 if self._is_ocr_no_response(ocr_text):
@@ -5164,6 +5238,12 @@ class ImageTranslator(ImageChunkPlanner):
         # User message carries only the image payload; no empty text part
         messages.append({"role": "user"})
         messages = _apply_direct_text_message_overrides(messages)
+        saved_path = None
+        if self._current_image_api_context() == "image_translation":
+            saved_path = self._saved_translation_path(messages, image_data)
+            saved_translation = self._load_saved_translation(saved_path)
+            if saved_translation:
+                return saved_translation
         if hasattr(self, 'current_chapter_num'):
             chapter_num = self.current_chapter_num
             image_idx = getattr(self, 'current_image_index', 0)
@@ -5235,6 +5315,8 @@ class ImageTranslator(ImageChunkPlanner):
                     self.temperature = original_temp
                     print(f"   ✅ Restored original settings after successful retry")
                 
+                if saved_path:
+                    self._store_saved_translation(saved_path, translation_response.strip(), trans_finish)
                 return translation_response.strip()
                 
             except Exception as e:

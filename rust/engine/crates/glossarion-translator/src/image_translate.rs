@@ -505,20 +505,109 @@ pub async fn ocr_image_bytes(
     Ok(Some(OcrText { text: joined, chunks: total, long_text }))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Finished image translations, kept so that translating a chapter's prose again does not translate
+// its images again (`reusing_saved_translations` in image_translator.py)
+// ---------------------------------------------------------------------------------------------
+
+/// The file of this exact request: another model, prompt, glossary entry or picture is another file.
+pub fn saved_translation_path(output_dir: &Path, model: &str, system: &str, user: &str, atts: &[ImageAttachment]) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [model, system, user].into_iter().chain(atts.iter().flat_map(|a| [a.mime.as_str(), a.data_b64.as_str()])) {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let name: String = hash.finalize().iter().take(20).map(|b| format!("{b:02x}")).collect();
+    output_dir.join("OCR").join("translations").join("reuse").join(format!("{name}.json"))
+}
+
+pub fn load_saved_translation(path: &Path) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    value.get("text")?.as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+}
+
+pub fn store_saved_translation(path: &Path, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let body = serde_json::json!({ "text": text }).to_string();
+    if std::fs::write(&temp, body).is_ok() && std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+/// Characters of page text outside headings, `<head>` and pictures.
+fn non_header_text_length(html: &str) -> usize {
+    static SKIP: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static TAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        Regex::new(r"(?is)<head\b.*?</head\s*>|<title\b.*?</title\s*>|<script\b.*?</script\s*>|<style\b.*?</style\s*>|<h1\b.*?</h1\s*>|<h2\b.*?</h2\s*>|<h3\b.*?</h3\s*>|<h4\b.*?</h4\s*>|<h5\b.*?</h5\s*>|<h6\b.*?</h6\s*>").unwrap()
+    });
+    let tag = TAG.get_or_init(|| Regex::new(r"(?s)<[^>]*>").unwrap());
+    let body = skip.replace_all(html, "");
+    tag.replace_all(&body, "").chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Send one image translation request, or take the saved answer to the same request when `reuse` is on.
+/// Every complete answer is saved (`_store_saved_translation`).
+#[allow(clippy::too_many_arguments)]
+async fn call_saved(
+    env: &PageEnv<'_>,
+    s: &ImageSettings,
+    reuse: bool,
+    tag: &str,
+    system: &str,
+    user: &str,
+    atts: Vec<ImageAttachment>,
+    max_tokens: Option<u32>,
+) -> Result<String> {
+    let path = s.output_dir.as_deref().map(|dir| saved_translation_path(dir, env.model_spec, system, user, &atts));
+    if let Some(saved) = path.as_deref().filter(|_| reuse).and_then(load_saved_translation) {
+        env.bus.log_stage(
+            env.job_id,
+            env.book_id,
+            "translate",
+            "info",
+            "image_translation_reused",
+            format!("♻️ {tag}: image unchanged since its last translation; using the saved translation"),
+            None,
+        );
+        return Ok(saved);
+    }
+    let response = env.call_response("image_translate", tag, system, user, atts, max_tokens).await?;
+    let text = glossarion_providers::adapter::strip_thinking_tags(&response.text).trim().to_string();
+    // truncated, refused and error answers are never reused
+    let reason = response.finish_reason.as_deref().unwrap_or("stop").trim().to_ascii_lowercase();
+    let complete = !response.forced_truncated
+        && matches!(reason.as_str(), "stop" | "end_turn" | "stop_sequence" | "completed" | "none")
+        && !crate::chapter_rules::is_qa_failed_response(&text, false, 500);
+    if let Some(path) = path.filter(|_| complete) {
+        store_saved_translation(&path, &text);
+    }
+    Ok(text)
+}
+
 /// Read and translate one image's bytes; `None` when the image has no story text.
 pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: &[u8], tag: &str) -> Result<Option<ImageText>> {
-    translate_image_bytes_cached(env, s, bytes, tag, None).await
+    translate_image_bytes_cached(env, s, bytes, tag, None, false).await
 }
 
 /// [`translate_image_bytes`]; in the Vision OCR output mode the OCR text of the image named by
 /// `cache` comes from (and goes to) the OCR cache, so the source prepass and the translation read
-/// each image once.
+/// each image once. With `reuse`, a request identical to a finished one takes its saved answer.
 pub async fn translate_image_bytes_cached(
     env: &PageEnv<'_>,
     s: &ImageSettings,
     bytes: &[u8],
     tag: &str,
     cache: Option<&OcrCacheId>,
+    reuse: bool,
 ) -> Result<Option<ImageText>> {
     let max_tokens = Some(env.settings.output_token_limit(env.config).unwrap_or(8192));
     let language = env.settings.target_language.clone();
@@ -562,10 +651,7 @@ pub async fn translate_image_bytes_cached(
         });
         let system = system_for(Some(chapter_text.as_deref().unwrap_or(&ocr.text)), env.chapter);
         let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", ocr.text)]);
-        let raw = env
-            .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)
-            .await?;
-        let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+        let text = call_saved(env, s, reuse, &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens).await?;
         return Ok(if text.is_empty() { None } else { Some(ImageText { text, long_text }) });
     }
 
@@ -603,8 +689,7 @@ pub async fn translate_image_bytes_cached(
                 if env.cancel.is_cancelled() {
                     return Err(anyhow!("stopped"));
                 }
-                let raw = env.call("image_translate", &format!("{tag}#all"), &system, "", atts, max_tokens).await?;
-                let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+                let text = call_saved(env, s, reuse, &format!("{tag}#all"), &system, "", atts, max_tokens).await?;
                 return Ok(if text.is_empty() { None } else { wrap(text) });
             }
             Err(e) => {
@@ -636,10 +721,7 @@ pub async fn translate_image_bytes_cached(
             ("context", String::new()),
         ];
         let user = fill(&s.chunk_prompt, &pairs);
-        let raw = env
-            .call("image_translate", &chunk_tag, &system, &user, vec![att], max_tokens)
-            .await?;
-        let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+        let text = call_saved(env, s, reuse, &chunk_tag, &system, &user, vec![att], max_tokens).await?;
         if !text.is_empty() {
             pieces.push(text);
         }
@@ -733,6 +815,9 @@ where
     } else {
         (!s.hide_label, s.hide_label)
     };
+    // A page with prose of its own is mostly retranslated for the prose: its finished image translations
+    // are used again. A page that is only images is translated anew.
+    let reuse = non_header_text_length(html) >= 20;
     let mut out = String::with_capacity(html.len());
     let mut last = 0usize;
     let mut done = 0usize;
@@ -764,7 +849,7 @@ where
             continue;
         };
         let cache_id = chapter_num.map(|n| ocr_cache_id(n, seen, &src));
-        match translate_image_bytes_cached(env, s, &bytes, &format!("{chapter}:{src}"), cache_id.as_ref()).await {
+        match translate_image_bytes_cached(env, s, &bytes, &format!("{chapter}:{src}"), cache_id.as_ref(), reuse).await {
             Ok(Some(res)) => {
                 out.push_str(&image_output_html(tag, &res.text, keep_image, hide_label, res.long_text));
                 done += 1;
@@ -821,6 +906,25 @@ mod tests {
         assert!(r.len() >= 3);
         assert_eq!(r.last().map(|x| x.1), Some(6000));
         assert!(r[1].0 < r[0].1);
+    }
+
+    #[test]
+    fn finished_image_translations_are_kept_per_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |user: &str| saved_translation_path(tmp.path(), "m", "sys", user, &[]);
+        assert_eq!(load_saved_translation(&path("a")), None);
+        store_saved_translation(&path("a"), "Hello");
+        store_saved_translation(&path("b"), "  ");
+        assert_eq!(load_saved_translation(&path("a")).as_deref(), Some("Hello"));
+        assert_eq!(load_saved_translation(&path("b")), None);
+        assert_ne!(path("a"), saved_translation_path(tmp.path(), "m", "sys2", "a", &[]));
+        assert_ne!(path("a"), saved_translation_path(tmp.path(), "m2", "sys", "a", &[]));
+    }
+
+    #[test]
+    fn only_pages_with_prose_reuse_image_translations() {
+        assert!(non_header_text_length("<body><h1>T</h1><p>A paragraph with enough story text.</p><img src='a'/></body>") >= 20);
+        assert_eq!(non_header_text_length("<html><head><title>A long enough title here</title></head><body><h2>A long enough heading too</h2><img src='a'/></body></html>"), 0);
     }
 
     #[test]

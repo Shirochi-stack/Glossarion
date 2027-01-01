@@ -83,6 +83,19 @@ impl PageEnv<'_> {
         images: Vec<ImageAttachment>,
         max_tokens: Option<u32>,
     ) -> Result<String> {
+        Ok(self.call_response(stage, tag, system, user, images, max_tokens).await?.text)
+    }
+
+    /// [`Self::call`] with the whole response, for a caller that needs to know how it ended.
+    pub(crate) async fn call_response(
+        &self,
+        stage: &str,
+        tag: &str,
+        system: &str,
+        user: &str,
+        images: Vec<ImageAttachment>,
+        max_tokens: Option<u32>,
+    ) -> Result<glossarion_providers::CompletionResponse> {
         let req = CompletionRequest {
             model: self.model_spec.to_string(),
             system_prompt: system.to_string(),
@@ -115,7 +128,7 @@ impl PageEnv<'_> {
             retry_truncated: false,
         })
         .await?;
-        Ok(res.response.text)
+        Ok(res.response)
     }
 }
 
