@@ -18,6 +18,8 @@ struct RecordedCall {
     stream: bool,
     system_prompt: String,
     user_prompt: String,
+    /// Width of the picture sent with the request.
+    picture: Option<u32>,
 }
 
 type MockHandler = Arc<
@@ -67,7 +69,18 @@ async fn mock_chat_completions(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let picture = msgs
+        .iter()
+        .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+        .flatten()
+        .filter_map(|part| part.pointer("/image_url/url").and_then(|u| u.as_str()))
+        .filter_map(|url| url.split_once(','))
+        .filter_map(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok())
+        .filter_map(|bytes| image::load_from_memory(&bytes).ok())
+        .map(|img| img.width())
+        .next();
     let rec = RecordedCall {
+        picture,
         auth,
         _model: model,
         stream,
@@ -2107,4 +2120,122 @@ async fn repeated_names_are_deduplicated_where_pyside6_does_it() {
             "Glossary extraction – dedup (single request) 2->2",
         ]
     );
+}
+
+/// Vision mode on a page with prose and pictures, where the model drops the picture tags: each picture's
+/// text stays at its picture, and retranslating the chapter does not read or translate the pictures again.
+/// The PySide6 / Flet twin is `tests/test_image_text_placement_e2e.py`.
+#[tokio::test]
+async fn picture_text_stays_at_its_picture_and_is_not_translated_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        let reply = if let Some(width) = call.picture {
+            format!("그림 속의 글 PIC{width} 입니다")
+        } else if let Some(at) = call.user_prompt.find("PIC") {
+            format!("Picture text DONE{}.", &call.user_prompt[at + 3..at + 5])
+        } else {
+            (1..=4).map(|n| format!("<p>Story EN{n} goes on for a while.</p>")).collect::<String>()
+        };
+        (StatusCode::OK, vec![], json_chat_reply(&reply), false)
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-pictures".to_string();
+    let (addr, server_task) = start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone()).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1", "delay": 0, "api_key": "sk-pictures", "auto_glossary_mode": "no_glossary",
+            "enable_streaming": false, "batch_translation": false,
+            "output_mode": "vision", "vision_ocr_keep_images": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let prose = "그는 천천히 문을 열고 어두운 복도를 따라 걸어갔다. 아무도 그의 발소리를 듣지 못했다.";
+    let body = format!(
+        r#"<p>PARA1 {prose}</p><p>PARA2 {prose}</p><p><img src="p51.png"/></p><p>PARA3 {prose}</p><p><img src="p52.png"/></p><p>PARA4 {prose}</p>"#
+    );
+    let epub = build_sample_epub(tmp.path(), "pictures.epub", vec![("제1장", &body)]);
+    // the pictures, beside the chapter that shows them
+    let folder = {
+        let zip = zip::ZipArchive::new(std::fs::File::open(&epub).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().flatten().map(|n| n.to_string()).collect();
+        let mut found = None;
+        let mut zip = zip;
+        for name in names.iter().filter(|n| n.ends_with("html")) {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name(name).unwrap(), &mut text).unwrap();
+            if text.contains("PARA1") {
+                found = Some(name.rsplit_once('/').map(|(dir, _)| format!("{dir}/")).unwrap_or_default());
+            }
+        }
+        found.expect("the chapter is in the EPUB")
+    };
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&epub).unwrap();
+    let mut zip = zip::ZipWriter::new_append(file).unwrap();
+    for width in [51u32, 52] {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, 40).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        zip.start_file(format!("{folder}p{width}.png"), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, png.get_ref()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    let get = |url: String| {
+        let (client, token) = (client.clone(), token.clone());
+        async move { client.get(url).bearer_auth(token).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let lib = get(format!("{base}/api/library")).await;
+    let book_id = lib["books"][0]["id"].as_str().unwrap().to_string();
+    let out_folder = PathBuf::from(lib["books"][0]["output_folder"].as_str().unwrap());
+
+    let mut requests = Vec::new();
+    for round in 0..2 {
+        let rows = get(format!("{base}/api/progress?folder={}", out_folder.to_string_lossy())).await;
+        let row = rows["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"] != "metadata.json")
+            .expect("the chapter has a row")
+            .clone();
+        let request = if round == 0 {
+            json!({ "kind": "translate", "inputs": [epub.to_string_lossy()], "params": { "mode": "translate_only" } })
+        } else {
+            json!({ "kind": "retranslate", "inputs": [book_id], "params": { "chapter_keys": [row["key"]] } })
+        };
+        let job: Value =
+            client.post(format!("{base}/api/jobs")).bearer_auth(&token).json(&request).send().await.unwrap().json().await.unwrap();
+        let done = wait_for_job_state(&client, &base, &token, job["id"].as_str().expect("a job"), &["done", "failed"]).await;
+        assert_eq!(done["state"], "done");
+
+        let html = std::fs::read_to_string(out_folder.join(row["output_file"].as_str().unwrap())).unwrap();
+        let places: Vec<usize> = ["EN1", "EN2", "p51.png", "DONE51", "EN3", "p52.png", "DONE52", "EN4"]
+            .iter()
+            .map(|mark| html.find(mark).unwrap_or_else(|| panic!("{mark} is missing: {html}")))
+            .collect();
+        assert!(places.windows(2).all(|w| w[0] < w[1]), "{html}");
+        requests.push(std::mem::take(&mut *calls.lock().unwrap()));
+    }
+    let of_pictures = |calls: &[RecordedCall]| {
+        calls.iter().filter(|c| c.picture.is_some() || c.user_prompt.contains("PIC")).count()
+    };
+    assert_eq!(of_pictures(&requests[0]), 4, "each picture is read, then its text translated");
+    assert_eq!(of_pictures(&requests[1]), 0, "the finished pictures were sent again");
+    assert!(requests[1].iter().any(|c| c.user_prompt.contains("PARA1")), "the prose was not translated again");
+
+    server_task.abort();
+    mock_task.abort();
 }

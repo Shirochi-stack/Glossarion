@@ -105,6 +105,8 @@ jobs:
           tests/test_prompt_profiles.py \
           tests/test_key_pool_service.py \
           tests/test_auto_redaction.py \
+          tests/test_image_text_placement.py \
+          tests/test_image_text_placement_e2e.py \
           tests/test_mobile_auth_splits.py \
           tests/test_library_core.py \
           tests/test_cloud_drive_core.py \

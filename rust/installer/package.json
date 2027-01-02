@@ -1,7 +1,7 @@
 {
   "name": "glossarion-setup",
   "private": true,
-  "version": "9.15.36",
+  "version": "9.15.37",
   "type": "module",
   "scripts": {
     "dev": "vite",

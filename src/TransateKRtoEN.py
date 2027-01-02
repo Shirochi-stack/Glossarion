@@ -14,6 +14,7 @@ import inspect
 import html
 import os, sys, io, zipfile, time, re, mimetypes, subprocess, tiktoken
 from subtitle_processor import SUBTITLE_EXTENSIONS
+import contextlib
 from urllib.parse import unquote
 import builtins
 import ebooklib
@@ -10522,6 +10523,7 @@ class BatchTranslationProcessor:
                     queue_analysis.get("image_count", 0),
                 )
             c = chapter
+            image_plan = None
             has_images = (
                 bool(queue_analysis.get("has_images"))
                 if isinstance(queue_analysis, dict) and not title_tag_only_chapter
@@ -10535,6 +10537,7 @@ class BatchTranslationProcessor:
                     chapter_progress_idx,
                     actual_num,
                 )
+                image_plan = ImageTranslationPlan()
                 chapter_body, image_translations = process_chapter_images(
                     chapter_body, 
                     actual_num, 
@@ -10542,6 +10545,7 @@ class BatchTranslationProcessor:
                     self.check_stop_fn,
                     chapter_obj=chapter,
                     chapter_idx=chapter_progress_idx,
+                    plan=image_plan,
                 )
                 vision_finish_reason = getattr(chapter_image_translator, 'last_vision_translation_finish_reason', None)
                 vision_qa_issues = _vision_finish_reason_qa_issues(vision_finish_reason)
@@ -10612,22 +10616,19 @@ class BatchTranslationProcessor:
                             self.update_progress_fn(chapter_progress_idx, actual_num, content_hash, fname, status="completed", chapter_obj=chapter)
                             self.save_progress_fn()
                         return True, actual_num, fname, None, None
-                    chapter["body"] = chapter_body
-                    # Create a copy of the processed body
-                    from bs4 import BeautifulSoup 
-                    soup_for_text = BeautifulSoup(c["body"], 'html.parser')
-                    
-                    # Remove all translated content
-                    for trans_div in soup_for_text.find_all('div', class_='translated-text-only'):
-                        trans_div.decompose()
-                    
-                    # Use this cleaned version for text translation
-                    text_to_translate = str(soup_for_text)
-                    final_body_with_images = chapter_body
+                    if not image_plan.has_text():
+                        print("📝 No page text besides the images; the translated images are the whole page.")
+                        write_utf8_html_file(os.path.join(self.out_dir, fname), chapter_body)
+                        with self.progress_lock:
+                            self.update_progress_fn(chapter_progress_idx, actual_num, content_hash, fname, status="completed", chapter_obj=chapter)
+                            self.save_progress_fn()
+                        return True, actual_num, fname, None, None
+                    # The text request gets the prose with the original <img> tags; the finished image
+                    # translations stay here and are put at their images in the translated page.
+                    chapter_body = image_plan.page_html
                 else:
-                    text_to_translate = c["body"]
-                    image_translations = {}
-                    print(f"✅ Processed {len(image_translations)} images for Chapter {log_num}")
+                    image_plan = None
+                print(f"✅ Processed {len(image_translations)} images for Chapter {log_num}")
             
             # Build chapter-specific system prompts inside the chunk worker.
             # Batch mode uses an inner chunk executor even for one chunk; keeping
@@ -12487,28 +12488,15 @@ class BatchTranslationProcessor:
                     return False, actual_num, None, None, None
                 cleaned = restored_title_document
 
+            if image_plan is not None:
+                cleaned = image_plan.place(cleaned)
+
             if self.is_text_file:
                 # For text files, save as plain text
                 fname_txt = fname.replace('.html', '.txt') if fname.endswith('.html') else fname
                 
                 text_content = _content_for_text_output(cleaned)
                 
-                # Merge image translations back with text translation
-                if 'final_body_with_images' in locals() and image_translations:
-                    # Parse both versions
-                    soup_with_images = BeautifulSoup(final_body_with_images, 'html.parser')
-                    soup_with_text = BeautifulSoup(cleaned, 'html.parser')
-                    
-                    # Get the translated text content (without images)
-                    body_content = soup_with_text.body
-                    
-                    # Add image translations to the translated content
-                    for trans_div in soup_with_images.find_all('div', class_='translated-text-only'):
-                        body_content.insert(0, trans_div)
-                    
-                    final_html = str(soup_with_text)
-                    cleaned = final_html
-
                 with open(os.path.join(self.out_dir, fname), 'w', encoding='utf-8') as f:
                     f.write(cleaned)
                 
@@ -15584,9 +15572,300 @@ def _vision_ocr_header_markdown(soup):
     return '\n\n'.join(headings)
 
 
+_TEXT_BLOCK_TAGS = (
+    'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'td', 'th', 'dt', 'dd', 'div',
+    'figcaption',
+)
+
+
+def _leaf_text_blocks(soup):
+    """The innermost blocks that hold text, in reading order."""
+    return [
+        tag for tag in soup.find_all(_TEXT_BLOCK_TAGS)
+        if not tag.find(_TEXT_BLOCK_TAGS) and tag.get_text(strip=True)
+    ]
+
+
+def _image_reference_name(src):
+    """The file name an image reference points to, for comparing references."""
+    clean = str(src or '').split('?', 1)[0].split('#', 1)[0].replace('\\', '/')
+    return os.path.basename(unquote(clean)).lower()
+
+
+def _non_header_text_length(soup):
+    """Characters of page text outside headings, <title> and pictures."""
+    scratch = BeautifulSoup(str(soup), 'html.parser')
+    for tag in scratch.find_all(['head', 'title', 'script', 'style', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
+        tag.decompose()
+    return len(scratch.get_text('', strip=True))
+
+
+class ImageTranslationPlan:
+    """Where a page's translated images belong, while its prose goes through the text translation.
+
+    ``page_html`` is the page the text request gets: the prose with the original <img> tags, without any
+    image translation. ``place`` then puts every image translation at its own image in the translated page.
+    """
+
+    def __init__(self):
+        self.page_html = ''
+        self.images = []   # one per source <img>, in reading order
+        self._soup = None
+        self._tags = []
+        self._headers = []
+
+    def begin(self, chapter_html, images):
+        self._soup = BeautifulSoup(chapter_html, 'html.parser')
+        self._tags = [tag for tag in self._soup.find_all('img') if tag.get('src')]
+        self._headers = self._soup.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+        self.images = []
+        for number, tag in enumerate(self._tags, 1):
+            src = tag.get('src', '')
+            image = {'srcs': {src}, 'names': set(), 'original': str(tag), 'replacement': None}
+            if src.startswith('data:'):
+                # an inline picture is megabytes of base64: the text request gets a short name for it
+                short = f"inline-image-{number}"
+                tag['src'] = short
+                image['srcs'].add(short)
+                image['replacement'] = image['original']
+            else:
+                image['names'].add(_image_reference_name(src))
+            self.images.append(image)
+
+    def translated(self, number, img_path, container):
+        """Image *number* (from 1) got a translation: *container* stands in its place."""
+        if 1 <= number <= len(self.images):
+            image = self.images[number - 1]
+            image['replacement'] = str(container)
+            if image['names']:
+                image['names'].add(_image_reference_name(img_path))
+
+    def drop_headers(self):
+        """The headings were read and translated together with the image."""
+        for tag in self._headers:
+            if tag.parent is not None:
+                tag.decompose()
+
+    def finish(self):
+        self.page_html = str(self._soup) if self._soup is not None else ''
+
+    def has_text(self):
+        """Whether anything is left for the text request."""
+        scratch = BeautifulSoup(self.page_html, 'html.parser')
+        title = scratch.find('title')
+        if should_translate_title_tags() and title and title.get_text(strip=True):
+            return True
+        for tag in scratch.find_all(['head', 'title', 'script', 'style']):
+            tag.decompose()
+        return bool(scratch.get_text('', strip=True))
+
+    def _blocks_before_images(self):
+        soup = BeautifulSoup(self.page_html, 'html.parser')
+        block_ids = {id(tag) for tag in _leaf_text_blocks(soup)}
+        before, seen = [], 0
+        for node in soup.descendants:
+            if id(node) in block_ids:
+                seen += 1
+            elif getattr(node, 'name', None) == 'img' and node.get('src'):
+                before.append(seen)
+        return before, len(block_ids)
+
+    def place(self, translated_html):
+        """*translated_html* with every image translation at its own image.
+
+        An image the model dropped goes back between the same paragraphs it was between in the source."""
+        soup = BeautifulSoup(translated_html, 'html.parser')
+        unclaimed = [tag for tag in soup.find_all('img') if tag.get('src')]
+        located = []
+        for image in self.images:
+            match = next((
+                tag for tag in unclaimed
+                if tag['src'] in image['srcs'] or _image_reference_name(tag['src']) in image['names']
+            ), None)
+            if match is not None:
+                unclaimed = [tag for tag in unclaimed if tag is not match]
+            located.append(match)
+
+        blocks = _leaf_text_blocks(soup)
+        before, total = self._blocks_before_images()
+
+        def _insert_missing(position, element):
+            count = before[position] if position < len(before) else total
+            # next to an image that stands between the same two paragraphs
+            previous = position - 1
+            if previous >= 0 and located[previous] is not None and before[previous] == count:
+                located[previous].insert_after(element)
+                return
+            following = next((i for i in range(position + 1, len(located))
+                              if before[i] == count and located[i] is not None), None)
+            if following is not None:
+                located[following].insert_before(element)
+                return
+            if not blocks:
+                target = soup.body or soup
+                if count == 0 and total:
+                    target.insert(0, element)
+                else:
+                    target.append(element)
+                return
+            if count <= 0:
+                blocks[0].insert_before(element)
+                return
+            if total == len(blocks):
+                index = count
+            elif count >= total:
+                index = len(blocks)
+            else:
+                index = min(len(blocks), max(1, round(count * len(blocks) / total)))
+            blocks[index - 1].insert_after(element)
+
+        for position, image in enumerate(self.images):
+            if image['replacement'] is None:
+                continue
+            fragment = BeautifulSoup(image['replacement'], 'html.parser').find(True)
+            if fragment is None:
+                continue
+            fragment.extract()
+            if located[position] is not None:
+                located[position].replace_with(fragment)
+            else:
+                _insert_missing(position, fragment)
+            located[position] = fragment
+        return str(soup)
+
+
+def _combined_image_positions(items):
+    """For each picture of *items* ([('text', text) | ('img', key)]): (key, blocks before, share of text before)."""
+    total = sum(len(value) for kind, value in items if kind == 'text') or 1
+    found, blocks, chars = [], 0, 0
+    for kind, value in items:
+        if kind == 'text':
+            blocks += 1
+            chars += len(value)
+        else:
+            found.append((value, blocks, chars / total))
+    return found, blocks
+
+
+def _split_combined_text(text, key_of):
+    """Blank-line separated blocks and known <img> tags of *text*, in order."""
+    items = []
+    for piece in re.split(r'(<img\b[^>]*>)', str(text or ''), flags=re.IGNORECASE):
+        key = key_of(piece) if re.match(r'<img\b', piece, re.IGNORECASE) else None
+        if key is not None:
+            items.append(('img', key))
+            continue
+        items.extend(('text', block.strip()) for block in re.split(r'\n[ \t]*\n', piece) if block.strip())
+    return items
+
+
+def _keep_combined_images_in_place(translated, combined_source):
+    """Put the pictures of a combined page translation back where the source text has them.
+
+    The pictures travel through the translation as <img> tags inside the text, and a model may drop them,
+    repeat them or gather them at one end. Tags that came back in their places are left alone."""
+    def name_of(tag):
+        img = BeautifulSoup(tag, 'html.parser').find('img')
+        return _image_reference_name(img.get('src', '')) if img is not None else ''
+
+    tags = re.findall(r'<img\b[^>]*>', str(combined_source or ''), flags=re.IGNORECASE)
+    if not tags or not translated:
+        return translated
+    names = [name_of(tag) for tag in tags]
+    source_keys = iter(range(len(tags)))
+    source_items = _split_combined_text(combined_source, lambda _tag: next(source_keys))
+    expected, source_blocks = _combined_image_positions(source_items)
+    if not source_blocks:
+        return translated
+
+    used = set()
+
+    def output_key(name):
+        """The next source picture of this name; a repeated one counts as -1. None: not ours."""
+        if name not in names:
+            return None
+        key = next((i for i, other in enumerate(names) if other == name and i not in used), -1)
+        used.add(key)
+        return key
+
+    soup = None
+    if re.search(r'</(?:p|h[1-6]|li|blockquote|div)\s*>', translated, re.IGNORECASE):
+        soup = BeautifulSoup(translated, 'html.parser')
+        blocks = _leaf_text_blocks(soup)
+        block_ids = {id(tag) for tag in blocks}
+        output_items, output_tags = [], []
+        for node in soup.descendants:
+            if id(node) in block_ids:
+                output_items.append(('text', node.get_text(' ', strip=True)))
+            elif getattr(node, 'name', None) == 'img':
+                key = output_key(_image_reference_name(node.get('src', '')))
+                if key is not None:
+                    output_items.append(('img', key))
+                    output_tags.append(node)
+    else:
+        output_items = _split_combined_text(translated, lambda tag: output_key(name_of(tag)))
+        blocks = [value for kind, value in output_items if kind == 'text']
+    actual, output_blocks = _combined_image_positions(output_items)
+    if not output_blocks:
+        return translated
+
+    same_blocks = output_blocks == source_blocks
+    tolerance = max(0.1, 1.0 / output_blocks)
+    if [item[0] for item in actual] == list(range(len(tags))) and all(
+        (got[1] == want[1]) if same_blocks else abs(got[2] - want[2]) <= tolerance
+        for got, want in zip(actual, expected)
+    ):
+        return translated
+
+    lengths = [len(value) for kind, value in output_items if kind == 'text']
+    whole = sum(lengths) or 1
+    shares = [sum(lengths[:i]) / whole for i in range(output_blocks + 1)]
+
+    def target(count, share):
+        if same_blocks:
+            return count
+        if count == 0:
+            return 0
+        if count == source_blocks:
+            return output_blocks
+        return min(range(output_blocks + 1), key=lambda i: abs(shares[i] - share))
+
+    at = {}
+    for key, count, share in expected:
+        at.setdefault(target(count, share), []).append(tags[key])
+    print(f"   🖼️ Put {len(tags)} image(s) back where the source page has them")
+
+    if soup is None:
+        lines = []
+        for index in range(output_blocks + 1):
+            pictures = '\n'.join(at.get(index, []))
+            text = blocks[index] if index < output_blocks else ''
+            lines.append('\n'.join(part for part in (pictures, text) if part))
+        return '\n\n'.join(line for line in lines if line)
+
+    for node in output_tags:
+        parent = node.parent
+        node.extract()
+        if parent is not None and parent.name in ('p', 'div') and parent.parent is not None \
+                and not parent.get_text(strip=True) and not parent.find(True):
+            parent.extract()
+    for index, pictures in at.items():
+        wrapped = [BeautifulSoup(f'<p>{tag}</p>', 'html.parser').p.extract() for tag in pictures]
+        if index == 0:
+            for element in wrapped:
+                blocks[0].insert_before(element)
+        else:
+            for element in reversed(wrapped):
+                blocks[index - 1].insert_after(element)
+    return str(soup)
+
+
 def process_chapter_images(chapter_html: str, actual_num: int, image_translator: ImageTranslator, 
-                         check_stop_fn=None, chapter_obj=None, chapter_idx=None) -> Tuple[str, Dict[str, str]]:
-    """Process and translate images in a chapter"""
+                         check_stop_fn=None, chapter_obj=None, chapter_idx=None,
+                         plan: "ImageTranslationPlan | None" = None) -> Tuple[str, Dict[str, str]]:
+    """Process and translate images in a chapter.
+
+    *plan* records where every image translation belongs, for a page whose prose is translated afterwards."""
     from bs4 import BeautifulSoup
     chapter_html = ContentProcessor.normalize_escaped_image_tags(chapter_html)
     images = image_translator.extract_images_from_chapter(chapter_html)
@@ -15597,6 +15876,13 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
     print(f"🖼️ Found {len(images)} images in chapter {actual_num}")
     
     soup = BeautifulSoup(chapter_html, 'html.parser')
+    # the tags as they are in the source: a translation's own container can hold an <img> of the same file
+    source_img_tags = [tag for tag in soup.find_all('img') if tag.get('src')]
+    if plan is not None:
+        plan.begin(chapter_html, images)
+    # A page with prose of its own is mostly retranslated for the prose: its finished image
+    # translations are used again. A page that is only images is translated anew.
+    page_has_prose = _non_header_text_length(soup) >= 20
     
     image_translations = {}
     translated_count = 0
@@ -15606,12 +15892,12 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
     )
     combined_ocr_source_headers = (
         list(soup.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']))
-        if vision_ocr_mode and len(images) == 1
+        if vision_ocr_mode and len(images) == 1 and not page_has_prose
         else []
     )
     combined_ocr_header = (
         _vision_ocr_header_markdown(soup)
-        if vision_ocr_mode and len(images) == 1
+        if vision_ocr_mode and len(images) == 1 and not page_has_prose
         else ""
     )
     try:
@@ -15754,12 +16040,14 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
                 # translate_image will report an unreadable image itself. Do not
                 # remove a source heading unless the tall-image path is certain.
                 image_combined_ocr_header = ""
-        translation_result = image_translator.translate_image(
-            img_path,
-            context,
-            check_stop_fn,
-            combined_ocr_prefix=image_combined_ocr_header,
-        )
+        reuse_scope = getattr(image_translator, 'reusing_saved_translations', None)
+        with (reuse_scope(page_has_prose) if callable(reuse_scope) else contextlib.nullcontext()):
+            translation_result = image_translator.translate_image(
+                img_path,
+                context,
+                check_stop_fn,
+                combined_ocr_prefix=image_combined_ocr_header,
+            )
         
         print(f"\n🔍 DEBUG: Image {idx}/{len(images)}")
         print(f"   Translation result: {'Success' if translation_result and '[Image Translation Error:' not in translation_result else 'Failed'}")
@@ -15774,13 +16062,9 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
             return str(soup), image_translations
         
         if translation_result:
-            img_tag = None
-            for img in soup.find_all('img'):
-                if img.get('src') == original_img_src:
-                    img_tag = img
-                    break
+            img_tag = source_img_tags[idx - 1] if idx <= len(source_img_tags) else None
             
-            if img_tag:
+            if img_tag is not None:
                 hide_label = os.getenv("HIDE_IMAGE_TRANSLATION_LABEL", "0") == "1"
                 
                 print(f"   🔍 DEBUG: Integration Phase")
@@ -15804,6 +16088,7 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
                         # Clone the container to avoid issues
                         new_container = BeautifulSoup(str(full_container), 'html.parser').find('div')
                         img_tag.replace_with(new_container)
+                        container = new_container
                         print(f"   ✅ Replaced image with full translation container")
                     else:
                         # Fallback: manually build the structure
@@ -15859,6 +16144,15 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
                     print(f"   ✅ Created plain text translation structure")
                 
                 translated_count += 1
+                # The kept picture is the page's own one, not the compressed or cleaned copy the
+                # model was shown: that copy is deleted after the request.
+                kept_image = container.find('img') if container is not None else None
+                if kept_image is not None:
+                    kept_image['src'] = original_img_src
+                if plan is not None:
+                    plan.translated(idx, img_path, container)
+                    if image_combined_ocr_header:
+                        plan.drop_headers()
 
                 # The translated combined OCR now contains these headings. Drop
                 # their source-language body tags so the final chapter does not
@@ -15925,6 +16219,8 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
                 print(f"   🧹 Cleaned up progress for {len(completed_images)} completed images")
         
         image_translator.save_translation_log(actual_num, image_translations)
+        if plan is not None:
+            plan.finish()
         
         return str(soup), image_translations
     else:
@@ -16720,6 +17016,7 @@ def _process_chapter_images_vision_ocr_combined(
         except Exception:
             pass
         return str(soup), {"__vision_ocr_combined_failed__": failure_reason}
+    translated = _keep_combined_images_in_place(translated, combined_ocr)
 
     for src in processed_srcs:
         first_img_tag = soup.find('img', src=src)
@@ -31984,6 +32281,7 @@ def main(log_callback=None, stop_callback=None):
                     original_chapter_tokens = chapter_splitter.count_tokens(original_body)
                     
                     # Process images and get body with translations
+                    image_plan = ImageTranslationPlan()
                     body_with_images, image_translations = process_chapter_images(
                         c["body"], 
                         actual_num,
@@ -31991,6 +32289,7 @@ def main(log_callback=None, stop_callback=None):
                         check_stop,
                         chapter_obj=c,
                         chapter_idx=idx,
+                        plan=image_plan,
                     )
 
                     vision_finish_reason = getattr(chapter_image_translator, 'last_vision_translation_finish_reason', None)
@@ -32077,8 +32376,8 @@ def main(log_callback=None, stop_callback=None):
                                 chapters_completed += 1
                                 continue
 
-                        # Set clean text for translation - use prettify() or str() on the full document
-                        c["body"] = str(soup_clean) if soup_clean.body else original_body
+                        # The prose with the original <img> tags: they mark where each image translation goes
+                        c["body"] = image_plan.page_html
                         
                         # If there's no meaningful text content after removing images, 
                         # the text translation will just translate the title, which is correct
@@ -33574,41 +33873,7 @@ def main(log_callback=None, stop_callback=None):
             
             if is_mixed_content and image_translations:
                 print(f"🔀 Merging {len(image_translations)} image translations with text...")
-                from bs4 import BeautifulSoup
-                # Parse the translated text (which has the translated title/header)
-                soup_translated = BeautifulSoup(cleaned, 'html.parser')
-                
-                # For each image translation, insert it into the document
-                for img_path, translation_html in image_translations.items():
-                    if translation_html and '<div' in translation_html:
-                        # Parse the translation HTML
-                        trans_soup = BeautifulSoup(translation_html, 'html.parser')
-                        container = trans_soup.find('div', class_=['translated-text-only', 'image-with-translation'])
-                        
-                        if container:
-                            # Clone the container to avoid issues
-                            new_container = BeautifulSoup(str(container), 'html.parser').find('div')
-                            
-                            # Find where to insert - after header or at beginning of body
-                            if soup_translated.body:
-                                # Try to find a header to insert after
-                                header = soup_translated.body.find(['h1', 'h2', 'h3'])
-                                if header:
-                                    header.insert_after(new_container)
-                                else:
-                                    # No header, insert at beginning of body
-                                    soup_translated.body.insert(0, new_container)
-                            else:
-                                # No body tag, try to find any header
-                                header = soup_translated.find(['h1', 'h2', 'h3'])
-                                if header:
-                                    header.insert_after(new_container)
-                                else:
-                                    # Just append to the document
-                                    soup_translated.append(new_container)
-                
-                # Update cleaned with the merged content
-                cleaned = str(soup_translated)
+                cleaned = image_plan.place(cleaned)
                 print(f"✅ Successfully merged image translations")
             
             # REQUEST MERGING: If this was a merged request, save to parent chapter file only
