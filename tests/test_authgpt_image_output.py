@@ -30,7 +30,8 @@ MESSAGES = [
 class FakeCodex:
     """The /codex/responses endpoint, recording every request body."""
 
-    def __init__(self, image_status="completed", tool="offered", direct=(200, None)):
+    def __init__(self, image_status="completed", tool="offered", direct=(200, None), text=REFUSAL):
+        self.text = text
         self.bodies = []
         self.paths = []
         self.image_status = image_status
@@ -66,7 +67,7 @@ class FakeCodex:
             yield {"type": "response.output_item.done", "output_index": 0, "item": done}
             text = ""
         else:
-            text = REFUSAL
+            text = self.text
             yield {"type": "response.output_text.delta", "delta": text}
         message = {"id": "msg_1", "type": "message", "role": "assistant",
                    "content": [{"type": "output_text", "text": text}]}
@@ -227,6 +228,15 @@ def test_without_its_image_tool_the_image_address_draws(monkeypatch, transport, 
     assert server.paths[2:] == (["/codex/images/generations"] if tool == "refused"
                                 else ["/codex/responses", "/codex/images/generations"])
     assert again["images"] and server.bodies[-1]["prompt"] == "A lantern gate" and "images" not in server.bodies[-1]
+
+
+def test_a_no_keeps_the_original_picture():
+    """"No" means nothing to translate (a cover, an illustration): that picture is not redrawn."""
+    with FakeCodex(tool="ignored", text='"No."') as server:
+        result = auth.send_chat_completion("token", MESSAGES, model="m", base_url=server.base_url,
+                                           log_fn=lambda *a: None, image_output=IMAGE_OPTS)
+    assert server.paths == ["/codex/responses"]
+    assert result["content"] == '"No."' and "images" not in result
 
 
 def test_an_image_address_error_is_raised_or_keeps_the_text():

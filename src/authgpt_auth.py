@@ -1385,6 +1385,12 @@ IMAGE_TOOL_RETRY_AFTER = 900.0
 _image_tool_refused_at: Dict[str, float] = {}
 
 
+def _is_no_reply(text) -> bool:
+    """"No" is an answer: the picture has nothing to translate and keeps its original
+    (ImageTranslator._is_ocr_no_response)."""
+    return str(text or "").strip(" \t\r\n\"`'*_~.。!！").lower() == "no"
+
+
 def _is_image_tool_refused(exc: Exception) -> bool:
     """The backend dropped the image_generation tool from the request: "Tool choice 'image_generation' not
     found in 'tools' parameter". The same request passes at other times, so it is not a wrong request."""
@@ -2384,7 +2390,7 @@ def send_chat_completion(
             return _draw_directly()
         if image_output is not None and not result.get("images"):
             _log("⚠️ AuthGPT: Image output was requested but the reply has no image")
-            if not result.get("error_details"):
+            if not result.get("error_details") and not _is_no_reply(result.get("content")):
                 _check_retry_cancel()
                 try:
                     return _draw_directly()

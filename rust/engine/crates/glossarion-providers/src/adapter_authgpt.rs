@@ -152,6 +152,11 @@ fn image_tool_refusals() -> &'static Mutex<HashMap<String, Instant>> {
     REFUSED.get_or_init(Default::default)
 }
 
+/// "No" is an answer: the picture has nothing to translate and keeps its original (`_is_no_reply`).
+fn is_no_reply(text: &str) -> bool {
+    text.trim_matches(|c: char| c.is_whitespace() || "\"`'*_~.。!！".contains(c)).eq_ignore_ascii_case("no")
+}
+
 /// The backend dropped the image_generation tool from the request (`_is_image_tool_refused`). The same
 /// request passes at other times, so it is not a wrong request.
 fn image_tool_refused(status: reqwest::StatusCode, raw: &str) -> bool {
@@ -366,7 +371,8 @@ impl AuthGptAdapter {
                                 "⚠️ AuthGPT: Image output was requested but the reply has no image".into(),
                             ));
                         }
-                        if picture {
+                        let said_no = parse_response(&raw, &req.model).is_ok_and(|reply| is_no_reply(&reply.text));
+                        if picture && !said_no {
                             match draw_directly(&self.client, base, &token, &body, req.read_timeout_secs, &on_delta).await {
                                 Ok(reply) => return Ok(reply),
                                 Err(e) => {
@@ -813,9 +819,10 @@ mod tests {
                 };
                 let (status, kind, reply) = if path.contains("/images/") {
                     ("200 OK", "application/json", json!({ "created": 1, "data": [{ "b64_json": "AAAA" }], "size": "1024x1536" }).to_string())
-                } else if body["model"] == "answers-in-text" {
+                } else if body["model"] == "answers-in-text" || body["model"] == "says-no" {
+                    let text = if body["model"] == "says-no" { "No." } else { "Xin chao" };
                     ("200 OK", "text/event-stream", format!("data: {}\n\n", json!({ "type": "response.completed", "response": {
-                        "status": "completed", "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "Xin chao" }] }] } })))
+                        "status": "completed", "output": [{ "type": "message", "content": [{ "type": "output_text", "text": text }] }] } })))
                 } else {
                     ("400 Bad Request", "application/json", json!({ "error": { "param": "tool_choice",
                         "message": "Tool choice 'image_generation' not found in 'tools' parameter." } }).to_string())
@@ -830,6 +837,13 @@ mod tests {
         let manifest = crate::manifest::builtin_manifests().into_iter().find(|m| m.id == "authgpt").unwrap();
         let adapter = AuthGptAdapter { manifest, client: Client::new() };
         let on = ("image_output_mode", "1");
+        // "No": nothing to translate in this picture, so it is not redrawn
+        let mut req = picture_request(&[on], true);
+        req.model = "says-no".into();
+        req.base_url_override = Some(base.clone());
+        let reply = adapter.complete_with_token(req, None, "token".into()).await.unwrap();
+        assert_eq!(reply.text, "No.");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()).len(), 1);
         for (model, with_image, paths) in [
             ("no-image-tool", true, &["/codex/responses", "/codex/images/edits"][..]),
             ("no-image-tool", false, &["/codex/images/generations"][..]), // not asked again so soon
