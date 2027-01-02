@@ -891,7 +891,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "glossarion-core"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "aes",
  "anyhow",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-extras"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-providers"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-qa"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "anyhow",
  "fancy-regex 0.13.0",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-server"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "anyhow",
  "axum",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-setup"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "anyhow",
  "axum",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-translator"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "ab_glyph",
  "aho-corasick",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "glossarion-update"
-version = "9.15.37"
+version = "9.15.38"
 dependencies = [
  "serde",
  "serde_json",
