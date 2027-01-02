@@ -2150,7 +2150,7 @@ async fn picture_text_stays_at_its_picture_and_is_not_translated_again() {
         .json(&json!({
             "model": "mockllm/test-1", "delay": 0, "api_key": "sk-pictures", "auto_glossary_mode": "no_glossary",
             "enable_streaming": false, "batch_translation": false,
-            "output_mode": "vision", "vision_ocr_keep_images": true
+            "output_mode": "vision", "emergency_image_restore": true
         }))
         .send()
         .await

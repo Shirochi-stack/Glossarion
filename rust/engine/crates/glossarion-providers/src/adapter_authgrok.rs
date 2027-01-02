@@ -198,7 +198,7 @@ fn b64url(value: &str) -> Result<Vec<u8>> {
         .map_err(|_| anyhow!("invalid base64"))
 }
 
-fn jwt_part(token: &str, index: usize) -> Value {
+pub(crate) fn jwt_part(token: &str, index: usize) -> Value {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Value::Null;

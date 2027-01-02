@@ -15600,6 +15600,26 @@ def _non_header_text_length(soup):
     return len(scratch.get_text('', strip=True))
 
 
+def _translated_pictures_are_kept(page_has_prose):
+    """Whether a translated picture stays above its text whatever "Hide labels and remove OCR images" says.
+
+    "Keep OCR image" asks for it in Vision mode. "Emergency Image Restoration" promises that the pictures
+    of a translated page are there, and its text request never holds the translated ones."""
+    if os.getenv("VISION_OCR_KEEP_IMAGES", "0") == "1" and os.getenv("OUTPUT_MODE", "").strip().lower() == "vision":
+        return True
+    return page_has_prose and os.getenv("EMERGENCY_IMAGE_RESTORE", "0") == "1"
+
+
+def _put_picture_above_its_text(container, img_tag):
+    """*container* (an image translation) shows its picture, unfolded, right above the text."""
+    for extra in container.find_all(['details', 'img']):
+        if not extra.decomposed:
+            extra.decompose()
+    picture = BeautifulSoup(str(img_tag), 'html.parser').find('img').extract()
+    container.insert(0, picture)
+    container['class'] = 'image-with-translation'
+
+
 class ImageTranslationPlan:
     """Where a page's translated images belong, while its prose goes through the text translation.
 
@@ -15883,6 +15903,7 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
     # A page with prose of its own is mostly retranslated for the prose: its finished image
     # translations are used again. A page that is only images is translated anew.
     page_has_prose = _non_header_text_length(soup) >= 20
+    keep_pictures = _translated_pictures_are_kept(page_has_prose)
     
     image_translations = {}
     translated_count = 0
@@ -16144,6 +16165,8 @@ def process_chapter_images(chapter_html: str, actual_num: int, image_translator:
                     print(f"   ✅ Created plain text translation structure")
                 
                 translated_count += 1
+                if keep_pictures and container is not None:
+                    _put_picture_above_its_text(container, img_tag)
                 # The kept picture is the page's own one, not the compressed or cleaned copy the
                 # model was shown: that copy is deleted after the request.
                 kept_image = container.find('img') if container is not None else None

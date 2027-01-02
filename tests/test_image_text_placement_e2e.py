@@ -100,7 +100,7 @@ def _write_epub(path):
     epub.write_epub(str(path), book)
 
 
-def _drive(work, batch, mode):
+def _drive(work, batch, mode, keep):
     sys.path.insert(0, str(SRC))
     work.mkdir(parents=True, exist_ok=True)
     os.chdir(work)
@@ -117,8 +117,9 @@ def _drive(work, batch, mode):
         "SEND_INTERVAL_SECONDS": "0", "IMAGE_API_DELAY": "0", "THREAD_SUBMISSION_DELAY_SECONDS": "0",
         "ENABLE_AUTO_GLOSSARY": "0", "AUTO_GLOSSARY_MODE": "off", "CONTEXTUAL": "0", "RETRY_TRUNCATED": "0",
         "ENABLE_STREAMING": "0", "RETRY_TIMEOUT": "0", "ENABLE_POST_TRANSLATION_SCAN": "0", "SKIP_EPUB_BUILD": "1",
-        "ENABLE_IMAGE_TRANSLATION": "1", "OUTPUT_MODE": mode, "VISION_OCR_KEEP_IMAGES": "1",
-        "HIDE_IMAGE_TRANSLATION_LABEL": "0",
+        "ENABLE_IMAGE_TRANSLATION": "1", "OUTPUT_MODE": mode, "VISION_OCR_KEEP_IMAGES": "1" if keep == "keep" else "0",
+        "HIDE_IMAGE_TRANSLATION_LABEL": "0" if keep == "labels" else "1",
+        "EMERGENCY_IMAGE_RESTORE": "1" if keep == "restore" else "0",
     })
     import TransateKRtoEN
 
@@ -136,8 +137,12 @@ def _drive(work, batch, mode):
 
 
 @pytest.mark.parametrize("batch", ["0", "1"])
-@pytest.mark.parametrize("mode", ["vision", "text"])
-def test_image_text_stays_with_its_image(tmp_path, batch, mode):
+@pytest.mark.parametrize("mode, keep", [
+    ("vision", "labels"), ("text", "labels"),
+    # "Hide labels and remove OCR images" is on by default: reported as "now the images are missing"
+    ("vision", "keep"), ("vision", "restore"), ("vision", "hide"),
+])
+def test_image_text_stays_with_its_image(tmp_path, batch, mode, keep):
     pytest.importorskip("ebooklib")
     env = dict(os.environ)
     for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "OUTPUT_DIRECTORY", "GLOSSARION_LIBRARY_DIR",
@@ -145,7 +150,7 @@ def test_image_text_stays_with_its_image(tmp_path, batch, mode):
         env[name] = str(tmp_path)
     env["PYTHONIOENCODING"] = "utf-8"
     work = tmp_path / "work"
-    done = subprocess.run([sys.executable, __file__, str(work), batch, mode], env=env,
+    done = subprocess.run([sys.executable, __file__, str(work), batch, mode, keep], env=env,
                           capture_output=True, encoding="utf-8", errors="replace", timeout=400)
     log = done.stdout + done.stderr
     assert (work / "results.json").exists(), log[-3000:]
@@ -154,10 +159,14 @@ def test_image_text_stays_with_its_image(tmp_path, batch, mode):
     for run in (first, second):
         mixed = next(text for name, text in run["pages"].items() if "001" in name)
         marks = re.findall(r"EN\d|001_img_\d\.png|DONE5\d", mixed)
-        assert marks == ["EN1", "EN2", "001_img_1.png", "DONE51", "EN3", "001_img_2.png", "DONE52", "EN4"], mixed
+        expected = ["EN1", "EN2", "001_img_1.png", "DONE51", "EN3", "001_img_2.png", "DONE52", "EN4"]
+        if keep == "hide":  # neither setting asks for the pictures
+            expected = [mark for mark in expected if "img" not in mark]
+        assert marks == expected, mixed
+        assert "<details" not in mixed
         assert "OCR" not in mixed  # the kept picture is not the temporary copy the model was shown
         assert not any("AGAIN" in request for request in run["requests"]), run["requests"]
-        if mode == "vision":
+        if keep == "keep":
             pictures = next(text for name, text in run["pages"].items() if "002" in name)
             marks = re.findall(r"002_img_\d\.png|DONE6\d", pictures)
             assert marks == ["002_img_1.png", "DONE61", "002_img_2.png", "DONE62", "002_img_3.png", "DONE63"], pictures
