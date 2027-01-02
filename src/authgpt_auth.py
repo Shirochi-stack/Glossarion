@@ -1376,6 +1376,117 @@ def _build_responses_body(
     return body
 
 
+#: The Codex backend's own image addresses: OpenAI's Codex app uses them instead of the image_generation tool.
+IMAGE_EDITS_ENDPOINT = "/codex/images/edits"
+IMAGE_GENERATIONS_ENDPOINT = "/codex/images/generations"
+IMAGE_ENDPOINT_MODEL = "gpt-image-2"
+#: How long a model whose image tool was refused goes straight to the image address (seconds).
+IMAGE_TOOL_RETRY_AFTER = 900.0
+_image_tool_refused_at: Dict[str, float] = {}
+
+
+def _is_no_reply(text) -> bool:
+    """"No" is an answer: the picture has nothing to translate and keeps its original
+    (ImageTranslator._is_ocr_no_response)."""
+    return str(text or "").strip(" \t\r\n\"`'*_~.。!！").lower() == "no"
+
+
+def _is_image_tool_refused(exc: Exception) -> bool:
+    """The backend dropped the image_generation tool from the request: "Tool choice 'image_generation' not
+    found in 'tools' parameter". The same request passes at other times, so it is not a wrong request."""
+    return (
+        getattr(exc, "status_code", None) == 400
+        and "image_generation" in str(getattr(exc, "body", ""))
+        and "not found in 'tools'" in str(getattr(exc, "body", ""))
+    )
+
+
+def _build_image_endpoint_request(body: Dict) -> Tuple[str, Dict]:
+    """(address, body) of a Responses image request for the image addresses: the same instructions, texts
+    and pictures. Attached pictures make it an edit."""
+    texts, pictures = [str(body.get("instructions") or "")], []
+    for item in body.get("input") or ():
+        for part in item.get("content") or ():
+            if part.get("type") == "input_image" and part.get("image_url"):
+                pictures.append({"image_url": part["image_url"]})
+            elif part.get("text"):
+                texts.append(str(part["text"]))
+    tool = (body.get("tools") or [{}])[0]
+    request: Dict[str, Any] = {
+        "model": IMAGE_ENDPOINT_MODEL,
+        "prompt": "\n\n".join(text.strip() for text in texts if text.strip()),
+        "quality": tool.get("quality") or "auto",
+        "size": tool.get("size") or "auto",
+    }
+    if pictures:
+        request["images"] = pictures
+    return (IMAGE_EDITS_ENDPOINT if pictures else IMAGE_GENERATIONS_ENDPOINT), request
+
+
+def _send_image_endpoint(base: str, body: Dict, headers: Dict, timeout: int, connect_timeout, _log) -> Dict:
+    """Draws the picture of a Responses image *body* through the image addresses."""
+    path, request = _build_image_endpoint_request(body)
+    action = "edit" if path == IMAGE_EDITS_ENDPOINT else "generate"
+    url = f"{base.rstrip('/')}{path}"
+    _log(f"🎨 AuthGPT: Sending the picture request to ChatGPT's image address "
+         f"(action={action}, {len(request.get('images') or ())} attached, size={request['size']}, "
+         f"quality={request['quality']})")
+    account = extract_account_info(headers.get("Authorization", "").partition(" ")[2])["chatgpt_account_id"]
+    if account:
+        headers = {**headers, "ChatGPT-Account-ID": account}
+    started = time.time()
+    try:
+        import httpx as _httpx
+    except ImportError:
+        _httpx = None
+    watching = None
+    try:
+        if _httpx is not None:
+            with _httpx.stream("POST", url, json=request, headers=headers,
+                               timeout=_httpx.Timeout(timeout, connect=connect_timeout)) as resp:
+                watching = _close_on_cancel(resp)
+                raw, status = resp.read(), resp.status_code
+        else:
+            resp = requests.post(url, json=request, headers=headers, timeout=timeout, stream=True)
+            watching = _close_on_cancel(resp)
+            raw, status = resp.content, resp.status_code
+    except Exception:
+        if is_cancelled():   # the watcher closed the response under the read
+            raise RuntimeError("AuthGPT: stream cancelled by user") from None
+        raise
+    finally:
+        if watching is not None:
+            watching.set()
+    if is_cancelled():
+        raise RuntimeError("AuthGPT: stream cancelled by user")
+    text = raw.decode("utf-8", errors="replace")
+    if status >= 400:
+        _log(f"❌ AuthGPT HTTP {status} (image address). {text[:600]}")
+        raise _AuthGPTHTTPError(f"AuthGPT: {status} – {text[:600] or 'empty-body'}", status, text)
+    try:
+        reply = json.loads(text)
+        data = base64.b64decode(reply["data"][0]["b64_json"])
+    except (ValueError, TypeError, KeyError, IndexError):
+        data = b""
+    if not data:
+        raise RuntimeError("AuthGPT: the image address answered without a picture")
+    image = {
+        "mime": _IMAGE_FORMAT_MIME.get(str(reply.get("output_format") or "png").lower(), "image/png"),
+        "data": data, "id": None, "action": action,
+        "size": reply.get("size"), "quality": reply.get("quality"),
+    }
+    _log(f"🖼️ AuthGPT: Image returned ({action}, {image['size'] or '?'}, quality={image['quality'] or '?'}, "
+         f"{image['mime']}, {len(data) / 1024:.0f} KB) in {time.time() - started:.1f}s")
+    counted = reply.get("usage") if isinstance(reply.get("usage"), dict) else None
+    usage = {
+        "prompt_tokens": counted.get("input_tokens", 0),
+        "completion_tokens": counted.get("output_tokens", 0),
+        "total_tokens": counted.get("total_tokens", 0),
+    } if counted else None
+    return {"content": "", "finish_reason": "stop", "usage": usage, "conversation_id": None, "message_id": None,
+            "images": [image]}
+
+
 _IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "webp": "image/webp"}
 
 
@@ -2264,11 +2375,33 @@ def send_chat_completion(
         if is_cancelled() or os.getenv('GRACEFUL_STOP') == '1':
             raise RuntimeError("AuthGPT: stream cancelled by user")
 
+    def _draw_directly():
+        return _send_image_endpoint(effective_base, body, headers, timeout, connect_timeout, _log)
+
     def _send(request_body):
-        result = call_with_reasoning_retry(_send_once, request_body, _log, _check_retry_cancel)
+        try:
+            result = call_with_reasoning_retry(_send_once, request_body, _log, _check_retry_cancel)
+        except _AuthGPTHTTPError as exc:
+            if image_output is None or not _is_image_tool_refused(exc):
+                raise
+            _check_retry_cancel()
+            _image_tool_refused_at[model] = time.time()
+            _log(f"🔄 AuthGPT: ChatGPT did not offer its image tool to {model}; using its image address instead")
+            return _draw_directly()
         if image_output is not None and not result.get("images"):
             _log("⚠️ AuthGPT: Image output was requested but the reply has no image")
+            if not result.get("error_details") and not _is_no_reply(result.get("content")):
+                _check_retry_cancel()
+                try:
+                    return _draw_directly()
+                except RuntimeError as exc:
+                    if is_cancelled():
+                        raise
+                    _log(f"⚠️ AuthGPT: The image address gave no picture either: {exc}")
         return result
+
+    if image_output is not None and time.time() - _image_tool_refused_at.get(model, 0.0) < IMAGE_TOOL_RETRY_AFTER:
+        return _draw_directly()
 
     try:
         return _send(body)

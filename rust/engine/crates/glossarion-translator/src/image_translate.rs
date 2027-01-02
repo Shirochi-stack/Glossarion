@@ -809,15 +809,19 @@ where
 {
     let img_re = Regex::new(r#"(?is)<img\b[^>]*>"#).map_err(|e| anyhow!("{e}"))?;
     let src_re = Regex::new(r#"(?is)\bsrc\s*=\s*["']([^"']+)["']"#).map_err(|e| anyhow!("{e}"))?;
-    // Vision OCR pages follow Keep Images; the image translator follows Hide Image Translation Label
-    let (keep_image, hide_label) = if s.vision_mode {
-        (env.config.get_bool_any(&["vision_ocr_keep_images"], false), false)
-    } else {
-        (!s.hide_label, s.hide_label)
-    };
     // A page with prose of its own is mostly retranslated for the prose: its finished image translations
     // are used again. A page that is only images is translated anew.
     let reuse = non_header_text_length(html) >= 20;
+    // Vision OCR pages follow Keep Images; the image translator follows Hide Image Translation Label.
+    // Emergency Image Restoration promises that the pictures of a translated page are there.
+    let restored = reuse && env.config.get_bool_any(&["emergency_image_restore"], false);
+    let (keep_image, hide_label) = if s.vision_mode {
+        (restored || env.config.get_bool_any(&["vision_ocr_keep_images"], false), false)
+    } else {
+        (restored || !s.hide_label, !restored && s.hide_label)
+    };
+    // a picture that was asked for is shown right above its text, not folded away
+    let fold_long = !s.vision_mode && !restored;
     let mut out = String::with_capacity(html.len());
     let mut last = 0usize;
     let mut done = 0usize;
@@ -851,7 +855,7 @@ where
         let cache_id = chapter_num.map(|n| ocr_cache_id(n, seen, &src));
         match translate_image_bytes_cached(env, s, &bytes, &format!("{chapter}:{src}"), cache_id.as_ref(), reuse).await {
             Ok(Some(res)) => {
-                out.push_str(&image_output_html(tag, &res.text, keep_image, hide_label, res.long_text));
+                out.push_str(&image_output_html(tag, &res.text, keep_image, hide_label, fold_long && res.long_text));
                 done += 1;
             }
             Ok(None) => out.push_str(tag),

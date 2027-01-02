@@ -30,9 +30,19 @@ MESSAGES = [
 class FakeCodex:
     """The /codex/responses endpoint, recording every request body."""
 
-    def __init__(self, image_status="completed"):
+    def __init__(self, image_status="completed", tool="offered", direct=(200, None), text=REFUSAL):
+        self.text = text
         self.bodies = []
+        self.paths = []
         self.image_status = image_status
+        self.tool = tool  # "offered", "refused" (HTTP 400), or "ignored" (a text answer)
+        self.direct = direct  # the image address: its status and, for an error, its body
+
+    def answer_direct(self, body):
+        status, error = self.direct
+        return status, error or {"created": 1, "data": [{"b64_json": base64.b64encode(PNG).decode("ascii")}],
+                                 "output_format": "png", "size": "1024x1536", "quality": "medium",
+                                 "usage": {"input_tokens": 7, "output_tokens": 9, "total_tokens": 16}}
 
     def events(self, body):
         yield {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}
@@ -43,7 +53,7 @@ class FakeCodex:
             yield {"type": "error", "error": error}
             yield {"type": "response.failed", "response": {"id": "resp_1", "status": "failed", "error": error}}
             return
-        if body.get("tools") and body["tools"][0].get("type") == "image_generation":
+        if body.get("tools") and self.tool != "ignored":
             item = {"id": "ig_1", "type": "image_generation_call", "status": "in_progress"}
             yield {"type": "response.output_item.added", "output_index": 0, "item": item}
             yield {"type": "response.image_generation_call.in_progress", "item_id": "ig_1"}
@@ -57,7 +67,7 @@ class FakeCodex:
             yield {"type": "response.output_item.done", "output_index": 0, "item": done}
             text = ""
         else:
-            text = REFUSAL
+            text = self.text
             yield {"type": "response.output_text.delta", "delta": text}
         message = {"id": "msg_1", "type": "message", "role": "assistant",
                    "content": [{"type": "output_text", "text": text}]}
@@ -76,6 +86,22 @@ class FakeCodex:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.bodies.append(body)
+                fake.paths.append(self.path)
+                status, reply = 200, None
+                if "/images/" in self.path:
+                    status, reply = fake.answer_direct(body)
+                elif body.get("tools") and fake.tool == "refused":
+                    status, reply = 400, {"error": {
+                        "code": None, "param": "tool_choice", "type": "invalid_request_error",
+                        "message": "Tool choice 'image_generation' not found in 'tools' parameter."}}
+                if reply is not None:
+                    raw = json.dumps(reply).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -99,6 +125,7 @@ def isolation(monkeypatch):
                  "TRANSLATION_CANCELLED", "GRACEFUL_STOP", "BATCH_TRANSLATION", "AUTHGPT_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     auth.reset_cancel()
+    auth._image_tool_refused_at.clear()
     monkeypatch.setattr(api, "_save_outgoing_request", lambda *a, **kw: None, raising=False)
     monkeypatch.setattr(api, "_save_incoming_response", lambda *a, **kw: None, raising=False)
     yield
@@ -166,13 +193,63 @@ def test_text_request_gets_the_model_text(monkeypatch):
 
 def test_failed_image_call_is_reported(monkeypatch):
     logs = []
-    with FakeCodex(image_status="failed") as server:
+    with FakeCodex(image_status="failed", direct=(400, {"error": {"message": "moderation_blocked"}})) as server:
         result = auth.send_chat_completion("token", MESSAGES, model="gpt-6.1-sol", base_url=server.base_url,
                                            log_fn=logs.append, image_output=IMAGE_OPTS)
     assert "images" not in result
     text = "\n".join(logs)
     assert "Image generation call ended without an image (status=failed)" in text
     assert "Image output was requested but the reply has no image" in text
+
+
+@pytest.mark.parametrize("transport", ["httpx", "requests"])
+@pytest.mark.parametrize("tool", ["refused", "ignored"])
+def test_without_its_image_tool_the_image_address_draws(monkeypatch, transport, tool):
+    """Reported: every picture of a book failed with "Tool choice 'image_generation' not found in 'tools'
+    parameter", and the few accepted requests answered with text ("No edited image returned")."""
+    if transport == "requests":
+        monkeypatch.setitem(sys.modules, "httpx", None)
+    logs = []
+
+    def send(messages):
+        return auth.send_chat_completion("token", messages, model="gpt-5.6-luna", base_url=server.base_url,
+                                         log_fn=logs.append, image_output=IMAGE_OPTS)
+
+    with FakeCodex(tool=tool) as server:
+        result = send(MESSAGES)
+        again = send([{"role": "user", "content": "A lantern gate"}])
+    assert result["images"][0]["data"] == PNG and result["images"][0]["action"] == "edit"
+    assert result["usage"] == {"prompt_tokens": 7, "completion_tokens": 9, "total_tokens": 16}
+    assert server.paths[:2] == ["/codex/responses", "/codex/images/edits"]
+    assert server.bodies[1] == {
+        "model": "gpt-image-2", "prompt": "Remove the text from this page and redraw the background.",
+        "quality": "auto", "size": "auto", "images": [{"image_url": "data:image/png;base64,AAAA"}]}
+    # a refusal is remembered for a while: the next picture goes straight to the image address
+    assert server.paths[2:] == (["/codex/images/generations"] if tool == "refused"
+                                else ["/codex/responses", "/codex/images/generations"])
+    assert again["images"] and server.bodies[-1]["prompt"] == "A lantern gate" and "images" not in server.bodies[-1]
+
+
+def test_a_no_keeps_the_original_picture():
+    """"No" means nothing to translate (a cover, an illustration): that picture is not redrawn."""
+    with FakeCodex(tool="ignored", text='"No."') as server:
+        result = auth.send_chat_completion("token", MESSAGES, model="m", base_url=server.base_url,
+                                           log_fn=lambda *a: None, image_output=IMAGE_OPTS)
+    assert server.paths == ["/codex/responses"]
+    assert result["content"] == '"No."' and "images" not in result
+
+
+def test_an_image_address_error_is_raised_or_keeps_the_text():
+    blocked = (400, {"error": {"message": "moderation_blocked"}})
+    with FakeCodex(tool="refused", direct=blocked) as server:
+        with pytest.raises(RuntimeError, match="moderation_blocked"):
+            auth.send_chat_completion("token", MESSAGES, model="m", base_url=server.base_url,
+                                      log_fn=lambda *a: None, image_output=IMAGE_OPTS)
+    auth._image_tool_refused_at.clear()
+    with FakeCodex(tool="ignored", direct=blocked) as server:
+        result = auth.send_chat_completion("token", MESSAGES, model="m", base_url=server.base_url,
+                                           log_fn=lambda *a: None, image_output=IMAGE_OPTS)
+    assert result["content"] == REFUSAL and "images" not in result
 
 
 def test_failed_response_error_is_logged(monkeypatch):

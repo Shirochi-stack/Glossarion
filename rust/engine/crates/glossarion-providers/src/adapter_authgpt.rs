@@ -11,7 +11,9 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const ACCOUNT_MODELS_URL: &str = "https://api.openai.com/v1/models";
@@ -142,6 +144,102 @@ fn picture_reply(raw: &str) -> Option<(String, String)> {
     parse_sse(raw).iter().filter_map(|event| serde_json::from_str::<Value>(&event.data).ok()).find_map(|v| find(&v))
 }
 
+/// How long a model whose image tool was refused goes straight to the image address (`IMAGE_TOOL_RETRY_AFTER`).
+const IMAGE_TOOL_RETRY_AFTER: Duration = Duration::from_secs(900);
+
+fn image_tool_refusals() -> &'static Mutex<HashMap<String, Instant>> {
+    static REFUSED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    REFUSED.get_or_init(Default::default)
+}
+
+/// "No" is an answer: the picture has nothing to translate and keeps its original (`_is_no_reply`).
+fn is_no_reply(text: &str) -> bool {
+    text.trim_matches(|c: char| c.is_whitespace() || "\"`'*_~.。!！".contains(c)).eq_ignore_ascii_case("no")
+}
+
+/// The backend dropped the image_generation tool from the request (`_is_image_tool_refused`). The same
+/// request passes at other times, so it is not a wrong request.
+fn image_tool_refused(status: reqwest::StatusCode, raw: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && raw.contains("image_generation") && raw.contains("not found in 'tools'")
+}
+
+/// A Responses image request for the Codex backend's own image addresses, which OpenAI's Codex app uses
+/// (`_build_image_endpoint_request`): the same instructions, texts and pictures. Attached pictures make it an edit.
+fn image_endpoint_request(body: &Value) -> (&'static str, Value) {
+    let mut texts = vec![body["instructions"].as_str().unwrap_or("").trim()];
+    let mut pictures = Vec::new();
+    for part in body["input"].as_array().into_iter().flatten().filter_map(|i| i["content"].as_array()).flatten() {
+        if part["type"] == "input_image" {
+            pictures.push(json!({ "image_url": part["image_url"] }));
+        } else {
+            texts.push(part["text"].as_str().unwrap_or("").trim());
+        }
+    }
+    texts.retain(|text| !text.is_empty());
+    let mut request = json!({
+        "model": "gpt-image-2",
+        "prompt": texts.join("\n\n"),
+        "quality": body["tools"][0]["quality"],
+        "size": body["tools"][0]["size"],
+    });
+    if pictures.is_empty() {
+        return ("images/generations", request);
+    }
+    request["images"] = Value::Array(pictures);
+    ("images/edits", request)
+}
+
+/// Draws the picture of a Responses image *body* through the image addresses (`_send_image_endpoint`).
+async fn draw_directly(
+    client: &Client,
+    base: &str,
+    token: &str,
+    body: &Value,
+    timeout_secs: Option<u64>,
+    on_delta: &Option<StreamCallback>,
+) -> Result<CompletionResponse> {
+    let note = |text: String| {
+        if let Some(cb) = on_delta.as_ref() {
+            cb(StreamDelta::Status(text));
+        }
+    };
+    let (path, request) = image_endpoint_request(body);
+    let action = if path == "images/edits" { "edit" } else { "generate" };
+    note(format!("🎨 AuthGPT: Sending the picture request to ChatGPT's image address (action={action})"));
+    let mut http = client.post(format!("{base}/codex/{path}")).bearer_auth(token).json(&request);
+    let claims = crate::adapter_authgrok::jwt_part(token, 1);
+    if let Some(account) = claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str() {
+        http = http.header("ChatGPT-Account-ID", account);
+    }
+    if let Some(secs) = timeout_secs.filter(|&s| s > 0) {
+        http = http.timeout(Duration::from_secs(secs));
+    }
+    let resp = http.send().await?;
+    let status = resp.status();
+    let raw = resp.text().await?;
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status}: {}", raw.chars().take(600).collect::<String>()));
+    }
+    let reply: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let data = reply["data"][0]["b64_json"].as_str().filter(|d| !d.is_empty());
+    let data = data.ok_or_else(|| anyhow!("the image address answered without a picture"))?;
+    let mime = match reply["output_format"].as_str().unwrap_or("png") {
+        "jpeg" | "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    };
+    note(format!("🖼️ AuthGPT: Image returned ({action}, {}, {mime}, {} KB)",
+        reply["size"].as_str().unwrap_or("?"), data.len() / 4 * 3 / 1024));
+    Ok(CompletionResponse {
+        text: format!("data:{mime};base64,{data}"),
+        model: body["model"].as_str().unwrap_or("").to_string(),
+        input_tokens: reply["usage"]["input_tokens"].as_u64(),
+        output_tokens: reply["usage"]["output_tokens"].as_u64(),
+        finish_reason: Some("stop".into()),
+        ..Default::default()
+    })
+}
+
 fn build_body(req: &CompletionRequest) -> Value {
     let mut body = json!({
         "model": req.model,
@@ -172,6 +270,21 @@ impl AuthGptAdapter {
         req: CompletionRequest,
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
+        if let Some(cb) = on_delta.as_ref() {
+            cb(StreamDelta::Status(
+                "🔑 AuthGPT: verifying Codex OAuth token…".into(),
+            ));
+        }
+        let token = ensure_access_token(&self.manifest, false).await?;
+        self.complete_with_token(req, on_delta, token).await
+    }
+
+    async fn complete_with_token(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+        mut token: String,
+    ) -> Result<CompletionResponse> {
         let base = req
             .base_url_override
             .as_deref()
@@ -179,12 +292,6 @@ impl AuthGptAdapter {
             .unwrap_or(&self.manifest.base_url)
             .trim_end_matches('/');
         let url = format!("{base}/codex/responses");
-        if let Some(cb) = on_delta.as_ref() {
-            cb(StreamDelta::Status(
-                "🔑 AuthGPT: verifying Codex OAuth token…".into(),
-            ));
-        }
-        let mut token = ensure_access_token(&self.manifest, false).await?;
         let mut force_refresh = false;
         let mut limit_retried = false;
         let mut body = build_body(&req);
@@ -199,6 +306,15 @@ impl AuthGptAdapter {
                 word("output_format"),
                 if tool["action"] == "edit" { "; action=edit: it draws from the attached pictures" } else { "" }
             )));
+        }
+
+        let refused_lately = image_tool_refusals()
+            .lock()
+            .unwrap()
+            .get(&req.model)
+            .is_some_and(|at| at.elapsed() < IMAGE_TOOL_RETRY_AFTER);
+        if picture && refused_lately {
+            return draw_directly(&self.client, base, &token, &body, req.read_timeout_secs, &on_delta).await;
         }
 
         for _ in 0..3 {
@@ -255,6 +371,19 @@ impl AuthGptAdapter {
                                 "⚠️ AuthGPT: Image output was requested but the reply has no image".into(),
                             ));
                         }
+                        let said_no = parse_response(&raw, &req.model).is_ok_and(|reply| is_no_reply(&reply.text));
+                        if picture && !said_no {
+                            match draw_directly(&self.client, base, &token, &body, req.read_timeout_secs, &on_delta).await {
+                                Ok(reply) => return Ok(reply),
+                                Err(e) => {
+                                    if let Some(cb) = on_delta.as_ref() {
+                                        cb(StreamDelta::Status(format!(
+                                            "⚠️ AuthGPT: The image address gave no picture either: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         parse_response(&raw, &req.model)?
                     }
                 };
@@ -263,6 +392,16 @@ impl AuthGptAdapter {
                 return Ok(parsed);
             }
             let raw = resp.text().await?;
+            if picture && image_tool_refused(status, &raw) {
+                image_tool_refusals().lock().unwrap().insert(req.model.clone(), Instant::now());
+                if let Some(cb) = on_delta.as_ref() {
+                    cb(StreamDelta::Status(format!(
+                        "🔄 AuthGPT: ChatGPT did not offer its image tool to {}; using its image address instead",
+                        req.model
+                    )));
+                }
+                return draw_directly(&self.client, base, &token, &body, req.read_timeout_secs, &on_delta).await;
+            }
             if !limit_retried
                 && body.get("max_output_tokens").is_some()
                 && rejects_max_output_tokens(status, &raw)
@@ -654,6 +793,76 @@ mod tests {
         let whole = r#"{"output":[{"type":"image_generation_call","result":"BBBB"}]}"#;
         assert_eq!(picture_reply(whole).unwrap().0, "data:image/png;base64,BBBB");
         assert!(picture_reply(r#"{"output":[{"type":"image_generation_call","status":"failed"}]}"#).is_none());
+    }
+
+    /// ChatGPT without its image tool: 400 (or a text answer) at /codex/responses, pictures at /codex/images/*.
+    #[tokio::test]
+    async fn a_refused_image_tool_falls_back_to_the_image_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 8192]);
+                let (path, body) = loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let parsed = text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<Value>(b).ok());
+                    if let Some(v) = parsed {
+                        break (text.split(' ').nth(1).unwrap().to_string(), v);
+                    }
+                    assert!(n > 0, "the request ended early");
+                };
+                let (status, kind, reply) = if path.contains("/images/") {
+                    ("200 OK", "application/json", json!({ "created": 1, "data": [{ "b64_json": "AAAA" }], "size": "1024x1536" }).to_string())
+                } else if body["model"] == "answers-in-text" || body["model"] == "says-no" {
+                    let text = if body["model"] == "says-no" { "No." } else { "Xin chao" };
+                    ("200 OK", "text/event-stream", format!("data: {}\n\n", json!({ "type": "response.completed", "response": {
+                        "status": "completed", "output": [{ "type": "message", "content": [{ "type": "output_text", "text": text }] }] } })))
+                } else {
+                    ("400 Bad Request", "application/json", json!({ "error": { "param": "tool_choice",
+                        "message": "Tool choice 'image_generation' not found in 'tools' parameter." } }).to_string())
+                };
+                log.lock().unwrap().push((path, body));
+                let _ = sock.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()
+                ).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let manifest = crate::manifest::builtin_manifests().into_iter().find(|m| m.id == "authgpt").unwrap();
+        let adapter = AuthGptAdapter { manifest, client: Client::new() };
+        let on = ("image_output_mode", "1");
+        // "No": nothing to translate in this picture, so it is not redrawn
+        let mut req = picture_request(&[on], true);
+        req.model = "says-no".into();
+        req.base_url_override = Some(base.clone());
+        let reply = adapter.complete_with_token(req, None, "token".into()).await.unwrap();
+        assert_eq!(reply.text, "No.");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()).len(), 1);
+        for (model, with_image, paths) in [
+            ("no-image-tool", true, &["/codex/responses", "/codex/images/edits"][..]),
+            ("no-image-tool", false, &["/codex/images/generations"][..]), // not asked again so soon
+            ("answers-in-text", true, &["/codex/responses", "/codex/images/edits"][..]),
+        ] {
+            let mut req = picture_request(&[on], with_image);
+            req.model = model.into();
+            req.base_url_override = Some(base.clone());
+            let reply = adapter.complete_with_token(req, None, "token".into()).await.unwrap();
+            assert_eq!(reply.text, "data:image/png;base64,AAAA");
+            let calls = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(calls.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), paths);
+            let sent = &calls.last().unwrap().1;
+            assert!(!sent["prompt"].as_str().unwrap().is_empty());
+            assert_eq!(sent.get("images").is_some(), with_image);
+            if with_image {
+                assert_eq!(sent["images"], json!([{ "image_url": "data:image/png;base64,AAAA" }]));
+            }
+        }
     }
 
     #[test]
